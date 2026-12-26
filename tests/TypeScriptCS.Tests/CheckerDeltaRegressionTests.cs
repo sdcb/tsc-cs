@@ -503,6 +503,12 @@ public sealed class CheckerDeltaRegressionTests
         Assert.Equal(
             [(1, 18, 7022), (1, 24, 2729), (1, 34, 7022)],
             strict.Select(static d => (d.Line, d.Column, d.Code)).ToArray());
+
+        var strictWithoutNoImplicitAny = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions(
+            source,
+            strict: true,
+            noImplicitAny: false));
+        Assert.Equal(2729, strictWithoutNoImplicitAny.Code);
     }
 
     [Fact]
