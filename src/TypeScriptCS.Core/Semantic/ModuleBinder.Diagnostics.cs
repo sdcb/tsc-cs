@@ -10,9 +10,11 @@ internal sealed partial class ModuleBinder
         IReadOnlyList<string> NamespacePath,
         string AliasName,
         IReadOnlyList<string> TargetPath,
+        IReadOnlyList<TextSpan> TargetSpans,
         bool IsExported,
         TextSpan DeclarationSpan,
-        IReadOnlyDictionary<string, SymbolFlags> BlockDeclarations);
+        IReadOnlyDictionary<string, SymbolFlags> BlockDeclarations,
+        NamespaceScope BlockScope);
 
     private readonly record struct DefaultExportDeclaration(
         SymbolFlags Flags,
@@ -32,17 +34,21 @@ internal sealed partial class ModuleBinder
         IReadOnlyList<string> namespacePath,
         string aliasName,
         IReadOnlyList<string> targetPath,
+        IReadOnlyList<TextSpan> targetSpans,
         bool isExported,
         TextSpan declarationSpan,
-        IReadOnlyDictionary<string, SymbolFlags> blockDeclarations)
+        IReadOnlyDictionary<string, SymbolFlags> blockDeclarations,
+        NamespaceScope blockScope)
     {
         (_namespaceAliasValidations ??= []).Add(new NamespaceAliasValidation(
             namespacePath.ToArray(),
             aliasName,
             targetPath.ToArray(),
+            targetSpans.ToArray(),
             isExported,
             declarationSpan,
-            blockDeclarations));
+            blockDeclarations,
+            blockScope));
     }
 
     private void ValidateNamespaceAliasConflicts()
@@ -52,7 +58,7 @@ internal sealed partial class ModuleBinder
             return;
         }
 
-        ReportCircularNamespaceAliases(_namespaceAliasValidations);
+        ValidateNamespaceAliasTargets(_namespaceAliasValidations);
 
         foreach (var validation in _namespaceAliasValidations)
         {
@@ -90,82 +96,6 @@ internal sealed partial class ModuleBinder
                 2440,
                 DiagnosticMessages.Format(2440, validation.AliasName));
         }
-    }
-
-    private void ReportCircularNamespaceAliases(IReadOnlyList<NamespaceAliasValidation> validations)
-    {
-        var aliasesByKey = new Dictionary<string, NamespaceAliasValidation>(StringComparer.Ordinal);
-        foreach (var validation in validations)
-        {
-            aliasesByKey.TryAdd(GetNamespaceAliasKey(validation.NamespacePath, validation.AliasName), validation);
-        }
-
-        var reportedStarts = new HashSet<int>();
-        foreach (var validation in validations)
-        {
-            var startKey = GetNamespaceAliasKey(validation.NamespacePath, validation.AliasName);
-            var visited = new HashSet<string>(StringComparer.Ordinal) { startKey };
-            var current = validation;
-            while (TryGetNamespaceAliasTarget(current, aliasesByKey, out var target))
-            {
-                var targetKey = GetNamespaceAliasKey(target.NamespacePath, target.AliasName);
-                if (targetKey == startKey)
-                {
-                    if (reportedStarts.Add(validation.DeclarationSpan.Start))
-                    {
-                        Report(
-                            validation.DeclarationSpan,
-                            2303,
-                            DiagnosticMessages.Format(2303, validation.AliasName));
-                    }
-
-                    break;
-                }
-
-                if (!visited.Add(targetKey))
-                {
-                    break;
-                }
-
-                current = target;
-            }
-        }
-    }
-
-    private static bool TryGetNamespaceAliasTarget(
-        NamespaceAliasValidation validation,
-        IReadOnlyDictionary<string, NamespaceAliasValidation> aliasesByKey,
-        out NamespaceAliasValidation target)
-    {
-        if (validation.TargetPath.Count == 0)
-        {
-            target = default;
-            return false;
-        }
-
-        for (var prefixLength = validation.NamespacePath.Count; prefixLength >= 0; prefixLength--)
-        {
-            var candidateLength = prefixLength + validation.TargetPath.Count;
-            var candidateNamespace = new string[candidateLength - 1];
-            for (var i = 0; i < prefixLength; i++)
-            {
-                candidateNamespace[i] = validation.NamespacePath[i];
-            }
-
-            for (var i = 0; i < validation.TargetPath.Count - 1; i++)
-            {
-                candidateNamespace[prefixLength + i] = validation.TargetPath[i];
-            }
-
-            var candidateName = validation.TargetPath[^1];
-            if (aliasesByKey.TryGetValue(GetNamespaceAliasKey(candidateNamespace, candidateName), out target))
-            {
-                return true;
-            }
-        }
-
-        target = default;
-        return false;
     }
 
     private static string GetNamespaceAliasKey(IReadOnlyList<string> namespacePath, string aliasName) =>

@@ -741,6 +741,7 @@ internal sealed class ModuleLinkContext
 
         BindUmdGlobalNamespaces(binders);
 
+        ModuleBinder.ValidateModuleAliasCycles(binders);
         foreach (var binder in binders)
         {
             binder.ValidateBindings();
@@ -2813,7 +2814,7 @@ internal sealed partial class ModuleBinder
                     CjsDefaultWrapperLocals[defaultImport.Value] = target;
                 }
 
-                ImportBindings.Add(new ImportBindingInfo(
+                var defaultBinding = new ImportBindingInfo(
                     edge,
                     target,
                     defaultImportedName,
@@ -2822,7 +2823,8 @@ internal sealed partial class ModuleBinder
                     import.IsTypeOnly,
                     IsDefault: true,
                     IsNamespace: false,
-                    wrapNodeCjsDefault));
+                    wrapNodeCjsDefault);
+                ImportBindings.Add(defaultBinding);
                 if (validateTarget && !importClauseHasGrammarError)
                 {
                     ImportValidations.Add(new ImportValidation(
@@ -2832,7 +2834,8 @@ internal sealed partial class ModuleBinder
                         defaultImport.Span,
                         IsDefault: !useNode20ModuleExports,
                         defaultValueAlias,
-                        LocalName: defaultImport.Value));
+                        LocalName: defaultImport.Value,
+                        Binding: defaultBinding));
                 }
             }
 
@@ -2890,7 +2893,7 @@ internal sealed partial class ModuleBinder
                     CjsDefaultWrapperLocals[specifier.LocalName.Value] = target;
                 }
 
-                ImportBindings.Add(new ImportBindingInfo(
+                var importBinding = new ImportBindingInfo(
                     edge,
                     target,
                     importedName,
@@ -2899,10 +2902,18 @@ internal sealed partial class ModuleBinder
                     isTypeOnly,
                     IsDefault: false,
                     IsNamespace: false,
-                    wrapNodeCjsDefault));
+                    wrapNodeCjsDefault);
+                ImportBindings.Add(importBinding);
                 if (validateTarget && !importClauseHasGrammarError)
                 {
-                    ImportValidations.Add(new ImportValidation(edge, target, importedName, specifier.ImportedName.Span, IsDefault: false));
+                    ImportValidations.Add(new ImportValidation(
+                        edge,
+                        target,
+                        importedName,
+                        specifier.ImportedName.Span,
+                        IsDefault: false,
+                        LocalName: specifier.LocalName.Value,
+                        Binding: importBinding));
                 }
             }
         }
@@ -3018,7 +3029,8 @@ internal sealed partial class ModuleBinder
                 target.Binder,
                 importEquals.Name.Value,
                 importEquals.Span,
-                importEquals.IsTypeOnly));
+                importEquals.IsTypeOnly,
+                IsExported(importEquals.Modifiers)));
         }
 
         var symbol = new NamespaceValueSymbol(isExternalModule ? target.Binder : null, importEquals.Name.Value, importEquals.Name.Span, importEquals.IsTypeOnly);
@@ -3112,6 +3124,24 @@ internal sealed partial class ModuleBinder
             return;
         }
 
+        if (_parentNamespaceBinder is null)
+        {
+            var targetPath = new string[parts.Count];
+            var targetSpans = new TextSpan[parts.Count];
+            for (var i = 0; i < parts.Count; i++)
+            {
+                targetPath[i] = parts[i].Name;
+                targetSpans[i] = parts[i].Span;
+            }
+
+            AddModuleEntityAliasValidation(
+                importEquals.Name.Value,
+                targetPath,
+                targetSpans,
+                IsExported(importEquals.Modifiers),
+                importEquals.Span);
+        }
+
         var root = parts[0];
         var hasLocalValue = _module.Values.TryGetValue(root.Name, out var rootValue);
         var currentBinder = hasLocalValue && rootValue is not null
@@ -3119,7 +3149,10 @@ internal sealed partial class ModuleBinder
             : null;
         if (currentBinder is null && TryResolveOuterNamespaceTargetBinder(root.Name) is { } outerBinder)
         {
-            if (hasLocalValue && rootValue is not null && IsLocalValueHidingNamespace(rootValue))
+            if (hasLocalValue &&
+                rootValue is not null &&
+                IsLocalValueHidingNamespace(rootValue) &&
+                ModuleBinderHasValueMeaning(outerBinder))
             {
                 ReportEntityImportError(root.Span, 2437, DiagnosticMessages.Format(2437, root.Name));
             }
@@ -3129,7 +3162,12 @@ internal sealed partial class ModuleBinder
 
         if (currentBinder is null)
         {
-            ReportEntityImportError(root.Span, 2503, DiagnosticMessages.Format(2503, root.Name));
+            if (!IsDeclaredNamespaceAliasInLexicalScope(root.Name) &&
+                ShouldReportCannotFindNamespaceForImportEqualsRoot(hasLocalValue, rootValue, root.Name))
+            {
+                ReportEntityImportError(root.Span, 2503, DiagnosticMessages.Format(2503, root.Name));
+            }
+
             BindErrorBinding(importEquals.Name.Value, importEquals.Name.Span, importEquals.IsTypeOnly);
             return;
         }
@@ -3156,7 +3194,6 @@ internal sealed partial class ModuleBinder
                 lookup.Binding is not { ValueSymbol: { } namespaceValue } ||
                 ResolveNamespaceTarget(lookup.Binding.Owner, namespaceValue) is not { } nestedBinder)
             {
-                Report(part.Span, 2694, DiagnosticMessages.Format(2694, Quote(namespacePath), part.Name));
                 BindErrorBinding(importEquals.Name.Value, importEquals.Name.Span, importEquals.IsTypeOnly);
                 return;
             }
@@ -3181,11 +3218,16 @@ internal sealed partial class ModuleBinder
             importEquals.Name.Span,
             isTypeOnly);
         RegisterImportedAlias(typeAlias, valueAlias);
-        EntityImportValidations.Add(new EntityImportValidation(
-            currentBinder,
-            targetPart.Name,
-            targetPart.Span,
-            namespacePath));
+        if (_parentNamespaceBinder is not null)
+        {
+            EntityImportValidations.Add(new EntityImportValidation(
+                currentBinder,
+                targetPart.Name,
+                targetPart.Span,
+                namespacePath,
+                importEquals.Name.Value,
+                importEquals.Span));
+        }
     }
 
     private ModuleBinder? TryResolveOuterNamespaceTargetBinder(string name)
@@ -4724,6 +4766,11 @@ internal sealed partial class ModuleBinder
         {
             foreach (var validation in _entityImportValidations)
             {
+                if (IsCyclicModuleAliasPosition(validation.DeclarationSpan.Start))
+                {
+                    continue;
+                }
+
                 var result = Context.LookupExport(validation.Target, validation.ImportedName);
                 if (result.Status != ExportLookupStatus.Found)
                 {
@@ -4739,6 +4786,12 @@ internal sealed partial class ModuleBinder
         {
             foreach (var validation in _importValidations)
             {
+                if (validation.Binding is { } binding &&
+                    IsCyclicModuleAliasPosition(binding.NodeSpan.Start))
+                {
+                    continue;
+                }
+
                 var targetBinder = validation.Target.Binder;
                 if (validation.IsDefault && validation.ValueAlias?.UseNodeCjsDefaultWrapper == true)
                 {
@@ -4835,6 +4888,11 @@ internal sealed partial class ModuleBinder
             var verbatim = Context.Options.EffectiveVerbatimModuleSyntax;
             foreach (var directive in _localExports)
             {
+                if (IsCyclicModuleAliasPosition(directive.Span.Start))
+                {
+                    continue;
+                }
+
                 if (!DeclaresLocally(directive.LocalName))
                 {
                     Report(directive.Span, 2304, DiagnosticMessages.Format(2304, directive.LocalName));
@@ -4896,6 +4954,11 @@ internal sealed partial class ModuleBinder
         {
             foreach (var directive in _moduleExports)
             {
+                if (IsCyclicModuleAliasPosition(directive.Specifier.LocalName.Span.Start))
+                {
+                    continue;
+                }
+
                 var result = directive.Target.ResolveExportCore(directive.ImportedName, new HashSet<ExportLookupKey>());
                 var canUseSyntheticDefault =
                     directive.ImportedName == "default" &&
@@ -6530,9 +6593,11 @@ internal sealed partial class ModuleBinder
                         var aliasExported = !localVisibilityOnly &&
                             (implicitlyExports || IsExported(importEquals.Modifiers));
                         var entityNames = new string[entityParts.Count];
+                        var entitySpans = new TextSpan[entityParts.Count];
                         for (var partIndex = 0; partIndex < entityParts.Count; partIndex++)
                         {
                             entityNames[partIndex] = entityParts[partIndex].Name;
+                            entitySpans[partIndex] = entityParts[partIndex].Span;
                         }
 
                         _resolver.RegisterNamespaceAlias(
@@ -6544,9 +6609,11 @@ internal sealed partial class ModuleBinder
                             namespacePath,
                             importEquals.Name.Value,
                             entityNames,
+                            entitySpans,
                             IsExported(importEquals.Modifiers),
                             importEquals.Span,
-                            blockDeclarations!);
+                            blockDeclarations!,
+                            blockScope);
                     }
 
                     break;
@@ -7198,7 +7265,8 @@ internal sealed partial class ModuleBinder
         ModuleBinder Target,
         string LocalName,
         TextSpan NodeSpan,
-        bool IsTypeOnly);
+        bool IsTypeOnly,
+        bool IsExported);
 
     private readonly record struct AliasValueClassification(
         bool HasValueMeaning,
@@ -7216,7 +7284,9 @@ internal sealed partial class ModuleBinder
         ModuleBinder Target,
         string ImportedName,
         TextSpan Span,
-        string NamespacePath);
+        string NamespacePath,
+        string LocalName,
+        TextSpan DeclarationSpan);
 
     private sealed record ImportValidation(
         ModuleEdge Edge,
@@ -7225,7 +7295,8 @@ internal sealed partial class ModuleBinder
         TextSpan Span,
         bool IsDefault,
         ImportedValueSymbol? ValueAlias = null,
-        string? LocalName = null);
+        string? LocalName = null,
+        ImportBindingInfo? Binding = null);
 
     private sealed record StarExportDirective(ModuleBinder Target, string RawSpecifier, TextSpan StatementSpan, bool IsTypeOnly);
 

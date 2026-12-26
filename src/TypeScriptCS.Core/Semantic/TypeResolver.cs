@@ -5240,6 +5240,26 @@ public sealed class TypeResolver
         return scope;
     }
 
+    internal NamespaceScope? FindNamespaceScopeUnresolved(IReadOnlyList<string> path, int count)
+    {
+        if (count <= 0 || !_namespaces.TryGetValue(path[0], out var scope))
+        {
+            return null;
+        }
+
+        for (var i = 1; i < count; i++)
+        {
+            if (!scope.Namespaces.TryGetValue(path[i], out var nested))
+            {
+                return null;
+            }
+
+            scope = nested;
+        }
+
+        return scope;
+    }
+
     internal void InheritOuterNamespaceScopes(TypeResolver outer)
     {
         foreach (var pair in outer._namespaces)
@@ -5274,6 +5294,11 @@ public sealed class TypeResolver
             foreach (var name in outerScope.ExportedNamespaces)
             {
                 innerScope.ExportedNamespaces.Add(name);
+            }
+
+            foreach (var member in outerScope.Namespaces)
+            {
+                innerScope.Namespaces.TryAdd(member.Key, member.Value);
             }
 
             foreach (var member in outerScope.NamespaceValueDeclarations)
