@@ -736,11 +736,10 @@ public static partial class ProjectLoader
         }
         catch (ArgumentException) when (raw.IndexOf('\0') >= 0)
         {
-            // A JSON-escaped NUL is valid config text. Keep the decoded option value
-            // without routing it through Path.GetFullPath; noEmit configurations never
-            // materialize the path and must not terminate the process with an unhandled
-            // ArgumentException.
-            return raw;
+            // A JSON-escaped NUL is valid config text. Keep the decoded option value in the
+            // same absolute textual shape as Path.GetFullPath without routing it through the
+            // OS path parser; later phases decide whether the path needs to be materialized.
+            return CombinePathText(directory, raw);
         }
     }
 

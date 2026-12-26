@@ -49,7 +49,11 @@ public static class CompilerOptionValidator
             }
         }
 
+        var hasInvalidOutputPath =
+            (options.OutDir?.IndexOf('\0') ?? -1) >= 0 ||
+            (options.DeclarationDir?.IndexOf('\0') ?? -1) >= 0;
         if (!options.NoEmit &&
+            !hasInvalidOutputPath &&
             options.Composite != true &&
             string.IsNullOrEmpty(options.RootDir) &&
             !string.IsNullOrEmpty(project.ConfigPath) &&

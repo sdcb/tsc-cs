@@ -98,6 +98,55 @@ public sealed class ProjectLoaderNulPathRegressionTests
         Assert.Contains(include.ConfigDiagnostics, static diagnostic => diagnostic.Code == 18003);
     }
 
+    [Fact]
+    public void JsonEscapedNulEmitPathsReportTs5033AndContinueWritableOutputs()
+    {
+        var outDirectory = Path.Combine(
+            Path.GetTempPath(),
+            "typescriptcs-tests",
+            "nul-out-emit-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(outDirectory);
+        try
+        {
+            File.WriteAllText(
+                Path.Combine(outDirectory, "tsconfig.json"),
+                """{"compilerOptions":{"outDir":"bad\u0000dir"},"files":["main.ts"]}""");
+            File.WriteAllText(Path.Combine(outDirectory, "main.ts"), "export const x = 1;\n");
+
+            var result = Compiler.CompileProject(ProjectLoader.Load(outDirectory));
+
+            var diagnostic = Assert.Single(result.Diagnostics, static diagnostic => diagnostic.Code == 5033);
+            Assert.Contains("invalid argument", diagnostic.Message, StringComparison.Ordinal);
+            Assert.Empty(result.EmittedFiles);
+        }
+        finally
+        {
+            Directory.Delete(outDirectory, recursive: true);
+        }
+
+        var declarationDirectory = Path.Combine(
+            Path.GetTempPath(),
+            "typescriptcs-tests",
+            "nul-declaration-emit-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(declarationDirectory);
+        try
+        {
+            File.WriteAllText(
+                Path.Combine(declarationDirectory, "tsconfig.json"),
+                """{"compilerOptions":{"outDir":"dist","declaration":true,"declarationDir":"bad\u0000dir"},"files":["main.ts"]}""");
+            File.WriteAllText(Path.Combine(declarationDirectory, "main.ts"), "export const x = 1;\n");
+
+            var result = Compiler.CompileProject(ProjectLoader.Load(declarationDirectory));
+
+            Assert.Single(result.Diagnostics, static diagnostic => diagnostic.Code == 5033);
+            Assert.True(File.Exists(Path.Combine(declarationDirectory, "dist", "main.js")));
+        }
+        finally
+        {
+            Directory.Delete(declarationDirectory, recursive: true);
+        }
+    }
+
     private static CompilerProject LoadProject(string config)
     {
         var directory = CreateProject(config);

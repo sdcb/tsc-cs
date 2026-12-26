@@ -1702,24 +1702,24 @@ public sealed partial class Compiler
                 }
             }
 
+            var hadNoEmitWriteError = false;
             foreach (var result in results)
             {
-                foreach (var artifact in result.Artifacts)
-                {
-                    var directory = Path.GetDirectoryName(artifact.Path);
-                    if (!string.IsNullOrEmpty(directory))
-                    {
-                        EnsureOutputDirectory(directory, outputDirectories);
-                    }
-                }
-
-                WriteFileEmit(result, emitted, utf8, blockedOutputPaths, project.Options.EmitBOM);
+                hadNoEmitWriteError |= WriteFileEmit(
+                    result,
+                    emitted,
+                    utf8,
+                    blockedOutputPaths,
+                    project.Options.EmitBOM,
+                    outputDirectories,
+                    projectDiagnostics);
             }
 
             return false;
         }
 
         var emitSkipped = false;
+        var hadWriteError = false;
         var maxDegree = Math.Min(Environment.ProcessorCount, files.Count);
         if (files.Count <= 1 || maxDegree <= 1 ||
             hasCollisions)
@@ -1735,7 +1735,14 @@ public sealed partial class Compiler
                     moduleResolver,
                     javaScriptOptionsCache,
                     outputDirectories);
-                WriteFileEmit(result, emitted, utf8, blockedOutputPaths, project.Options.EmitBOM);
+                hadWriteError |= WriteFileEmit(
+                    result,
+                    emitted,
+                    utf8,
+                    blockedOutputPaths,
+                    project.Options.EmitBOM,
+                    outputDirectories,
+                    projectDiagnostics);
                 emitSkipped |= result.Skipped;
             }
 
@@ -1755,7 +1762,8 @@ public sealed partial class Compiler
             utf8,
             emitted,
             emitSkipped,
-            blockedOutputPaths);
+            blockedOutputPaths,
+            projectDiagnostics);
     }
 
     private static FileEmitResult[] GenerateFileEmitResultsForNoEmitOnError(
@@ -1835,13 +1843,15 @@ public sealed partial class Compiler
         UTF8Encoding utf8,
         List<string> emitted,
         bool emitSkipped,
-        IReadOnlySet<string> blockedOutputPaths)
+        IReadOnlySet<string> blockedOutputPaths,
+        List<Diagnostic> projectDiagnostics)
     {
         // Output path uniqueness was checked above. Generate a bounded batch in parallel,
         // then write it in source order on this thread to avoid concurrent directory
         // metadata contention while keeping memory bounded for large projects.
         var parallelOptions = new ParallelOptions { MaxDegreeOfParallelism = maxDegree };
         var batchSize = maxDegree;
+        var hadWriteError = false;
         for (var batchStart = 0; batchStart < files.Count; batchStart += batchSize)
         {
             var batchCount = Math.Min(batchSize, files.Count - batchStart);
@@ -1868,7 +1878,14 @@ public sealed partial class Compiler
             {
                 var result = batchResults[offset];
                 var paths = new List<string>(result.Artifacts.Count);
-                WriteFileEmit(result, paths, utf8, blockedOutputPaths, project.Options.EmitBOM);
+                hadWriteError |= WriteFileEmit(
+                    result,
+                    paths,
+                    utf8,
+                    blockedOutputPaths,
+                    project.Options.EmitBOM,
+                    outputDirectories,
+                    projectDiagnostics);
                 emitted.AddRange(paths);
                 emitSkipped |= result.Skipped;
             }
@@ -1886,7 +1903,7 @@ public sealed partial class Compiler
         ModuleResolver moduleResolver,
         ConcurrentDictionary<string, Lazy<JavaScriptEmitOptions>> javaScriptOptionsCache,
         OutputDirectoryCache outputDirectories,
-        bool ensureOutputDirectories = true)
+        bool ensureOutputDirectories = false)
     {
         if (!HasDeepStructuredStatements(file.Syntax.Statements))
         {
@@ -2029,7 +2046,17 @@ public sealed partial class Compiler
 
         void Register(string path, FileCompilation file, bool checkInputOverwrite = true)
         {
-            var fullPath = PathUtilities.GetFullPath(path);
+            string fullPath;
+            try
+            {
+                fullPath = PathUtilities.GetFullPath(path);
+            }
+            catch (Exception exception) when (
+                exception is ArgumentException or NotSupportedException or PathTooLongException)
+            {
+                return;
+            }
+
             if (!outputOwners.TryGetValue(fullPath, out var owners))
             {
                 outputOwners[fullPath] = owners = [];
@@ -2060,9 +2087,19 @@ public sealed partial class Compiler
                 if (resolveJsonModule && project.Options.OutDir is not null)
                 {
                     var jsonOutputPath = Path.Combine(project.Options.OutDir, relative);
-                    var sameAsInput = comparison.Equals(
-                        PathUtilities.GetFullPath(jsonOutputPath),
-                        PathUtilities.GetFullPath(file.Source.FilePath));
+                    bool sameAsInput;
+                    try
+                    {
+                        sameAsInput = comparison.Equals(
+                            PathUtilities.GetFullPath(jsonOutputPath),
+                            PathUtilities.GetFullPath(file.Source.FilePath));
+                    }
+                    catch (Exception exception) when (
+                        exception is ArgumentException or NotSupportedException or PathTooLongException)
+                    {
+                        sameAsInput = false;
+                    }
+
                     if (!sameAsInput)
                     {
                         Register(jsonOutputPath, file);
@@ -2160,7 +2197,7 @@ public sealed partial class Compiler
         ModuleResolver moduleResolver,
         ConcurrentDictionary<string, Lazy<JavaScriptEmitOptions>> javaScriptOptionsCache,
         OutputDirectoryCache outputDirectories,
-        bool ensureOutputDirectories = true)
+        bool ensureOutputDirectories = false)
     {
         var artifacts = new List<EmitArtifact>(2);
         if (file.IsDeclarationFile || project.TypeDirectiveFiles.Contains(file.Source.FilePath))
@@ -2236,7 +2273,7 @@ public sealed partial class Compiler
         }
 
         var baseName = Path.GetFileNameWithoutExtension(relative);
-        var sourcePathInMap = Path.GetRelativePath(outputDirectory, file.Source.FilePath).Replace('\\', '/');
+        var sourcePathInMap = GetEmitRelativePath(outputDirectory, file.Source.FilePath);
         if (!project.Options.EmitDeclarationOnly)
         {
             var generatedFileName = baseName + GetJavaScriptOutputExtension(file.Source.FilePath, project.Options);
@@ -2292,7 +2329,7 @@ public sealed partial class Compiler
             var declarationDiagnosticCount = file.Diagnostics.Count;
             var declarationFileName = baseName + GetDeclarationOutputExtension(file.Source.FilePath);
             var declarationPath = Path.Combine(declarationOutputDirectory, declarationFileName);
-            var declarationSourcePathInMap = Path.GetRelativePath(declarationOutputDirectory, file.Source.FilePath).Replace('\\', '/');
+            var declarationSourcePathInMap = GetEmitRelativePath(declarationOutputDirectory, file.Source.FilePath);
             var strictNullChecks = project.Options.EffectiveStrictNullChecks;
             if (project.Options.DeclarationMap)
             {
@@ -2356,44 +2393,127 @@ public sealed partial class Compiler
         outputDirectories.Ensure(directory);
     }
 
-    private static void WriteFileEmit(
+    private static string GetEmitRelativePath(string directory, string sourcePath)
+    {
+        try
+        {
+            return Path.GetRelativePath(directory, sourcePath).Replace('\\', '/');
+        }
+        catch (Exception exception) when (
+            exception is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return sourcePath.Replace('\\', '/');
+        }
+    }
+
+    private static bool WriteFileEmit(
         FileEmitResult result,
         List<string> emitted,
         UTF8Encoding utf8,
         IReadOnlySet<string> blockedOutputPaths,
-        bool emitBom)
+        bool emitBom,
+        OutputDirectoryCache outputDirectories,
+        List<Diagnostic> projectDiagnostics)
     {
+        var hadError = false;
         foreach (var artifact in result.Artifacts)
         {
-            if (blockedOutputPaths.Contains(PathUtilities.GetFullPath(artifact.Path)))
+            if (artifact.Path.IndexOf('\0') >= 0)
+            {
+                var outputDirectory = Path.GetDirectoryName(artifact.Path) ?? string.Empty;
+                ReportWriteError(
+                    projectDiagnostics,
+                    artifact.Path,
+                    $"mkdir {outputDirectory.Replace('\\', '/')}: invalid argument");
+                hadError = true;
+                continue;
+            }
+
+            string fullPath;
+            try
+            {
+                fullPath = PathUtilities.GetFullPath(artifact.Path);
+            }
+            catch (Exception exception) when (
+                exception is ArgumentException or NotSupportedException or PathTooLongException)
+            {
+                ReportWriteError(projectDiagnostics, artifact.Path, exception.Message);
+                hadError = true;
+                continue;
+            }
+
+            if (blockedOutputPaths.Contains(fullPath))
             {
                 continue;
             }
 
-            if (artifact.Bytes is not null)
+            var directory = Path.GetDirectoryName(artifact.Path);
+            try
             {
-                File.WriteAllBytes(artifact.Path, artifact.Bytes);
+                if (!string.IsNullOrEmpty(directory))
+                {
+                    outputDirectories.Ensure(directory);
+                }
             }
-            else if (artifact.Text is not null)
+            catch (Exception exception) when (
+                exception is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or PathTooLongException)
             {
-                if (emitBom && !artifact.Path.EndsWith(".map", StringComparison.OrdinalIgnoreCase))
-                {
-                    var textBytes = utf8.GetBytes(artifact.Text);
-                    var bytes = new byte[textBytes.Length + 3];
-                    bytes[0] = 0xEF;
-                    bytes[1] = 0xBB;
-                    bytes[2] = 0xBF;
-                    Buffer.BlockCopy(textBytes, 0, bytes, 3, textBytes.Length);
-                    File.WriteAllBytes(artifact.Path, bytes);
-                }
-                else
-                {
-                    File.WriteAllText(artifact.Path, artifact.Text, utf8);
-                }
+                ReportWriteError(
+                    projectDiagnostics,
+                    artifact.Path,
+                    $"mkdir {(directory ?? string.Empty).Replace('\\', '/')}: {exception.Message}");
+                hadError = true;
+                continue;
             }
 
-            emitted.Add(artifact.Path);
+            try
+            {
+                if (artifact.Bytes is not null)
+                {
+                    File.WriteAllBytes(artifact.Path, artifact.Bytes);
+                }
+                else if (artifact.Text is not null)
+                {
+                    if (emitBom && !artifact.Path.EndsWith(".map", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var textBytes = utf8.GetBytes(artifact.Text);
+                        var bytes = new byte[textBytes.Length + 3];
+                        bytes[0] = 0xEF;
+                        bytes[1] = 0xBB;
+                        bytes[2] = 0xBF;
+                        Buffer.BlockCopy(textBytes, 0, bytes, 3, textBytes.Length);
+                        File.WriteAllBytes(artifact.Path, bytes);
+                    }
+                    else
+                    {
+                        File.WriteAllText(artifact.Path, artifact.Text, utf8);
+                    }
+                }
+
+                emitted.Add(artifact.Path);
+            }
+            catch (Exception exception) when (
+                exception is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or PathTooLongException)
+            {
+                ReportWriteError(
+                    projectDiagnostics,
+                    artifact.Path,
+                    $"open {artifact.Path.Replace('\\', '/')}: {exception.Message}");
+                hadError = true;
+            }
         }
+
+        return hadError;
+    }
+
+    private static void ReportWriteError(List<Diagnostic> diagnostics, string path, string detail)
+    {
+        diagnostics.Add(new Diagnostic(
+            string.Empty,
+            default,
+            DiagnosticSeverity.Error,
+            5033,
+            DiagnosticMessages.Format(5033, path.Replace('\\', '/'), detail)));
     }
 
     private static JavaScriptEmitOptions CreateJavaScriptEmitOptions(CompilerOptions options, string moduleKind) =>
