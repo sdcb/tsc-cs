@@ -7500,7 +7500,11 @@ public sealed partial class Checker
                 "bigint" => PrimitiveType.BigInt,
                 "symbol" => PrimitiveType.Symbol,
                 "undefined" => PrimitiveType.Undefined,
-                "object" => PrimitiveType.Object,
+                "object" when StrictNullChecks => new UnionType([
+                    IntersectFlowTypes(parameter, PrimitiveType.Null),
+                    IntersectFlowTypes(parameter, PrimitiveType.Object),
+                ]),
+                "object" => IntersectFlowTypes(parameter, PrimitiveType.Object),
                 _ => null,
             };
             return impliedType is null ? parameter : IntersectFlowTypes(parameter, impliedType);
@@ -7666,6 +7670,7 @@ public sealed partial class Checker
             _ => true,
         },
         UnionType union => union.Types.Any(CanBeTruthy),
+        IntersectionType intersection => intersection.Types.All(CanBeTruthy),
         TypeParameterType parameter => parameter.Constraint is null || CanBeTruthy(parameter.Constraint),
         DeferredType => true,
         _ => true,
@@ -7684,6 +7689,7 @@ public sealed partial class Checker
             _ => false,
         },
         UnionType union => union.Types.Any(CanBeFalsy),
+        IntersectionType intersection => intersection.Types.All(CanBeFalsy),
         TypeParameterType parameter => parameter.Constraint is null || CanBeFalsy(parameter.Constraint),
         DeferredType => true,
         _ => false,
@@ -7784,6 +7790,13 @@ public sealed partial class Checker
                     nullishType.DisplayName == literal.DisplayName ||
                     nullishType.DisplayName == "void" && literal.DisplayName == "undefined");
             return matches == equal ? type : PrimitiveType.Never;
+        }
+
+        if (type is IntersectionType intersection && (looseNullish || strictNullish))
+        {
+            var containsMatchingNullish = intersection.Types.Any(member =>
+                ContainsMatchingNullish(member, looseNullish, literal.DisplayName));
+            return containsMatchingNullish == equal ? type : PrimitiveType.Never;
         }
 
         if (looseNullish || strictNullish)
@@ -8226,6 +8239,27 @@ public sealed partial class Checker
 
     private static bool IsNullishType(TsType type) =>
         TypeRelations.Materialize(type) is PrimitiveType { DisplayName: "null" or "undefined" };
+
+    private static bool ContainsMatchingNullish(TsType rawType, bool loose, string targetName, int depth = 0)
+    {
+        if (depth > 8)
+        {
+            return false;
+        }
+
+        var type = TypeRelations.Materialize(rawType);
+        return type switch
+        {
+            PrimitiveType { DisplayName: "null" or "undefined" or "void" } primitive =>
+                loose || primitive.DisplayName == targetName ||
+                primitive.DisplayName == "void" && targetName == "undefined",
+            UnionType union => union.Types.Any(member =>
+                ContainsMatchingNullish(member, loose, targetName, depth + 1)),
+            IntersectionType intersection => intersection.Types.Any(member =>
+                ContainsMatchingNullish(member, loose, targetName, depth + 1)),
+            _ => false,
+        };
+    }
 
     private static bool OptionalChainContainmentRemovesNullish(
         SyntaxKind operatorToken,
