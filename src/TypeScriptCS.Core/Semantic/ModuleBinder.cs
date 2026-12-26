@@ -6453,14 +6453,14 @@ internal sealed partial class ModuleBinder
                     for (var declarationIndex = 0; declarationIndex < declarations.Count; declarationIndex++)
                     {
                         var declaration = declarations[declarationIndex];
+                        var variableFlags = variableStatement.DeclarationList.DeclarationKind switch
+                        {
+                            SyntaxKind.VarKeyword => SymbolFlags.FunctionScopedVariable,
+                            SyntaxKind.LetKeyword or SyntaxKind.ConstKeyword or SyntaxKind.UsingKeyword => SymbolFlags.BlockScopedVariable,
+                            _ => SymbolFlags.None,
+                        };
                         if (declaration.Name is IdentifierNameSyntax variableName)
                         {
-                            var variableFlags = variableStatement.DeclarationList.DeclarationKind switch
-                            {
-                                SyntaxKind.VarKeyword => SymbolFlags.FunctionScopedVariable,
-                                SyntaxKind.LetKeyword or SyntaxKind.ConstKeyword or SyntaxKind.UsingKeyword => SymbolFlags.BlockScopedVariable,
-                                _ => SymbolFlags.None,
-                            };
                             RecordBlockDeclaration(variableName.Value, variableFlags);
                             if (NamespaceValueExists(namespacePath, variableName.Value))
                             {
@@ -6480,6 +6480,21 @@ internal sealed partial class ModuleBinder
                                     IsTypeResolved = true,
                                 },
                                 !localVisibilityOnly && (implicitlyExports || IsExported(variableStatement.Modifiers)));
+                        }
+                        else
+                        {
+                            var boundNames = new List<IdentifierNameSyntax>();
+                            CollectBoundIdentifierNames(declaration.Name, boundNames);
+                            for (var boundIndex = 0; boundIndex < boundNames.Count; boundIndex++)
+                            {
+                                var boundName = boundNames[boundIndex];
+                                RecordBlockDeclaration(boundName.Value, variableFlags);
+                                if (NamespaceValueExists(namespacePath, boundName.Value))
+                                {
+                                    NamespaceValuesOverriddenByValue.Add(
+                                        GetNamespaceValueKey(namespacePath, boundName.Value));
+                                }
+                            }
                         }
                     }
 

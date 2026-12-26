@@ -46,7 +46,7 @@ public sealed class SemanticBundleAndSmokeTests
               "files": ["src/index.ts"]
             }
             """,
-            ("src/index.ts", "let key: WeakKeyTypes;\nkey.symbol;\n"));
+            ("src/index.ts", "declare let key: WeakKeyTypes;\nkey.symbol;\n"));
 
         var result = Compiler.CompileProject(ProjectLoader.Load(project.Directory));
 

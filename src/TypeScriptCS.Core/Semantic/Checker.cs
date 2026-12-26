@@ -7777,15 +7777,7 @@ public sealed partial class Checker
             return false;
         }
 
-        if (!isTopLevelVariable)
-        {
-            return false;
-        }
-
-        // Preserve the existing conservative handling for top-level named object/tuple
-        // bindings while allowing uninitialized top-level arrays to report TS2454 (for
-        // example when used as a for-of collection).
-        return type is ObjectType { Name: not null } or TupleType;
+        return false;
     }
 
     private static bool AllowsUnassignedValue(TsType rawType, int depth = 0)
@@ -23776,7 +23768,10 @@ public sealed partial class Checker
                     : property with { Type = boundType };
             }
 
-            if (propertyName == "prototype" && objectType.ConstructSignatures.Count > 0)
+            if (propertyName == "prototype" &&
+                objectType.ConstructSignatures.Count > 0 &&
+                objectType.Name is { } classValueName &&
+                classValueName.StartsWith("typeof ", StringComparison.Ordinal))
             {
                 return new TsProperty(propertyName, objectType.ConstructSignatures[0].InstanceType, false, false);
             }
@@ -24018,7 +24013,10 @@ public sealed partial class Checker
                     return true;
                 }
 
-                if (propertyName == "prototype" && objectType.ConstructSignatures.Count > 0)
+                if (propertyName == "prototype" &&
+                    objectType.ConstructSignatures.Count > 0 &&
+                    objectType.Name is { } classValueName &&
+                    classValueName.StartsWith("typeof ", StringComparison.Ordinal))
                 {
                     propertyType = objectType.ConstructSignatures[0].InstanceType;
                     return true;
@@ -24835,17 +24833,18 @@ public sealed partial class Checker
 
     private bool TryGetObjectPrototypePropertyType(string propertyName, out TsType propertyType)
     {
-        if (_types.TryGetValue("Object", out var localObject) &&
-            localObject is InterfaceSymbol localObjectInterface &&
-            TryGetInstantiatedInterfaceProperty(localObjectInterface, PrimitiveType.Object, propertyName, out propertyType))
-        {
-            return true;
-        }
-
         if (_libraries is not null &&
             _libraries.TryGetType("Object", out var libraryObject) &&
             libraryObject is InterfaceSymbol libraryObjectInterface &&
             TryGetInstantiatedInterfaceProperty(libraryObjectInterface, PrimitiveType.Object, propertyName, out propertyType))
+        {
+            return true;
+        }
+
+        if (_module?.Syntax.IsExternalModule != true &&
+            _types.TryGetValue("Object", out var localObject) &&
+            localObject is InterfaceSymbol localObjectInterface &&
+            TryGetInstantiatedInterfaceProperty(localObjectInterface, PrimitiveType.Object, propertyName, out propertyType))
         {
             return true;
         }
@@ -24904,7 +24903,8 @@ public sealed partial class Checker
             return true;
         }
 
-        if (_types.TryGetValue(interfaceName, out var localType) &&
+        if (_module?.Syntax.IsExternalModule != true &&
+            _types.TryGetValue(interfaceName, out var localType) &&
             localType is InterfaceSymbol localInterface &&
             TryGetInstantiatedInterfaceProperty(localInterface, PrimitiveType.Object, propertyName, out propertyType))
         {
@@ -24924,24 +24924,6 @@ public sealed partial class Checker
     {
         TsType BindReceiverThis(TsType type) => TypeRelations.SubstituteThis(type, receiverType);
 
-        if (!isReadonly &&
-            _types.TryGetValue("Array", out var localArray) &&
-            localArray is InterfaceSymbol localArrayInterface &&
-            TryGetInstantiatedInterfaceProperty(localArrayInterface, elementType, propertyName, out propertyType))
-        {
-            propertyType = BindReceiverThis(propertyType);
-            return true;
-        }
-
-        if (isReadonly &&
-            _types.TryGetValue("ReadonlyArray", out var localReadonly) &&
-            localReadonly is InterfaceSymbol localReadonlyInterface &&
-            TryGetInstantiatedInterfaceProperty(localReadonlyInterface, elementType, propertyName, out propertyType))
-        {
-            propertyType = BindReceiverThis(propertyType);
-            return true;
-        }
-
         if (_libraries is not null)
         {
             var libraryArrayName = isReadonly ? "ReadonlyArray" : "Array";
@@ -24952,7 +24934,24 @@ public sealed partial class Checker
                 propertyType = BindReceiverThis(propertyType);
                 return true;
             }
+        }
 
+        if (_module?.Syntax.IsExternalModule != true && !isReadonly &&
+            _types.TryGetValue("Array", out var localArray) &&
+            localArray is InterfaceSymbol localArrayInterface &&
+            TryGetInstantiatedInterfaceProperty(localArrayInterface, elementType, propertyName, out propertyType))
+        {
+            propertyType = BindReceiverThis(propertyType);
+            return true;
+        }
+
+        if (_module?.Syntax.IsExternalModule != true && isReadonly &&
+            _types.TryGetValue("ReadonlyArray", out var localReadonly) &&
+            localReadonly is InterfaceSymbol localReadonlyInterface &&
+            TryGetInstantiatedInterfaceProperty(localReadonlyInterface, elementType, propertyName, out propertyType))
+        {
+            propertyType = BindReceiverThis(propertyType);
+            return true;
         }
 
         propertyType = PrimitiveType.Any;
@@ -24968,16 +24967,6 @@ public sealed partial class Checker
         }
 
         var hasWrapperInterface = false;
-        if (_types.TryGetValue("String", out var localString) &&
-            localString is InterfaceSymbol localStringInterface)
-        {
-            hasWrapperInterface = true;
-            if (TryGetInstantiatedInterfaceProperty(localStringInterface, PrimitiveType.String, propertyName, out propertyType))
-            {
-                return true;
-            }
-        }
-
         if (_libraries is not null && _libraries.TryGetType("String", out var libraryString))
         {
             hasWrapperInterface = true;
@@ -24988,16 +24977,28 @@ public sealed partial class Checker
             }
         }
 
-        if (_types.TryGetValue("Object", out var localObject) &&
-            localObject is InterfaceSymbol localObjectInterface &&
-            TryGetInstantiatedInterfaceProperty(localObjectInterface, PrimitiveType.String, propertyName, out propertyType))
+        if (_libraries is not null && _libraries.TryGetType("Object", out var libraryObject) &&
+            libraryObject is InterfaceSymbol libraryObjectInterface &&
+            TryGetInstantiatedInterfaceProperty(libraryObjectInterface, PrimitiveType.String, propertyName, out propertyType))
         {
             return true;
         }
 
-        if (_libraries is not null && _libraries.TryGetType("Object", out var libraryObject) &&
-            libraryObject is InterfaceSymbol libraryObjectInterface &&
-            TryGetInstantiatedInterfaceProperty(libraryObjectInterface, PrimitiveType.String, propertyName, out propertyType))
+        if (_module?.Syntax.IsExternalModule != true &&
+            _types.TryGetValue("String", out var localString) &&
+            localString is InterfaceSymbol localStringInterface)
+        {
+            hasWrapperInterface = true;
+            if (TryGetInstantiatedInterfaceProperty(localStringInterface, PrimitiveType.String, propertyName, out propertyType))
+            {
+                return true;
+            }
+        }
+
+        if (_module?.Syntax.IsExternalModule != true &&
+            _types.TryGetValue("Object", out var localObject) &&
+            localObject is InterfaceSymbol localObjectInterface &&
+            TryGetInstantiatedInterfaceProperty(localObjectInterface, PrimitiveType.String, propertyName, out propertyType))
         {
             return true;
         }
@@ -25024,16 +25025,6 @@ public sealed partial class Checker
         // primitive member both hid TS2339 errors and erased method return types
         // such as Number.prototype.toString(): string.
         var hasWrapperInterface = false;
-        if (_types.TryGetValue(wrapperName, out var localWrapper) &&
-            localWrapper is InterfaceSymbol localWrapperInterface)
-        {
-            hasWrapperInterface = true;
-            if (TryGetInstantiatedInterfaceProperty(localWrapperInterface, primitive, propertyName, out propertyType))
-            {
-                return true;
-            }
-        }
-
         if (_libraries is not null && _libraries.TryGetType(wrapperName, out var libraryWrapper))
         {
             hasWrapperInterface = true;
@@ -25045,18 +25036,29 @@ public sealed partial class Checker
         }
 
         if (wrapperName != "Object" &&
-            _types.TryGetValue("Object", out var localObject) &&
-            localObject is InterfaceSymbol localObjectInterface &&
-            TryGetInstantiatedInterfaceProperty(localObjectInterface, primitive, propertyName, out propertyType))
-        {
-            return true;
-        }
-
-        if (wrapperName != "Object" &&
             _libraries is not null &&
             _libraries.TryGetType("Object", out var libraryObject) &&
             libraryObject is InterfaceSymbol libraryObjectInterface &&
             TryGetInstantiatedInterfaceProperty(libraryObjectInterface, primitive, propertyName, out propertyType))
+        {
+            return true;
+        }
+
+        if (_module?.Syntax.IsExternalModule != true &&
+            _types.TryGetValue(wrapperName, out var localWrapper) &&
+            localWrapper is InterfaceSymbol localWrapperInterface)
+        {
+            hasWrapperInterface = true;
+            if (TryGetInstantiatedInterfaceProperty(localWrapperInterface, primitive, propertyName, out propertyType))
+            {
+                return true;
+            }
+        }
+
+        if (_module?.Syntax.IsExternalModule != true && wrapperName != "Object" &&
+            _types.TryGetValue("Object", out var localObject) &&
+            localObject is InterfaceSymbol localObjectInterface &&
+            TryGetInstantiatedInterfaceProperty(localObjectInterface, primitive, propertyName, out propertyType))
         {
             return true;
         }
