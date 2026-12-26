@@ -692,16 +692,27 @@ public static partial class ProjectLoader
 
     private static string ResolvePathString(string raw, string directory, string projectDirectory)
     {
-        if (raw.StartsWith("${configDir}", StringComparison.OrdinalIgnoreCase))
+        try
         {
-            var substituted = raw.StartsWith("${configDir}", StringComparison.Ordinal)
-                ? "./" + raw[12..]
-                : raw;
-            return Path.GetFullPath(
-                Path.Combine(projectDirectory, substituted.Replace('/', Path.DirectorySeparatorChar)));
-        }
+            if (raw.StartsWith("${configDir}", StringComparison.OrdinalIgnoreCase))
+            {
+                var substituted = raw.StartsWith("${configDir}", StringComparison.Ordinal)
+                    ? "./" + raw[12..]
+                    : raw;
+                return Path.GetFullPath(
+                    Path.Combine(projectDirectory, substituted.Replace('/', Path.DirectorySeparatorChar)));
+            }
 
-        return Path.GetFullPath(Path.Combine(directory, raw.Replace('/', Path.DirectorySeparatorChar)));
+            return Path.GetFullPath(Path.Combine(directory, raw.Replace('/', Path.DirectorySeparatorChar)));
+        }
+        catch (ArgumentException) when (raw.IndexOf('\0') >= 0)
+        {
+            // A JSON-escaped NUL is valid config text. Keep the decoded option value
+            // without routing it through Path.GetFullPath; noEmit configurations never
+            // materialize the path and must not terminate the process with an unhandled
+            // ArgumentException.
+            return raw;
+        }
     }
 
     private static void ApplyNullableBoolean(JsonElement element, string property, Action<bool> apply)
