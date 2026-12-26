@@ -721,6 +721,49 @@ public sealed class TypeDirectiveResolutionWaveTests
         Assert.DoesNotContain(project.PathOf("node_modules/@types/pkg/types.d.ts"), loaded.TypeDirectiveFiles);
     }
 
+    [Fact]
+    public void AutomaticTypesExportsAppliesVersionedTypesCondition()
+    {
+        using var project = TemporaryProject.Create(
+            ("tsconfig.json", """
+                { "compilerOptions": { "strict": true, "noEmit": true, "types": ["pkg"] }, "files": ["main.ts"] }
+                """),
+            ("main.ts", "export const x: number = modern;\n"),
+            ("node_modules/@types/pkg/package.json", """
+                { "name": "@types/pkg", "version": "1.0.0", "exports": { "types@>=7.0.0": "./modern.d.ts", "default": "./legacy.d.ts" } }
+                """),
+            ("node_modules/@types/pkg/modern.d.ts", "declare const modern: number;\n"),
+            ("node_modules/@types/pkg/legacy.d.ts", "declare const legacy: number;\n"));
+
+        var loaded = ProjectLoader.Load(project.Directory);
+        var result = Compiler.CompileProject(loaded, emit: false);
+
+        Assert.False(result.HasErrors);
+        Assert.Contains(project.PathOf("node_modules/@types/pkg/modern.d.ts"), loaded.TypeDirectiveFiles);
+    }
+
+    [Theory]
+    [InlineData("../outside.d.ts")]
+    [InlineData("./node_modules/index.d.ts")]
+    public void AutomaticTypesExportsRejectsInvalidTarget(string target)
+    {
+        using var project = TemporaryProject.Create(
+            ("tsconfig.json", """
+                { "compilerOptions": { "strict": true, "noEmit": true, "types": ["pkg"] }, "files": ["main.ts"] }
+                """),
+            ("main.ts", "export {};\n"),
+            ("node_modules/@types/pkg/package.json", """
+                { "name": "@types/pkg", "version": "1.0.0", "exports": { "types": "TARGET" } }
+                """.Replace("TARGET", target, StringComparison.Ordinal)),
+            ("node_modules/@types/outside.d.ts", "export {};\n"),
+            ("node_modules/@types/pkg/node_modules/index.d.ts", "export {};\n"));
+
+        var loaded = ProjectLoader.Load(project.Directory);
+        var result = Compiler.CompileProject(loaded, emit: false);
+
+        Assert.Contains(result.Diagnostics, static diagnostic => diagnostic.Code == 2688);
+    }
+
     private sealed class TemporaryProject : IDisposable
     {
         private TemporaryProject(string directory)

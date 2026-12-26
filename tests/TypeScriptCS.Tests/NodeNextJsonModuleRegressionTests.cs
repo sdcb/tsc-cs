@@ -223,6 +223,26 @@ public sealed class NodeNextJsonModuleRegressionTests
             ("loosey.cts", LooseyCts));
     }
 
+    [Fact]
+    public void InvalidJsonUsesTs1327AndTs1328DiagnosticCodes()
+    {
+        const string config = """
+            { "compilerOptions": { "resolveJsonModule": true, "noEmit": true }, "files": ["data.json"] }
+            """;
+
+        Assert.Equal(
+            [new CompiledDiagnostic("data.json", 1, 2, 1327, "String literal with double quotes expected.")],
+            CompileProject(config, ("data.json", "{a:1}")));
+        Assert.Equal(
+            [new CompiledDiagnostic(
+                "data.json",
+                1,
+                4,
+                1328,
+                "Property value can only be string literal, numeric literal, 'true', 'false', 'null', object literal or array literal.")],
+            CompileProject(config, ("data.json", "[1,,2]")));
+    }
+
     private static string CreateConfig(string moduleKind, string filesJson) => $$"""
         {
           "compilerOptions": {

@@ -114,7 +114,14 @@ internal sealed class JsonModuleParser
 
             if (_bytes.Span[_position] != (byte)'"')
             {
-                Report(1136, _position, 1);
+                var invalidNameStart = _position;
+                while (_position < _bytes.Length &&
+                       _bytes.Span[_position] is not ((byte)':' or (byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n' or (byte)',' or (byte)'}' or (byte)']'))
+                {
+                    _position++;
+                }
+
+                Report(1327, invalidNameStart, Math.Max(1, _position - invalidNameStart));
                 RecoverObjectEntry();
                 continue;
             }
@@ -183,7 +190,7 @@ internal sealed class JsonModuleParser
 
             if (_bytes.Span[_position] == (byte)',')
             {
-                Report(1136, _position, 1);
+                Report(1328, _position, 1);
                 _position++;
                 continue;
             }
@@ -340,7 +347,7 @@ internal sealed class JsonModuleParser
         var raw = Encoding.UTF8.GetString(_bytes.Span[start.._position]);
         if (raw is not ("true" or "false" or "null"))
         {
-            Report(1136, start, Math.Max(1, _position - start));
+            Report(raw.Length == 0 ? 1136 : 1328, start, Math.Max(1, _position - start));
         }
 
         return new JsonModulePrimitiveNode(raw, new TextSpan(start, _position - start));

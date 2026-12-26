@@ -634,6 +634,12 @@ public static partial class ProjectLoader
         string subpath,
         IReadOnlySet<string> conditions)
     {
+        var subpathForValidation = subpath.StartsWith("./", StringComparison.Ordinal) ? subpath[2..] : subpath;
+        if (subpath != "." && ContainsForbiddenExportSegment(subpathForValidation))
+        {
+            return null;
+        }
+
         if (subpath == ".")
         {
             if (IsExportsSubpathMap(exports))
@@ -734,7 +740,9 @@ public static partial class ProjectLoader
         {
             case JsonValueKind.String:
                 var target = value.GetString();
-                if (string.IsNullOrEmpty(target))
+                if (string.IsNullOrEmpty(target) ||
+                    !IsValidExportsTargetTemplate(target) ||
+                    (patternMatch is not null && ContainsForbiddenExportSegment(patternMatch)))
                 {
                     return ExportsTargetResolution.Continue;
                 }
@@ -777,7 +785,7 @@ public static partial class ProjectLoader
 
                 foreach (var property in value.EnumerateObject())
                 {
-                    if (property.Name == "default" || conditions.Contains(property.Name))
+                    if (ExportsConditionMatches(property.Name, conditions))
                     {
                         var resolved = ResolveExportsValue(packageDirectory, property.Value, conditions, patternMatch, appendMatch);
                         if (resolved.ShouldStop)
@@ -791,6 +799,41 @@ public static partial class ProjectLoader
             default:
                 return ExportsTargetResolution.Continue;
         }
+    }
+
+    private static bool ExportsConditionMatches(string condition, IReadOnlySet<string> conditions)
+    {
+        if (condition == "default" || conditions.Contains(condition))
+        {
+            return true;
+        }
+
+        return conditions.Contains("types") &&
+               condition.StartsWith("types@", StringComparison.Ordinal) &&
+               ModuleResolver.IsApplicableTypesVersionRange(condition["types@".Length..]);
+    }
+
+    private static bool IsValidExportsTargetTemplate(string target)
+    {
+        if (!target.StartsWith("./", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        return !ContainsForbiddenExportSegment(target[2..]);
+    }
+
+    private static bool ContainsForbiddenExportSegment(string value)
+    {
+        foreach (var segment in value.Split(['/', '\\'], StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (segment is "." or ".." or "node_modules")
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static bool IsExportsSubpathMap(JsonElement value)
