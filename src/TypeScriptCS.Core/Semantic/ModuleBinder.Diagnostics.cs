@@ -143,7 +143,7 @@ internal sealed partial class ModuleBinder
         IReadOnlyList<string> fromNamespacePath,
         int depth)
     {
-        if (depth > 16 || targetPath.Count == 0)
+        if (depth > 256 || targetPath.Count == 0)
         {
             return SymbolFlags.None;
         }
@@ -209,9 +209,17 @@ internal sealed partial class ModuleBinder
         }
 
         var prefixScope = _resolver.FindNamespaceScope(prefixPath);
-        if (prefixScope is null || prefixScope.AliasTargetPath is { Count: > 0 })
+        if (prefixScope?.AliasTargetPath is { Count: > 0 })
         {
             return SymbolFlags.None;
+        }
+
+        if (prefixScope is null)
+        {
+            var importedPrefix = ResolveImportedNamespacePrefixBinder(prefixPath);
+            return importedPrefix is null
+                ? SymbolFlags.None
+                : ResolveExportedNamespaceMemberFlags(importedPrefix, memberName);
         }
 
         var flags = SymbolFlags.None;
@@ -236,6 +244,54 @@ internal sealed partial class ModuleBinder
             {
                 flags |= SymbolFlags.NamespaceModule;
             }
+        }
+
+        return flags;
+    }
+
+    private ModuleBinder? ResolveImportedNamespacePrefixBinder(IReadOnlyList<string> path)
+    {
+        if (path.Count == 0 ||
+            !_module.Values.TryGetValue(path[0], out var rootValue) ||
+            rootValue is null)
+        {
+            return null;
+        }
+
+        var binder = ResolveNamespaceTarget(this, rootValue);
+        for (var i = 1; i < path.Count && binder is not null; i++)
+        {
+            var lookup = Context.LookupExport(binder, path[i]);
+            if (lookup.Status != ExportLookupStatus.Found ||
+                lookup.Binding is not { ValueSymbol: { } valueSymbol } binding ||
+                ResolveNamespaceTarget(binding.Owner, valueSymbol) is not { } nested)
+            {
+                return null;
+            }
+
+            binder = nested;
+        }
+
+        return binder;
+    }
+
+    private SymbolFlags ResolveExportedNamespaceMemberFlags(ModuleBinder binder, string memberName)
+    {
+        var lookup = Context.LookupExport(binder, memberName);
+        if (lookup.Status != ExportLookupStatus.Found || lookup.Binding is not { } binding)
+        {
+            return SymbolFlags.None;
+        }
+
+        var flags = SymbolFlags.None;
+        if (binding.TypeSymbol is { } typeSymbol)
+        {
+            flags |= SymbolFlagsAdapter.GetFlags(typeSymbol);
+        }
+
+        if (binding.ValueSymbol is { } valueSymbol)
+        {
+            flags |= SymbolFlagsAdapter.GetFlags(valueSymbol);
         }
 
         return flags;
