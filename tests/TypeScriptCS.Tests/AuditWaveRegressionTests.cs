@@ -1857,6 +1857,49 @@ public sealed class AuditWaveRegressionTests
         Assert.DoesNotContain(result.Diagnostics, static diagnostic => diagnostic.Code == 6059);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void UnrelatedOptionErrorSuppressesRootDirContainmentDiagnostic(bool useSourceRoot)
+    {
+        var rootOption = useSourceRoot
+            ? "\"sourceRoot\": \"/src\","
+            : "\"mapRoot\": \"maps\",";
+        var config =
+            "{\"compilerOptions\":{\"sourceMap\":true," + rootOption +
+            "\"emitDeclarationOnly\":true,\"noEmit\":true,\"module\":\"esnext\",\"moduleResolution\":\"bundler\"}," +
+            "\"files\":[\"src/main.ts\"]}";
+        using var root = TemporaryProject.CreateRawIn(
+            "app",
+            config,
+            ("app/src/main.ts", "import { x } from \"../../shared/dep\";\nexport const y = x;\n"),
+            ("shared/dep.ts", "export const x: number = 1;\n"));
+
+        var result = Compiler.CompileProject(ProjectLoader.Load(Path.Combine(root.Directory, "app")), emit: false);
+
+        var diagnostic = Assert.Single(result.Diagnostics);
+        Assert.Equal(5069, diagnostic.Code);
+    }
+
+    [Fact]
+    public void UnknownCompilerOptionDoesNotSuppressRootDirContainmentDiagnostic()
+    {
+        var config =
+            "{\"compilerOptions\":{\"sourceMap\":true,\"sourceRoot\":\"/src\",\"bogus\":true," +
+            "\"noEmit\":true,\"module\":\"esnext\",\"moduleResolution\":\"bundler\"}," +
+            "\"files\":[\"src/main.ts\"]}";
+        using var root = TemporaryProject.CreateRawIn(
+            "app",
+            config,
+            ("app/src/main.ts", "import { x } from \"../../shared/dep\";\nexport const y = x;\n"),
+            ("shared/dep.ts", "export const x: number = 1;\n"));
+
+        var result = Compiler.CompileProject(ProjectLoader.Load(Path.Combine(root.Directory, "app")), emit: false);
+
+        Assert.Contains(result.Diagnostics, static diagnostic => diagnostic.Code == 5023);
+        Assert.Contains(result.Diagnostics, static diagnostic => diagnostic.Code == 6059);
+    }
+
     private static Dictionary<string, object?> CreateDeclarationOptions() =>
         new()
         {

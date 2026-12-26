@@ -135,6 +135,15 @@ public sealed partial class Compiler
             project.ConfigDiagnostics.Any(static diagnostic =>
                 diagnostic.Severity == DiagnosticSeverity.Error &&
                 diagnostic.Code is 5023 or 5024 or 5025 or 6046);
+        // Provenance: pinned typescript-go internal/compiler/program.go
+        // GetDiagnosticsOfAnyProgram short-circuits per-file include/semantic diagnostics
+        // after program-level option or file-resolution diagnostics. Config parsing diagnostics
+        // such as unknown options remain non-short-circuiting and can coexist with TS6059.
+        var hasRootDirBlockingProgramErrors =
+            projectDiagnostics.Any(static diagnostic => diagnostic.Severity == DiagnosticSeverity.Error) ||
+            project.ConfigDiagnostics.Any(static diagnostic =>
+                diagnostic.Severity == DiagnosticSeverity.Error &&
+                diagnostic.Code is 6053 or 6054 or 6231 or 6504);
         var allProjectDiagnostics = project.ConfigDiagnostics
             .Concat(projectDiagnostics)
             .ToList();
@@ -188,8 +197,11 @@ public sealed partial class Compiler
             .ToHashSet();
         ReportTypeReferenceDiagnostics(typeReferenceDiagnostics);
         ReportTypeReferenceDiagnostics(referenceLibraryDiagnostics);
-        ReportTypeReferenceDiagnostics(rootDirDiagnostics.Located);
-        allProjectDiagnostics.AddRange(rootDirDiagnostics.Global);
+        if (!hasRootDirBlockingProgramErrors && syntaxErrorModules.Count == 0)
+        {
+            ReportTypeReferenceDiagnostics(rootDirDiagnostics.Located);
+            allProjectDiagnostics.AddRange(rootDirDiagnostics.Global);
+        }
         var preBindDiagnosticCounts = graph.Modules.ToDictionary(
             static module => module,
             static module => module.Diagnostics.Count);
