@@ -10517,6 +10517,10 @@ public sealed partial class Checker
             case SpreadAssignmentSyntax spread:
                 ScanExpressionAssignments(spread.Expression, name, declarationSpan, container, raw, containers);
                 break;
+            case ClassElementSyntax classElement:
+                // Object-literal methods and accessors execute in their own function scope.
+                ScanClassMembers([classElement], name, declarationSpan, container, raw, containers);
+                break;
             case JsxAttributeSyntax attribute:
                 if (attribute.Initializer is { } attributeInitializer)
                 {
