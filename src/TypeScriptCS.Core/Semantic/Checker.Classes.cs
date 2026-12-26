@@ -8975,10 +8975,125 @@ public sealed partial class Checker
     {
         var start = Math.Clamp(container.Start, 0, _sourceFile.Source.Length);
         var end = Math.Clamp(container.End, start, _sourceFile.Source.Length);
-        var relative = _sourceFile.Source.Bytes[start..end].IndexOf(keyword);
-        return relative >= 0
-            ? new TextSpan(start + relative, keyword.Length)
-            : container;
+        var bytes = _sourceFile.Source.Bytes[start..end];
+        for (var index = 0; index < bytes.Length;)
+        {
+            var current = bytes[index];
+            if (IsWhitespace(current))
+            {
+                index++;
+                continue;
+            }
+
+            if (current == (byte)'/' && index + 1 < bytes.Length)
+            {
+                if (bytes[index + 1] == (byte)'/')
+                {
+                    index += 2;
+                    while (index < bytes.Length && bytes[index] is not ((byte)'\r' or (byte)'\n'))
+                    {
+                        index++;
+                    }
+
+                    continue;
+                }
+
+                if (bytes[index + 1] == (byte)'*')
+                {
+                    index += 2;
+                    while (index + 1 < bytes.Length &&
+                           !(bytes[index] == (byte)'*' && bytes[index + 1] == (byte)'/'))
+                    {
+                        index++;
+                    }
+
+                    index = Math.Min(bytes.Length, index + 2);
+                    continue;
+                }
+            }
+
+            if (current is (byte)'\'' or (byte)'"' or (byte)'`')
+            {
+                var quote = current;
+                index++;
+                while (index < bytes.Length)
+                {
+                    if (bytes[index] == (byte)'\\')
+                    {
+                        index = Math.Min(bytes.Length, index + 2);
+                        continue;
+                    }
+
+                    if (bytes[index] == quote)
+                    {
+                        index++;
+                        break;
+                    }
+
+                    index++;
+                }
+
+                continue;
+            }
+
+            if (keyword.Length > 0 &&
+                index + keyword.Length <= bytes.Length &&
+                bytes.Slice(index, keyword.Length).SequenceEqual(keyword) &&
+                (!IsIdentifierPart(keyword[0]) ||
+                 ((index == 0 || !IsIdentifierPart(bytes[index - 1])) &&
+                  (index + keyword.Length == bytes.Length ||
+                   !IsIdentifierPart(bytes[index + keyword.Length])))))
+            {
+                return new TextSpan(start + index, keyword.Length);
+            }
+
+            if (IsIdentifierPart(current))
+            {
+                index++;
+                while (index < bytes.Length && IsIdentifierPart(bytes[index]))
+                {
+                    index++;
+                }
+
+                continue;
+            }
+
+            index++;
+        }
+
+        return container;
+
+        static bool IsWhitespace(byte value) =>
+            value is (byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n' or 0x0b or 0x0c;
+
+        static bool IsIdentifierPart(byte value) =>
+            value is (>= (byte)'a' and <= (byte)'z') or
+                (>= (byte)'A' and <= (byte)'Z') or
+                (>= (byte)'0' and <= (byte)'9') or
+                (byte)'_' or (byte)'$' or >= 0x80;
+    }
+
+    private void ReportGeneratorGrammar(bool isGenerator, bool isAmbient, bool hasBody, TextSpan declarationSpan)
+    {
+        if (!isGenerator)
+        {
+            return;
+        }
+
+        if (isAmbient)
+        {
+            Report(
+                FindKeywordSpan(declarationSpan, "*"u8),
+                1221,
+                DiagnosticMessages.Format(1221));
+        }
+        else if (!hasBody)
+        {
+            Report(
+                FindKeywordSpan(declarationSpan, "*"u8),
+                1222,
+                DiagnosticMessages.Format(1222));
+        }
     }
 
     private void ReportAmbientAsyncDeclaration(
@@ -9324,6 +9439,11 @@ public sealed partial class Checker
             namespacePath);
         var isAmbientFunction =
             inAmbientContext || (declaration.Modifiers & SyntaxModifiers.Declare) != 0;
+        ReportGeneratorGrammar(
+            declaration.IsGenerator,
+            isAmbientFunction,
+            hasBody: declaration.Body is not null,
+            declaration.Span);
         if (isAmbientFunction)
         {
             ReportAmbientAsyncDeclaration(
@@ -9673,6 +9793,11 @@ public sealed partial class Checker
             case MethodDeclarationSyntax methodDeclaration:
                 CheckDecoratorsGrammar(methodDeclaration.Decorators, environment, namespacePath);
                 CheckNameGrammar(methodDeclaration.Name, environment, namespacePath);
+                ReportGeneratorGrammar(
+                    methodDeclaration.IsGenerator,
+                    inAmbientContext,
+                    hasBody: methodDeclaration.Body is not null,
+                    methodDeclaration.Span);
                 // Provenance: pinned typescript-go internal/checker/checker.go
                 // checkMethodDeclaration reports TS1245 on the declaration name after grammar checks.
                 if ((methodDeclaration.Modifiers & SyntaxModifiers.Abstract) != 0 &&

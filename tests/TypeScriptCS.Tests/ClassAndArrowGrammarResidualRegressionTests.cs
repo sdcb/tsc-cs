@@ -79,6 +79,83 @@ public sealed class ClassAndArrowGrammarResidualRegressionTests
         Assert.Empty(CompileProject("case.ts", "export const f = <T>(x: T) => x;", "esnext"));
     }
 
+    [Fact]
+    public void AmbientAndOverloadGeneratorsReportTs1221OrTs1222()
+    {
+        Assert.Equal(
+            [(1, 17, 1221)],
+            Compile("declare function* g(): Iterable<number>;"));
+        Assert.Equal(
+            [(1, 19, 1221)],
+            Compile("declare class C { *m(): Iterable<number>; }"));
+        Assert.Equal(
+            [(1, 9, 1222)],
+            Compile("""
+                function* g(): Iterable<number>;
+                function* g() { yield 1; }
+                """));
+        Assert.Equal(
+            [(2, 3, 1222)],
+            Compile("""
+                class C {
+                  *m(): Iterable<number>;
+                  *m() { yield 1; }
+                }
+                """));
+
+        Assert.Empty(Compile("""
+            declare function g(): Iterable<number>;
+            function g(): Iterable<number>;
+            function* g() { yield 1; }
+            declare class C { m(): Iterable<number>; }
+            class D { *m() { yield 1; } }
+            """));
+    }
+
+    [Fact]
+    public void AmbientModifierSpansSkipCommentsAndPreserveDirectives()
+    {
+        Assert.Equal(
+            [(5, 3, 1040)],
+            Compile("""
+                declare namespace N {
+                  export
+                  /* async
+                     note */
+                  async function f(): Promise<void>;
+                }
+                """));
+        Assert.Equal(
+            [(5, 3, 1038)],
+            Compile("""
+                declare namespace N {
+                  export
+                  /* declare
+                     note */
+                  declare const x: number;
+                }
+                """));
+        Assert.Equal(
+            [(6, 3, 1040)],
+            Compile("""
+                declare namespace N {
+                  export
+                  // @ts-ignore
+                  /* async
+                     note */
+                  async function f(): Promise<void>;
+                }
+                """));
+        Assert.Empty(Compile("""
+            declare namespace N {
+              export
+              /* async */
+              // @ts-ignore
+              async function f(): Promise<void>;
+            }
+            """));
+    }
+
     private static (int Line, int Column, int Code)[] Compile(string source) =>
         TestCompiler.CompileDiagnosticsWithPositions(source, target: "esnext", module: "esnext")
             .Select(static diagnostic => (diagnostic.Line, diagnostic.Column, diagnostic.Code))
