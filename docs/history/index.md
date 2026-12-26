@@ -5,7 +5,7 @@ people and AI agents who want to understand what happened in what order and whic
 to read next.
 
 - **Current state:** [`README.md`](../../README.md) and [`STATE.md`](../../STATE.md)
-- **Current remaining gaps:** [`remaining-gaps-20261225.md`](../research/remaining-gaps-20261225.md)
+- **Current remaining gaps:** [`feature-audit-status.md`](../research/feature-audit-status.md)
 - **Latest wave record:** [`Experiment 0021`](experiments/0021-full-repository-correctness-audit-wave.md)
 - **Contributor / agent rules:** [`AGENTS.md`](../../AGENTS.md)
 
@@ -62,7 +62,7 @@ the `tscs` naming and package IDs unchanged.
 | 0018 | [Experiment 0018: tscs structural performance sprint](experiments/0018-tscs-structural-performance-sprint.md) | 2026-12-25 | Historical | 2,122 tests; frozen gates unchanged and passing; quiet 3800X A/B `0.669× / 0.610× / 0.577×` vs `v0.3.0` (medium/declarations/huge-file); final vs Go `0.936× / 0.749× / 0.643× / 0.344×`; four-tool run PASS, 252 samples |
 | 0019 | [Experiment 0019: tscs correctness-first wave](experiments/0019-tscs-correctness-wave.md) | 2026-12-25 | Historical | 63 commits after `v0.3.1`; 2,413 tests; curated 179/27/3 PASS; held-out v1–v8 0 candidate mismatches; robustness 432/432; VSCode subset 5/5; core real-project checks green; r6 Vue/Hono residual recorded |
 | 0020 | [Experiment 0020: incremental, watch, and LSP bootstrap design](experiments/0020-tscs-incremental-watch-lsp.md) | 2026-12-25 | Design only | Syntax-tree reuse boundary, invalidation model, LSP diagnostics loop, differential validation, and kill criteria; no incremental/LSP code merged |
-| 0021 | [Experiment 0021: full-repository correctness audit wave](experiments/0021-full-repository-correctness-audit-wave.md) | 2026-12-25/26 | Final freeze verified; release held | Final AOT `a7508c5` (SHA-256 `9C771191…943B`): xUnit 2,902/2,902, curated 179/27/3 PASS, held-out v1–v9 574/39/127 with 0 candidate mismatches, robustness 432/432, VSCode 5/5, real projects 4/4; 3800X declarations 1.049×/1.039×, huge-file 1.041×/1.049×; 167-entry ledger, open blockers and partial coverage keep `0.4.0` held |
+| 0021 | [Experiment 0021: full-repository correctness audit wave](experiments/0021-full-repository-correctness-audit-wave.md) | 2026-12-25/26 | **Latest** — final freeze verified; release held | Final AOT `a7508c5` (SHA-256 `9C771191…943B`): xUnit 2,902/2,902, curated 179/27/3 PASS, held-out v1–v9 574/39/127 with 0 candidate mismatches, robustness 432/432, VSCode 5/5, real projects 4/4; 3800X declarations 1.049×/1.039×, huge-file 1.041×/1.049×; 167-entry ledger, open blockers and partial coverage keep `0.4.0` held |
 
 ## Wave logs
 
@@ -93,12 +93,12 @@ the `tscs` naming and package IDs unchanged.
 | [Wave-2 checker gap map](../research/checker-gap-map.md) | 2026-12-23 | Historical snapshot | Analysis of the 70 failing wave-2 curated configurations |
 | [Extra conformance probes](../research/extra-probes.md) | 2026-12-23 | Historical snapshot | Exploratory probes beyond the pinned wave-6 manifest; frozen manifest unchanged |
 | [Remaining coverage and performance gaps](../research/remaining-gaps-20261224.md) | 2026-12-24 | Historical snapshot | Reproducible remaining gaps after wave 0016; superseded by [Experiment 0017](experiments/0017-tscs-overnight-correctness-verification-and-performance.md) |
-| [Remaining correctness and performance gaps](../research/remaining-gaps-20261225.md) | 2026-12-25 | **Current** | Frozen-gate baseline, 25-config exploratory held-out mismatch clusters, object-literal probe gaps, and profile-guided next performance experiments |
+| [Remaining correctness and performance gaps](../research/remaining-gaps-20261225.md) | 2026-12-25 | Historical snapshot (superseded by [Experiment 0021](experiments/0021-full-repository-correctness-audit-wave.md)) | Frozen-gate baseline, 25-config exploratory held-out mismatch clusters, object-literal probe gaps, and profile-guided next performance experiments |
 
 ## Recommended reading paths
 
-- **Quick overview:** [`README.md`](../../README.md) → [`STATE.md`](../../STATE.md) → [`Experiment 0019`](experiments/0019-tscs-correctness-wave.md)
-- **Next-wave backlog:** [`remaining-gaps-20261225.md`](../research/remaining-gaps-20261225.md)
+- **Quick overview:** [`README.md`](../../README.md) → [`STATE.md`](../../STATE.md) → [`Experiment 0021`](experiments/0021-full-repository-correctness-audit-wave.md)
+- **Next-wave backlog:** [`feature-audit-status.md`](../research/feature-audit-status.md)
 - **How the project evolved:** follow the timeline table from order 1 to 5, then read experiments in numeric order.
 - **Methodology and verification model:** [`phase-one.md`](../architecture/phase-one.md) → [`benchmark-design.md`](../research/benchmark-design.md) → [`conformance-runner.md`](../research/conformance-runner.md) → [`conformance-regression-gate.md`](../research/conformance-regression-gate.md)
 - **AI agents / contributors:** read [`AGENTS.md`](../../AGENTS.md) first, then this index and the latest gap note before editing.
