@@ -27896,7 +27896,22 @@ public sealed partial class Checker
                 element,
                 element.Expression,
                 writeOnly: !recordRead);
-            if (TryGetReadonlyIndexSignatureForElementAccess(baseType, indexType, out var readonlyIndexOwner))
+            var materializedElementIndex = TypeRelations.Materialize(indexType);
+            if (TypeOperations.TryGetLiteralKey(materializedElementIndex, out var elementPropertyName) &&
+                TryGetPropertyMetadataForWrite(baseType, elementPropertyName, out var elementProperty))
+            {
+                var constructorWritable = _constructorWritablePropertyNames is not null &&
+                    _constructorWritablePropertyNames.Contains(elementPropertyName) &&
+                    UnwrapParentheses(element.Expression) is ThisExpressionSyntax;
+                if (elementProperty.IsReadonly && !constructorWritable)
+                {
+                    Report(
+                        element.ArgumentExpression.Span,
+                        2540,
+                        DiagnosticMessages.Format(2540, elementProperty.Name));
+                }
+            }
+            else if (TryGetReadonlyIndexSignatureForElementAccess(baseType, indexType, out var readonlyIndexOwner))
             {
                 Report(element.Span, 2542, DiagnosticMessages.Format(2542, readonlyIndexOwner));
             }

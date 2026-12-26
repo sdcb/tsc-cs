@@ -140,4 +140,73 @@ public sealed class IndexSignatureWriteApplicabilityRegressionTests
             [(3, 7, 2322, "Type 'number' is not assignable to type 'string'.")],
             diagnostics);
     }
+
+    [Fact]
+    public void CompositeElementAccessPrefersExplicitWritableProperties()
+    {
+        const string source = """
+            declare const unionString:
+              | { readonly [key: string]: number; writable: number }
+              | { readonly [key: string]: number; writable: number };
+            unionString["writable"] = 1;
+            declare const intersectionString: { readonly [key: string]: number } & { writable: number };
+            intersectionString["writable"] = 1;
+            declare const unionNumber:
+              | { readonly [key: number]: number; 0: number }
+              | { readonly [key: number]: number; 0: number };
+            unionNumber[0] = 1;
+            declare const intersectionNumber: { readonly [key: number]: number } & { 0: number };
+            intersectionNumber[0] = 1;
+            declare const unionTemplate:
+              | { readonly [key: `data-${string}`]: number; "data-known": number }
+              | { readonly [key: `data-${string}`]: number; "data-known": number };
+            unionTemplate["data-known"] = 1;
+            """;
+
+        Assert.Empty(TestCompiler.CompileDiagnostics(source));
+    }
+
+    [Fact]
+    public void CompositeElementAccessReportsExplicitReadonlyPropertyAsTS2540()
+    {
+        const string unionSource = """
+            declare const target:
+              | { readonly [key: string]: number; readonly locked: number }
+              | { readonly [key: string]: number; readonly locked: number };
+            target.locked = 1;
+            target["locked"] = 2;
+            """;
+        Assert.Equal(
+            [(4, 8, 2540, "Cannot assign to 'locked' because it is a read-only property."),
+             (5, 8, 2540, "Cannot assign to 'locked' because it is a read-only property.")],
+            TestCompiler.CompileDiagnosticsWithPositions(unionSource));
+
+        const string intersectionSource = """
+            declare const target: { readonly [key: string]: number } & { readonly locked: number };
+            target.locked = 1;
+            target["locked"] = 2;
+            """;
+        Assert.Equal(
+            [(2, 8, 2540, "Cannot assign to 'locked' because it is a read-only property."),
+             (3, 8, 2540, "Cannot assign to 'locked' because it is a read-only property.")],
+            TestCompiler.CompileDiagnosticsWithPositions(intersectionSource));
+    }
+
+    [Fact]
+    public void GenericNumberKeysDoNotSelectReadonlyNumberIndexSignatures()
+    {
+        const string source = """
+            declare const both: { readonly [key: number]: number; [key: string]: number };
+            declare const readonlyNumberOnly: { readonly [key: number]: number };
+            function write<K extends number>(key: K) {
+              both[key] = 1;
+              readonlyNumberOnly[key] = 1;
+            }
+            function writeLiteral<K extends 0 | 1>(key: K) {
+              both[key] = 1;
+            }
+            """;
+
+        Assert.Empty(TestCompiler.CompileDiagnostics(source));
+    }
 }

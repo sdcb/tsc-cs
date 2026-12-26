@@ -5505,6 +5505,14 @@ public static class TypeRelations
         }
 
         var indexKeyType = Materialize(rawIndexKeyType);
+        if (keyType is TypeParameterType &&
+            indexKeyType is not PrimitiveType { DisplayName: "string" })
+        {
+            // Open generic keys do not select number/symbol/template index signatures
+            // eagerly; the string index remains the fallback in the checker.
+            return false;
+        }
+
         switch (indexKeyType)
         {
             case PrimitiveType { DisplayName: "string" }:
