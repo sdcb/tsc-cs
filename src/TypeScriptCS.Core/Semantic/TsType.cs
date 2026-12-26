@@ -11193,6 +11193,18 @@ public static class TypeRelations
             return false;
         }
 
+        var sourceAccessibility = ClassConstructSignatureMetadataStore.GetAccessibility(source);
+        var targetAccessibility = ClassConstructSignatureMetadataStore.GetAccessibility(target);
+        if (sourceAccessibility > targetAccessibility)
+        {
+            failure = new RelationFailure(
+                $"Type '{FormatConstructorSignatureDisplay(source)}' is not assignable to type '{FormatConstructorSignatureDisplay(target)}'.",
+                [
+                    $"  Cannot assign a '{AccessibilityDisplayName(sourceAccessibility)}' constructor type to a '{AccessibilityDisplayName(targetAccessibility)}' constructor type.",
+                ]);
+            return false;
+        }
+
         if (IsFunctionAssignableTo(
                 new FunctionType(
                     source.Parameters,
@@ -11342,6 +11354,15 @@ public static class TypeRelations
 
         return true;
     }
+
+    private static string AccessibilityDisplayName(
+        ClassConstructSignatureMetadataStore.ConstructorAccessibility accessibility) =>
+        accessibility switch
+        {
+            ClassConstructSignatureMetadataStore.ConstructorAccessibility.Private => "private",
+            ClassConstructSignatureMetadataStore.ConstructorAccessibility.Protected => "protected",
+            _ => "public",
+        };
 
     private static string FormatConstructorSignatureDisplay(ConstructorType signature)
     {

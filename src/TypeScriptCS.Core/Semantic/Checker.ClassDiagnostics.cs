@@ -2259,8 +2259,12 @@ public sealed partial class Checker
                 }
 
                 var referencedName = referencedClass.Name?.Value ?? "default";
-                var incompleteSource = new ObjectType($"typeof {referencedName}", () => []);
-                if (TypeRelations.TryCheckAssignable(incompleteSource, targetConstructor, out var failure))
+                var sourceType = CreateExplicitConstructorHeritageSourceType(
+                        referencedClass,
+                        namespacePath,
+                        referencedName) ??
+                    new ObjectType($"typeof {referencedName}", () => []);
+                if (TypeRelations.TryCheckAssignable(sourceType, targetConstructor, out var failure))
                 {
                     continue;
                 }
@@ -2273,7 +2277,7 @@ public sealed partial class Checker
 
                 var message = DiagnosticMessages.Format(
                     2345,
-                    incompleteSource.DisplayName,
+                    sourceType.DisplayName,
                     FormatConstructorTypeDisplayName(targetConstructor));
                 if (failure.Chain.Count > 0)
                 {
@@ -2283,6 +2287,35 @@ public sealed partial class Checker
                 Report(argument.Span, 2345, message);
             }
         }
+    }
+
+    private ObjectType? CreateExplicitConstructorHeritageSourceType(
+        ClassDeclarationSyntax referencedClass,
+        IReadOnlyList<string> namespacePath,
+        string referencedName)
+    {
+        if (!referencedClass.Members.Any(static member => member is ConstructorDeclarationSyntax))
+        {
+            return null;
+        }
+
+        var classSymbol = ResolveClassSymbol(namespacePath, referencedClass);
+        var instanceType = classSymbol?.Type ?? new ObjectType($"typeof {referencedName}", () => []);
+        var environment = instanceType is ObjectType { TypeArguments: { } typeArguments }
+            ? typeArguments
+            : _resolver.CreateTypeArgumentMap(referencedClass.TypeParameters);
+        var constructSignatures = ResolveClassConstructSignatures(
+            referencedClass,
+            instanceType,
+            environment,
+            referencedName);
+        return constructSignatures.Count > 0
+            ? new ObjectType(
+                $"typeof {referencedName}",
+                () => [],
+                environment,
+                constructSignatures: constructSignatures)
+            : null;
     }
 
     private static void CollectHeritageCallExpressions(
@@ -2600,7 +2633,8 @@ public sealed partial class Checker
             constructor.Parameters.Select(static parameter =>
                 $"{(parameter.IsRest ? "..." : string.Empty)}{parameter.Name}" +
                 $"{(parameter.IsOptional && !parameter.IsRest ? "?" : string.Empty)}: {parameter.Type.DisplayName}"));
-        return $"new {typeParameterPrefix}({parameters}) => {constructor.InstanceType.DisplayName}";
+        var keyword = constructor.IsAbstract ? "abstract new" : "new";
+        return $"{keyword} {typeParameterPrefix}({parameters}) => {constructor.InstanceType.DisplayName}";
     }
 
     private Dictionary<ClassDeclarationSyntax, HashSet<ClassDeclarationSyntax>> GetClassHeritageTypeQueryDependencies()

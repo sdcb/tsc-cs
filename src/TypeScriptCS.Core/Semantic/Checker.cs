@@ -70,7 +70,16 @@ internal static class FunctionOverloadMetadataStore
 // table keyed by the constructor signature instance (as with non-null return metadata).
 internal static class ClassConstructSignatureMetadataStore
 {
+    internal enum ConstructorAccessibility
+    {
+        Public,
+        Protected,
+        Private,
+    }
+
     private static readonly ConditionalWeakTable<ConstructorType, object> AbstractConstructSignatures = new();
+    private static readonly ConditionalWeakTable<ConstructorType, object> ProtectedConstructSignatures = new();
+    private static readonly ConditionalWeakTable<ConstructorType, object> PrivateConstructSignatures = new();
     private static readonly object Marker = new();
 
     internal static void MarkAbstract(ConstructorType signature) =>
@@ -78,6 +87,26 @@ internal static class ClassConstructSignatureMetadataStore
 
     internal static bool IsAbstract(ConstructorType signature) =>
         AbstractConstructSignatures.TryGetValue(signature, out _);
+
+    internal static void MarkAccessibility(ConstructorType signature, ConstructorAccessibility accessibility)
+    {
+        switch (accessibility)
+        {
+            case ConstructorAccessibility.Protected:
+                ProtectedConstructSignatures.GetValue(signature, static _ => Marker);
+                break;
+            case ConstructorAccessibility.Private:
+                PrivateConstructSignatures.GetValue(signature, static _ => Marker);
+                break;
+        }
+    }
+
+    internal static ConstructorAccessibility GetAccessibility(ConstructorType signature) =>
+        PrivateConstructSignatures.TryGetValue(signature, out _)
+            ? ConstructorAccessibility.Private
+            : ProtectedConstructSignatures.TryGetValue(signature, out _)
+                ? ConstructorAccessibility.Protected
+                : ConstructorAccessibility.Public;
 }
 
 public sealed partial class Checker
@@ -2248,6 +2277,7 @@ public sealed partial class Checker
         // getSignaturesOfSymbol / getDefaultConstructSignatures. A class value exposes every
         // syntactic constructor overload; only when no constructor is declared does it inherit
         // the base constructor's construct signatures.
+        var visibleConstructors = GetVisibleClassConstructors(declaration);
         var parameterLists = ResolveClassConstructorParameterLists(declaration, environment, null);
         var typeParameters = TypeResolver.GetTypeParameters(environment, declaration.TypeParameters);
         var isAbstract = (declaration.Modifiers & SyntaxModifiers.Abstract) != 0;
@@ -2265,16 +2295,20 @@ public sealed partial class Checker
                 ClassConstructSignatureMetadataStore.MarkAbstract(signature);
             }
 
+            if (i < visibleConstructors.Count)
+            {
+                ClassConstructSignatureMetadataStore.MarkAccessibility(
+                    signature,
+                    GetConstructorAccessibility(visibleConstructors[i]));
+            }
+
             signatures[i] = signature;
         }
 
         return signatures;
     }
 
-    private IReadOnlyList<IReadOnlyList<ParameterType>> ResolveClassConstructorParameterLists(
-        ClassDeclarationSyntax declaration,
-        IReadOnlyDictionary<string, TsType> environment,
-        HashSet<ClassDeclarationSyntax>? visited)
+    private static List<ConstructorDeclarationSyntax> GetVisibleClassConstructors(ClassDeclarationSyntax declaration)
     {
         var visibleConstructors = new List<ConstructorDeclarationSyntax>();
         var previousMemberWasConstructor = false;
@@ -2298,6 +2332,32 @@ public sealed partial class Checker
             visibleConstructors.Add(constructor);
             previousMemberWasConstructor = true;
         }
+
+        return visibleConstructors;
+    }
+
+    private static ClassConstructSignatureMetadataStore.ConstructorAccessibility GetConstructorAccessibility(
+        ConstructorDeclarationSyntax constructor)
+    {
+        if ((constructor.Modifiers & SyntaxModifiers.Private) != 0)
+        {
+            return ClassConstructSignatureMetadataStore.ConstructorAccessibility.Private;
+        }
+
+        if ((constructor.Modifiers & SyntaxModifiers.Protected) != 0)
+        {
+            return ClassConstructSignatureMetadataStore.ConstructorAccessibility.Protected;
+        }
+
+        return ClassConstructSignatureMetadataStore.ConstructorAccessibility.Public;
+    }
+
+    private IReadOnlyList<IReadOnlyList<ParameterType>> ResolveClassConstructorParameterLists(
+        ClassDeclarationSyntax declaration,
+        IReadOnlyDictionary<string, TsType> environment,
+        HashSet<ClassDeclarationSyntax>? visited)
+    {
+        var visibleConstructors = GetVisibleClassConstructors(declaration);
 
         if (visibleConstructors.Count > 0)
         {
