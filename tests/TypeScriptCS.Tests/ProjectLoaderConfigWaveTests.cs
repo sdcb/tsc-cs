@@ -644,7 +644,10 @@ public sealed class ProjectLoaderConfigWaveTests
     {
         using var project = TemporaryProject.Create(
             ("node_modules/cfg/package.json", $$"""
-                { "name": "cfg", "exports": {{exportsLiteral}} }
+                { "name": "cfg", "exports": {{exportsLiteral}}, "tsconfig": "./root-field.json" }
+                """),
+            ("node_modules/cfg/root-field.json", """
+                { "compilerOptions": { "strict": false, "target": "es2021" } }
                 """),
             ("node_modules/cfg/sub/package.json", """
                 { "name": "cfg-sub", "tsconfig": "./nested.json" }
@@ -664,6 +667,33 @@ public sealed class ProjectLoaderConfigWaveTests
         Assert.Empty(loaded.ConfigDiagnostics);
         Assert.True(loaded.Options.EffectiveStrict);
         Assert.Equal("es2022", loaded.Options.Target);
+    }
+
+    [Fact]
+    public void ExtendsActiveExportsMismatchContinuesSearchingAncestorNodeModules()
+    {
+        using var project = TemporaryProject.Create(
+            ("node_modules/cfg/package.json", """
+                { "name": "cfg", "exports": "./root.json" }
+                """),
+            ("node_modules/cfg/root.json", """
+                { "compilerOptions": { "strict": false, "target": "es2021" } }
+                """),
+            ("app/node_modules/cfg/package.json", """
+                { "name": "cfg", "exports": { "./other": "./other.json" } }
+                """),
+            ("app/node_modules/cfg/other.json", """
+                { "compilerOptions": { "strict": true, "target": "es2022" } }
+                """),
+            ("app/tsconfig.json", """
+                { "extends": "cfg", "compilerOptions": { "noEmit": true }, "files": ["main.ts"] }
+                """),
+            ("app/main.ts", "export const value = 1;\n"));
+
+        var loaded = ProjectLoader.Load(Path.Combine(project.Directory, "app"));
+        Assert.Empty(loaded.ConfigDiagnostics);
+        Assert.False(loaded.Options.EffectiveStrict);
+        Assert.Equal("es2021", loaded.Options.Target);
     }
 
     [Fact]

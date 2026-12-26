@@ -511,10 +511,7 @@ public static partial class ProjectLoader
             var subpath = subpathParts.Length == 0
                 ? "."
                 : "./" + string.Join('/', subpathParts) + (hasTrailingSlash ? "/" : string.Empty);
-            var exportResolution = ResolveConfigExports(packageDirectory, exports, subpath);
-            return exportResolution.Path is not null
-                ? exportResolution
-                : ConfigLookupResult.Unresolved;
+            return ResolveConfigExports(packageDirectory, exports, subpath);
         }
 
         var fileCandidate = ResolveBareConfigFile(candidate);
@@ -532,10 +529,9 @@ public static partial class ProjectLoader
         else if (hasRootExports)
         {
             // Provenance: pinned internal/module/resolver.go NestedPackageJsonInfo. When the
-            // root exports property is present but inactive, nested subpath shortcut lookup is
-            // skipped and the root package information remains authoritative.
-            tsconfigPath = ReadPackageTsconfigField(packageRoot);
-            fieldBaseDirectory = packageDirectory;
+            // root exports property is present but inactive, subpath lookup skips package
+            // tsconfig fields and can only use the nested default configuration or fail.
+            tsconfigPath = null;
         }
         else
         {
