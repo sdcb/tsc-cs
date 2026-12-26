@@ -1722,6 +1722,47 @@ public sealed partial class Compiler
         var moduleResolver = new ModuleResolver(project.Options);
         var javaScriptOptionsCache = new ConcurrentDictionary<string, Lazy<JavaScriptEmitOptions>>(StringComparer.Ordinal);
         var outputDirectories = new OutputDirectoryCache();
+        if (project.Options.NoEmitOnError)
+        {
+            if (hasCollisions)
+            {
+                return true;
+            }
+
+            var results = GenerateFileEmitResultsForNoEmitOnError(
+                project,
+                files,
+                relativePaths,
+                projectFileIndex,
+                resolveJsonModule,
+                moduleResolver,
+                javaScriptOptionsCache,
+                outputDirectories);
+            foreach (var result in results)
+            {
+                if (result.Skipped)
+                {
+                    return true;
+                }
+            }
+
+            foreach (var result in results)
+            {
+                foreach (var artifact in result.Artifacts)
+                {
+                    var directory = Path.GetDirectoryName(artifact.Path);
+                    if (!string.IsNullOrEmpty(directory))
+                    {
+                        EnsureOutputDirectory(directory, outputDirectories);
+                    }
+                }
+
+                WriteFileEmit(result, emitted, utf8, blockedOutputPaths, project.Options.EmitBOM);
+            }
+
+            return false;
+        }
+
         var emitSkipped = false;
         var maxDegree = Math.Min(Environment.ProcessorCount, files.Count);
         if (files.Count <= 1 || maxDegree <= 1 ||
@@ -1759,6 +1800,70 @@ public sealed partial class Compiler
             emitted,
             emitSkipped,
             blockedOutputPaths);
+    }
+
+    private static FileEmitResult[] GenerateFileEmitResultsForNoEmitOnError(
+        CompilerProject project,
+        IReadOnlyList<FileCompilation> files,
+        string[] relativePaths,
+        Dictionary<string, SourceFileSyntax> projectFileIndex,
+        bool resolveJsonModule,
+        ModuleResolver moduleResolver,
+        ConcurrentDictionary<string, Lazy<JavaScriptEmitOptions>> javaScriptOptionsCache,
+        OutputDirectoryCache outputDirectories)
+    {
+        // NoEmitOnError requires a complete emit preflight before any output is written:
+        // collision diagnostics are already collected above, and declaration diagnostics are
+        // produced while generating declarations. Keep the generated artifacts in memory and
+        // defer directory creation/writes until every file has passed.
+        var results = new FileEmitResult[files.Count];
+        var maxDegree = Math.Min(Environment.ProcessorCount, files.Count);
+        if (files.Count <= 1 || maxDegree <= 1)
+        {
+            for (var index = 0; index < files.Count; index++)
+            {
+                results[index] = GenerateFileEmitWithSufficientStack(
+                    project,
+                    files[index],
+                    relativePaths[index],
+                    projectFileIndex,
+                    resolveJsonModule,
+                    moduleResolver,
+                    javaScriptOptionsCache,
+                    outputDirectories,
+                    ensureOutputDirectories: false);
+            }
+
+            return results;
+        }
+
+        var parallelOptions = new ParallelOptions { MaxDegreeOfParallelism = maxDegree };
+        var batchSize = maxDegree;
+        for (var batchStart = 0; batchStart < files.Count; batchStart += batchSize)
+        {
+            var start = batchStart;
+            var batchCount = Math.Min(batchSize, files.Count - start);
+            Parallel.For(
+                0,
+                batchCount,
+                parallelOptions,
+                offset =>
+                {
+                    var fileIndex = start + offset;
+                    results[fileIndex] = GenerateFileEmitWithSufficientStack(
+                        project,
+                        files[fileIndex],
+                        relativePaths[fileIndex],
+                        projectFileIndex,
+                        resolveJsonModule,
+                        moduleResolver,
+                        javaScriptOptionsCache,
+                        outputDirectories,
+                        ensureOutputDirectories: false);
+                });
+        }
+
+        return results;
     }
 
     private static bool EmitFilesInParallel(
@@ -1824,7 +1929,8 @@ public sealed partial class Compiler
         bool resolveJsonModule,
         ModuleResolver moduleResolver,
         ConcurrentDictionary<string, Lazy<JavaScriptEmitOptions>> javaScriptOptionsCache,
-        OutputDirectoryCache outputDirectories)
+        OutputDirectoryCache outputDirectories,
+        bool ensureOutputDirectories = true)
     {
         if (!HasDeepStructuredStatements(file.Syntax.Statements))
         {
@@ -1836,7 +1942,8 @@ public sealed partial class Compiler
                 resolveJsonModule,
                 moduleResolver,
                 javaScriptOptionsCache,
-                outputDirectories);
+                outputDirectories,
+                ensureOutputDirectories);
         }
 
         return RunOnLargeStack(() => GenerateFileEmit(
@@ -1847,7 +1954,8 @@ public sealed partial class Compiler
             resolveJsonModule,
             moduleResolver,
             javaScriptOptionsCache,
-            outputDirectories));
+            outputDirectories,
+            ensureOutputDirectories));
     }
 
     private sealed record EmitArtifact(string Path, string? Text, byte[]? Bytes);
@@ -2095,7 +2203,8 @@ public sealed partial class Compiler
         bool resolveJsonModule,
         ModuleResolver moduleResolver,
         ConcurrentDictionary<string, Lazy<JavaScriptEmitOptions>> javaScriptOptionsCache,
-        OutputDirectoryCache outputDirectories)
+        OutputDirectoryCache outputDirectories,
+        bool ensureOutputDirectories = true)
     {
         var artifacts = new List<EmitArtifact>(2);
         if (file.IsDeclarationFile || project.TypeDirectiveFiles.Contains(file.Source.FilePath))
@@ -2113,7 +2222,11 @@ public sealed partial class Compiler
                 project.Options.OutDir is not null)
             {
                 var jsonOutputPath = Path.Combine(project.Options.OutDir, relative);
-                EnsureOutputDirectory(Path.GetDirectoryName(jsonOutputPath)!, outputDirectories);
+                if (ensureOutputDirectories)
+                {
+                    EnsureOutputDirectory(Path.GetDirectoryName(jsonOutputPath)!, outputDirectories);
+                }
+
                 if (!string.Equals(PathUtilities.GetFullPath(jsonOutputPath), PathUtilities.GetFullPath(file.Source.FilePath), StringComparison.OrdinalIgnoreCase))
                 {
                     // Provenance: pinned typescript-go internal/printer/printer.go
@@ -2161,7 +2274,11 @@ public sealed partial class Compiler
             outputDirectory = Path.Combine(outputDirectory, relativeOutputDirectory);
         }
 
-        EnsureOutputDirectory(outputDirectory, outputDirectories);
+        if (ensureOutputDirectories)
+        {
+            EnsureOutputDirectory(outputDirectory, outputDirectories);
+        }
+
         var baseName = Path.GetFileNameWithoutExtension(relative);
         var sourcePathInMap = Path.GetRelativePath(outputDirectory, file.Source.FilePath).Replace('\\', '/');
         if (!project.Options.EmitDeclarationOnly)
@@ -2211,7 +2328,11 @@ public sealed partial class Compiler
                 }
             }
 
-            EnsureOutputDirectory(declarationOutputDirectory, outputDirectories);
+            if (ensureOutputDirectories)
+            {
+                EnsureOutputDirectory(declarationOutputDirectory, outputDirectories);
+            }
+
             var declarationDiagnosticCount = file.Diagnostics.Count;
             var declarationFileName = baseName + GetDeclarationOutputExtension(file.Source.FilePath);
             var declarationPath = Path.Combine(declarationOutputDirectory, declarationFileName);
