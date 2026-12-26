@@ -210,7 +210,10 @@ public sealed partial class Compiler
             static module => module,
             static module => module.Diagnostics.Count);
         phaseStarted = Stopwatch.GetTimestamp();
-        var bindModules = !hasBlockingProgramErrors || (options.NoLib && !hasBlockingSyntaxErrors);
+        var checksMissingCoreGlobals =
+            options.NoLib || (options.HasExplicitLib && options.Lib.Count == 0);
+        var bindModules =
+            !hasBlockingProgramErrors || (checksMissingCoreGlobals && !hasBlockingSyntaxErrors);
         if (bindModules)
         {
             graph.Context.BindModules(libraries);
@@ -242,7 +245,7 @@ public sealed partial class Compiler
         phaseStarted = Stopwatch.GetTimestamp();
         var hasMissingCoreGlobals = false;
         HashSet<string>? declaredGlobalTypes = null;
-        if (bindModules && !hasBlockingSyntaxErrors && options.NoLib)
+        if (bindModules && !hasBlockingSyntaxErrors && checksMissingCoreGlobals)
         {
             declaredGlobalTypes = graph.Modules
                 .Where(static module => !module.Syntax.IsExternalModule)
@@ -445,7 +448,7 @@ public sealed partial class Compiler
         }
 
         if (!hasBlockingProgramErrors &&
-            options.NoLib &&
+            checksMissingCoreGlobals &&
             options.EffectiveExperimentalDecorators &&
             !hasMissingCoreGlobals &&
             requiresTypedPropertyDescriptor &&

@@ -202,7 +202,21 @@ public sealed class CompilerOptions
     public IReadOnlyDictionary<string, IReadOnlyList<string>> Paths { get; set; } =
         new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
 
-    public IReadOnlyList<string> Lib { get; set; } = [];
+    private IReadOnlyList<string> _lib = [];
+
+    public IReadOnlyList<string> Lib
+    {
+        get => _lib;
+        set
+        {
+            _lib = value;
+            HasExplicitLib = true;
+        }
+    }
+
+    // Upstream keeps the distinction between an omitted `lib` option (use the target
+    // default library) and an explicit empty `lib: []` (load only reference directives).
+    public bool HasExplicitLib { get; private set; }
 
     // Explicit `types` entries requested by tsconfig. Omitted types keep the existing
     // behavior (no automatic type-package roots), while an explicit empty list selects none.

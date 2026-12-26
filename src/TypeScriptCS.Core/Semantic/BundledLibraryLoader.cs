@@ -867,7 +867,7 @@ internal sealed class BundledLibraryLoader(CompilerOptions options, IReadOnlyLis
         var directiveRoots = _additionalLibs
             .Select(static name => TryResolveReferenceLibrary(name, out var fileName) ? fileName : null)
             .OfType<string>();
-        var roots = options.Lib.Count > 0
+        var roots = options.HasExplicitLib
             ? options.Lib.Select(NormalizeLibraryName).Concat(directiveRoots).ToArray()
             : new[] { GetDefaultLibraryName(options.Target) }.Concat(directiveRoots).ToArray();
 

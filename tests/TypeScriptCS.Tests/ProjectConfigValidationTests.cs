@@ -178,6 +178,36 @@ public sealed class ProjectConfigValidationTests
     }
 
     [Fact]
+    public void ExplicitEmptyLibSkipsDefaultLibrariesAndReportsMissingCoreGlobals()
+    {
+        using var project = TemporaryProject.Create(
+            """{"compilerOptions":{"lib":[],"noEmit":true},"files":["index.ts"]}""",
+            ("index.ts", "const value: number = 1;\n"));
+
+        var loaded = ProjectLoader.Load(project.Directory);
+        Assert.True(loaded.Options.HasExplicitLib);
+
+        var diagnostics = Compiler.CompileProject(loaded, emit: false).Diagnostics.ToArray();
+        Assert.Equal(10, diagnostics.Count(static diagnostic => diagnostic.Code == 2318));
+        Assert.Equal(
+            [
+                "Cannot find global type 'Array'.",
+                "Cannot find global type 'Boolean'.",
+                "Cannot find global type 'CallableFunction'.",
+                "Cannot find global type 'Function'.",
+                "Cannot find global type 'IArguments'.",
+                "Cannot find global type 'NewableFunction'.",
+                "Cannot find global type 'Number'.",
+                "Cannot find global type 'Object'.",
+                "Cannot find global type 'RegExp'.",
+                "Cannot find global type 'String'.",
+            ],
+            diagnostics.Where(static diagnostic => diagnostic.Code == 2318)
+                .Select(static diagnostic => diagnostic.Message)
+                .ToArray());
+    }
+
+    [Fact]
     public void ReportsMissingExplicitFilesAndEmptyDiscoveredInputs()
     {
         using var missing = TemporaryProject.Create(
