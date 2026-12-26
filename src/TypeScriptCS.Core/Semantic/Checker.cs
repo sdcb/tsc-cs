@@ -11868,9 +11868,42 @@ public sealed partial class Checker
             }
         }
 
-        foreach (var argument in call.Arguments)
+        TsType[]? argumentTypes = call.Arguments.Count > 1
+            ? new TsType[call.Arguments.Count]
+            : null;
+        for (var argumentIndex = 0; argumentIndex < call.Arguments.Count; argumentIndex++)
         {
-            CheckExpression(argument);
+            var argumentType = CheckExpression(call.Arguments[argumentIndex]);
+            if (argumentTypes is not null)
+            {
+                argumentTypes[argumentIndex] = argumentType;
+            }
+        }
+
+        if (argumentTypes is not null &&
+            _libraries is not null &&
+            _libraries.TryGetType("ImportCallOptions", out var importCallOptionsSymbol))
+        {
+            var optionsTarget = TypeRelations.Materialize(importCallOptionsSymbol.Type);
+            var optionsArgument = call.Arguments[1];
+            var optionsArgumentType = argumentTypes[1];
+            var hadExcessProperties = ReportFreshObjectLiteralExcessProperties(
+                optionsArgumentType,
+                optionsTarget,
+                optionsArgument);
+            if (!hadExcessProperties)
+            {
+                var nullableOptionsTarget = new UnionType([optionsTarget, PrimitiveType.Undefined]);
+                var displayedOptionsType = GetFreshLiteralRelationDisplayType(
+                    optionsArgumentType,
+                    optionsTarget,
+                    optionsArgument);
+                ReportRelationFailure(
+                    displayedOptionsType,
+                    nullableOptionsTarget,
+                    optionsArgument.Span,
+                    2322);
+            }
         }
 
         // Provenance: pinned typescript-go internal/checker/checker.go checkImportCallExpression.

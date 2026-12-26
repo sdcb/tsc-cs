@@ -2575,7 +2575,7 @@ public sealed partial class Checker
             foreach (var extended in declaration.Extends)
             {
                 var baseType = TypeRelations.Materialize(_resolver.ResolveType(extended, environment));
-                if (baseType is ErrorType or PrimitiveType { DisplayName: "any" or "unknown" } or TypeParameterType or UnionType)
+                if (baseType is ErrorType or PrimitiveType or LiteralType or EnumType or OpaqueType or TypeParameterType or UnionType)
                 {
                     continue;
                 }

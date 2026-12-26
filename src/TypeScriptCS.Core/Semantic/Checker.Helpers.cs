@@ -3977,9 +3977,7 @@ public sealed partial class Checker
             return true;
         }
 
-        return !_types.ContainsKey("Function") &&
-            functionObject.CallSignatures.Count == 0 &&
-            functionObject.ConstructSignatures.Count == 0;
+        return ReferenceEquals(functionObject.GenericSymbol, librarySymbol);
     }
 
     private bool ContainsIntrinsicFunctionType(TsType rawType, int depth = 0)

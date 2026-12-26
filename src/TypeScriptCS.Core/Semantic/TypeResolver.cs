@@ -6707,6 +6707,18 @@ public sealed class TypeResolver
                     properties ??= new List<TsProperty>(declaration.Members.Count + 1);
                     AddArrayHeritageMembers(arrayBase, properties);
                 }
+                else if (resolvedBase is PrimitiveType or LiteralType or EnumType or OpaqueType)
+                {
+                    var heritageText = extended.Source.ToString(extended.Span).Trim();
+                    var code = resolvedBase is PrimitiveType &&
+                        heritageText is "any" or "string" or "number" or "boolean" or "never" or "unknown"
+                            ? 2840
+                            : 2312;
+                    var message = code == 2840
+                        ? DiagnosticMessages.Format(2840, resolvedBase.DisplayName)
+                        : DiagnosticMessages.Format(2312);
+                    _diagnostics.ReportError(_source, extended.Span, code, message);
+                }
                 else if (resolvedBase is TypeParameterType or UnionType)
                 {
                     _diagnostics.ReportError(_source, extended.Span, 2312, DiagnosticMessages.Format(2312));
