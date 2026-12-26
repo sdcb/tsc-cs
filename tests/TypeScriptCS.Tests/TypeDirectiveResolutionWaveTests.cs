@@ -480,6 +480,48 @@ public sealed class TypeDirectiveResolutionWaveTests
         Assert.False(result.HasErrors);
     }
 
+    [Theory]
+    [InlineData("pkg", "index.d.ts")]
+    [InlineData("pkg/sub", "sub.d.ts")]
+    public void ActivePackageExportsBlockLegacyTypesFallbackForAutomaticTypes(
+        string typeName,
+        string legacyFile)
+    {
+        using var project = TemporaryProject.Create(
+            ("tsconfig.json", """
+                {
+                  "compilerOptions": {
+                    "strict": true,
+                    "noEmit": true,
+                    "types": ["TYPENAME"]
+                  },
+                  "files": ["main.ts"]
+                }
+                """.Replace("TYPENAME", typeName, StringComparison.Ordinal)),
+            ("main.ts", "export {};\n"),
+            ("node_modules/pkg/package.json", """
+                {
+                  "name": "pkg",
+                  "exports": { "./other": "./other.d.ts" },
+                  "types": "./index.d.ts"
+                }
+                """),
+            ("node_modules/pkg/index.d.ts", "declare const legacyRoot: string;\n"),
+            ("node_modules/pkg/sub.d.ts", "declare const legacySubpath: string;\n"));
+
+        var loaded = ProjectLoader.Load(project.Directory);
+        var result = Compiler.CompileProject(loaded, emit: false);
+
+        Assert.Empty(loaded.TypeDirectiveFiles);
+        Assert.DoesNotContain(
+            loaded.SourceFiles,
+            path => path.EndsWith(legacyFile, StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(
+            result.Diagnostics,
+            diagnostic => diagnostic.Code == 2688 &&
+                          diagnostic.Message.Contains($"'{typeName}'", StringComparison.Ordinal));
+    }
+
     [Fact]
     public void WildcardTypesExpandsConfiguredTypeRootsDeterministically()
     {

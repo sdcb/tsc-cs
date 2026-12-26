@@ -400,6 +400,20 @@ public static partial class ProjectLoader
         PackageJsonLookup packages,
         bool allowExports)
     {
+        if (allowExports && options.EffectiveResolvePackageJsonExports)
+        {
+            var rootInfo = packages.Get(packageDirectory);
+            if (rootInfo.Exists && rootInfo.HasActiveExports && rootInfo.Exports is { } rootExports)
+            {
+                var exported = ResolveExportsTarget(
+                    packageDirectory,
+                    rootExports,
+                    string.IsNullOrEmpty(rest) ? "." : "./" + rest,
+                    CreateTypeDirectiveExportConditions(options));
+                return exported;
+            }
+        }
+
         if (string.IsNullOrEmpty(rest))
         {
             return ResolveDeclarationFile(packageDirectory) ??
@@ -414,23 +428,6 @@ public static partial class ProjectLoader
         catch (Exception exception) when (exception is ArgumentException or NotSupportedException or PathTooLongException)
         {
             return null;
-        }
-
-        if (allowExports && options.EffectiveResolvePackageJsonExports)
-        {
-            var info = packages.Get(packageDirectory);
-            if (info.Exists && info.HasActiveExports && info.Exports is { } exports && PackageJsonInfo.IsTruthy(exports))
-            {
-                var exported = ResolveExportsTarget(
-                    packageDirectory,
-                    exports,
-                    "./" + rest,
-                    CreateTypeDirectiveExportConditions(options));
-                if (exported is not null)
-                {
-                    return exported;
-                }
-            }
         }
 
         return ResolveDeclarationFile(candidate) ??
@@ -467,15 +464,11 @@ public static partial class ProjectLoader
                 info.Exports is { } exports &&
                 PackageJsonInfo.IsTruthy(exports))
             {
-                var exported = ResolveExportsTarget(
+                return ResolveExportsTarget(
                     fullDirectory,
                     exports,
                     ".",
                     CreateTypeDirectiveExportConditions(options));
-                if (exported is not null)
-                {
-                    return exported;
-                }
             }
 
             if (ResolveTypesVersionsTarget(fullDirectory, info) is { } versionedTarget)
