@@ -7884,6 +7884,17 @@ public sealed partial class Checker
         }
 
         var flowType = GetFlowType(symbol);
+        if (_nonNullOperandDepth > 0 &&
+            !TypeRelations.Materialize(flowType).IsNever &&
+            RemoveNullishIncludingVoid(flowType).IsNever)
+        {
+            // Provenance: pinned typescript-go internal/checker/flow.go getFlowTypeOfReferenceEx.
+            // When an identifier is the direct operand of `!` and control flow narrowed it to
+            // only nullish/void constituents, the reference falls back to its declared type so
+            // property access does not cascade on `never`.
+            return symbol.Type;
+        }
+
         return HasImpossibleRequiredFlowPath(symbol, flowType) ? PrimitiveType.Never : flowType;
     }
 
