@@ -58,3 +58,73 @@ The delivery report separates verified results from stale or unavailable snapsho
 remains partial: this run is a first wave, not a claim that the full 156,000+ line repository
 was reviewed line by line.
 
+## Continuation: 09:16–14:00 Asia/Shanghai
+
+### Starting state and correction commits
+
+- Continuation start was clean `4b79324`, synchronized with `origin/main`; `v0.3.1` remains
+  `c478963` and the pre-audit snapshot remains `74cf97b`.
+- `01e9587` restored semantic baseline behavior and `zod` termination. Root causes fixed
+  there included lost generic object identity, positional reads of `ImmutableDictionary`
+  type arguments, uncached variance work on recursive generic relations, missing conditional
+  true-branch constraints and recursive alias reentry, plus contextual inference/default
+  parameter/class-expression/`this` divergences.
+- `3a149fb` stabilized generic variance and recursive conditionals (nested interface/class
+  polarity, callable/constructable relation authority, recursive conditional alias slots).
+  All final source-bound evidence is anchored to `3a149fb`; no source edit followed it.
+- `RestoreBaselineWave0916Tests.cs` added 12 focused regression tests. xUnit finished at
+  **2,649/2,649 passed**, 0 failed, 0 skipped.
+
+### Gate provenance and final results
+
+The first full gate artifacts were created from the framework-dependent Release build
+(`tscs.exe` SHA-256 `58839103…`). The independent verifier flagged that the frozen Native
+AOT (`43044E7D…`, 16,387,072 bytes) postdated those artifacts. The AOT was then rerun
+serially over the complete curated, held-out v1–v9 and 16-seed robustness set into fresh
+`final-aot-3a149fb-*` output paths, eliminating the provenance discrepancy.
+
+| Gate | Frozen AOT result |
+| --- | --- |
+| Curated | 179 passed / 27 retained oracle-baseline discrepancies / 3 skipped; gate PASS, 0 candidate regressions, 0 new skips |
+| Held-out v1–v8 | 484 passed / 38 failed / 113 skipped; 0 candidate mismatches |
+| Held-out v9 exploratory | 90 passed / 1 failed / 14 skipped; 0 candidate mismatches |
+| Robustness | 16 seeds: 432/432 cases passed, 864/864 normal backend exits, 0 timeouts/abnormal exits |
+| VSCode subset | 5/5 raw exact, 0 missing/0 extra on frozen AOT |
+| Real projects `20261223` | 4/4 semantic/diagnostic PASS on frozen AOT; raw byte exact 1/4 (three outputs differ only by CRLF) |
+| Real projects r6 exploratory | 0/4 pass; `routing-controllers` stack exhaustion, `ts-essentials` +1 TS2536, `vue` +119 diagnostics, `hono` 90 s timeout |
+
+`zod` check now exits 2 with exactly the two oracle `captureStackTrace` `TS2339`
+diagnostics in roughly 11–15 s; the 90 s timeout is gone. r3/r4/r5 checkouts are missing and
+remain unavailable, not counted as passes.
+
+### 3800X performance regression validation
+
+- Frozen baseline: clean `74cf97b` AOT SHA-256 `8B87FEA3…`; frozen candidate:
+  `3a149fb` AOT SHA-256 `43044E7D…`; harness SHA-256 `AFE09879…`.
+- Detached WMI runner completed at 12:33:59 after hash checks and a 5% start CPU load.
+  Forward/reverse candidate-vs-baseline medians: `version` 1.012×/0.996×, `medium`
+  1.030×/1.034×, `declarations` **1.221×/1.232×**, `huge-file` **1.095×/1.083×**.
+  Output digests and work-metric gates matched; declarations sample ranges were disjoint.
+- A same-SDK AOT built from `4b79324` isolated the change: `3a149fb` vs `4b79324` was
+  neutral (declarations 1.006×/0.998×), while `4b79324` vs `74cf97b` already showed
+  declarations 1.223×/1.209× and huge-file 1.098×/1.167×. The regression predates the two
+  continuation commits and lies in `129e523`/`833ac5e`. It was not rolled back because that
+  would discard the correctness restoration; it remains a hold/backlog item.
+
+### Continued audit and verification
+
+- Revalidated stale first-wave ledger entries with a separate verifier: AUD-0001/0002/0006/
+  AUD-0053/0054 and AUD-48/49/50, plus the original AUD-0007 blocker, are fixed on the
+  frozen AOT. AUD-51, AUD-45/46/47 and split residuals remain confirmed should-fix.
+- Confirmed residual variance-soundness gaps V-01–V-09, plus two contextual false-positive
+  regressions (`heldout_zod_core`, `typepredicate_keep_t`). Confirmed r6 exploratory 0/4
+  including an unhandled stack exhaustion.
+- Added full current-file reviews of `Checker.Helpers.cs` (1–13025), `Symbols.cs` (1–1820),
+  `TemplateLiteralType.cs` (1–1458), TypeResolver tail (16500–16971), 15 Harness/held-out/
+  `eng` files (7,916 lines), and five Conformance core files (5,029 lines); additional 12:29
+  slots continue through text/string, StandardDecorators and ClassFeatures domains.
+- Final ledger and matrix counts are in `docs/research/feature-audit-status.md` and
+  `artifacts/review-audit/ledger.jsonl`. Coverage remains partial and is not a 100% line-by-line
+  claim. Recommendation remains **hold `0.4.0`**; no tag, release, version bump or frozen-input
+  edit is included in this wave.
+

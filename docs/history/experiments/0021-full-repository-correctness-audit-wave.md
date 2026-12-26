@@ -2,7 +2,7 @@
 
 Date: 2026-12-25/26 (Asia/Shanghai)
 
-Status: **first wave incomplete; no complete line-by-line audit claim**
+Status: **continuation incomplete; baseline restored, release held; no complete line-by-line audit claim**
 
 ## Fixed snapshot and boundaries
 
@@ -46,4 +46,78 @@ Focused oracle/candidate differential runs were used while repairing findings. F
 correctness results (unit tests, conformance self-check/curated gate, held-out manifests,
 robustness and available exploratory suites) are recorded in the companion wave log and the
 generated `artifacts/` summaries. No performance claim is made by this experiment.
+
+## Continuation: 2026-12-26 09:16–14:00 Asia/Shanghai
+
+The continuation started from clean, synchronized `4b79324` and added two correctness
+commits: `01e9587` (`Restore semantic baseline and zod termination`) and `3a149fb`
+(`Stabilize generic variance and recursive conditionals`). The latter is the frozen source
+anchor for all final evidence in this section. `v0.3.1` remains `c478963`; no release, tag,
+version bump, frozen manifest/oracle update or public release document changed.
+
+### Baseline restoration and root causes
+
+- Restored generic object identity and declaration-order type arguments, replaced the
+  uncached variance walk on the relation hot path with declaration-level variance caching,
+  retained signature/structural fallback, and fixed recursive conditional/alias reentry.
+  Full `zod` check now terminates in about 11–15 s with exit 2 and exactly the two oracle
+  `TS2339 captureStackTrace` diagnostics; the 90 s timeout is gone.
+- Restored the two held-out candidate mismatches (default-parameter/class-expression
+  inference and contextual `this`), removed the three VSCode extra diagnostics, and restored
+  the available `20261223` real-project batch to 4/4 semantic/diagnostic PASS.
+- Added 12 focused regression tests in `RestoreBaselineWave0916Tests.cs`; xUnit is
+  **2,649/2,649 passed, 0 failed, 0 skipped**.
+
+### Final correctness gates
+
+The first full conformance/robustness artifacts were produced from the framework-dependent
+Release build (`tscs.exe` SHA-256 `58839103…`). Independent verification then identified that
+provenance distinction. The frozen Native AOT candidate (`43044E7D…`, 16,387,072 bytes) was
+subsequently rerun serially over the complete cleaned gate set in
+`artifacts/conformance/final-aot-3a149fb-*` and
+`artifacts/robustness/final-aot-3a149fb-seed-*`:
+
+| Gate | Frozen AOT result |
+| --- | --- |
+| Curated | **179 passed / 27 retained oracle-baseline discrepancies / 3 skipped**; regression gate **PASS**, 0 candidate regressions, 0 new skips |
+| Held-out v1–v8 | **484 passed / 38 failed / 113 skipped**, 0 candidate mismatches (v1 50/2/12, v2 49/5/27, v3 53/3/20, v4 58/5/21, v5 48/7/5, v6 54/3/3, v7 90/9/16, v8 82/4/9) |
+| Held-out v9 exploratory | **90 passed / 1 failed / 14 skipped**, 0 candidate mismatches |
+| Robustness | 16 seeds: **432/432 cases passed**, **864/864 normal backend exits**, 0 timeouts/abnormal exits |
+| VSCode subset | **5/5 raw exact**, 0 missing / 0 extra (check-only subset, frozen AOT independent rerun) |
+| Real projects `20261223` check | **4/4 semantic/diagnostic PASS** (`ts-pattern`, `type-fest`, `zod`, `fp-ts`); raw byte exact 1/4 because three non-empty outputs differ only by CRLF |
+| Real projects r6 exploratory | **0/4 pass**, not counted as a gate: `routing-controllers` unhandled stack exhaustion, `ts-essentials` extra TS2536, `vue` 119 extra diagnostics, `hono` 90 s timeout |
+
+r3/r4/r5 checkouts remain unavailable under `C:/Users/sdfly/scratch/tsc-cs-real-projects`
+and are not counted as passes.
+
+### Performance regression check
+
+On quiet 3800X, detached bidirectional A/B (7 warmups, 15 samples) compared frozen AOT
+`3a149fb` with clean `74cf97b` using matching output digests and work-metric gates. The
+forward/reverse candidate-vs-baseline ratios were: `version` 1.012×/0.996×, `medium`
+1.030×/1.034×, `declarations` **1.221×/1.232×**, `huge-file` **1.095×/1.083×**; declarations
+sample ranges were disjoint and RSS increased about 4.8 MiB. This is a visible performance
+regression, not noise.
+
+An intermediate AOT built from `4b79324` isolated the source: `3a149fb` versus `4b79324`
+was neutral (`declarations` 1.006×/0.998×), while `4b79324` versus `74cf97b` already carried
+`declarations` 1.223×/1.209× and `huge-file` 1.098×/1.167×. The regression therefore
+predates `01e9587`/`3a149fb` and lies in the `129e523`/`833ac5e` range. Rolling back that
+range would discard the full-audit correctness repairs, so the candidate keeps correctness
+first and remains held; performance regression is recorded as an open should-fix item.
+
+### Continued audit and release decision
+
+Read-only auditors and independent verifiers continued across the remaining Core, CLI,
+emit and tooling domains, including full current-file reviews of `Checker.Helpers.cs`
+(13,025 lines), `Symbols.cs` (1,820), `TemplateLiteralType.cs` (1,458), 15 Harness/held-out/
+`eng` files (7,916 lines), and five Conformance core files (5,029 lines). New report
+coverage, confirmed residuals and ledger counts are kept live in
+`docs/research/feature-audit-status.md` and
+`artifacts/review-audit/ledger.jsonl`; the completed legacy repudiation of stale
+confirmed-blocker entries (including AUD-0007/AUD-48) is recorded there rather than claimed
+without a separate verifier. Residual variance soundness gaps V-01–V-09, two contextual
+false positives, the r6 exploratory failures, open should-fix items and incomplete
+line-by-line union all remain. **Recommendation: hold `0.4.0` and release/tag activity.**
+No further source edit was made after the frozen AOT and A/B evidence were captured.
 

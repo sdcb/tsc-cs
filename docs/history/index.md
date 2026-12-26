@@ -62,7 +62,7 @@ the `tscs` naming and package IDs unchanged.
 | 0018 | [Experiment 0018: tscs structural performance sprint](experiments/0018-tscs-structural-performance-sprint.md) | 2026-12-25 | Historical | 2,122 tests; frozen gates unchanged and passing; quiet 3800X A/B `0.669× / 0.610× / 0.577×` vs `v0.3.0` (medium/declarations/huge-file); final vs Go `0.936× / 0.749× / 0.643× / 0.344×`; four-tool run PASS, 252 samples |
 | 0019 | [Experiment 0019: tscs correctness-first wave](experiments/0019-tscs-correctness-wave.md) | 2026-12-25 | **Latest** | 63 commits after `v0.3.1`; 2,413 tests; curated 179/27/3 PASS; held-out v1–v8 0 candidate mismatches; robustness 432/432; VSCode subset 5/5; core real-project checks green; r6 Vue/Hono residual recorded |
 | 0020 | [Experiment 0020: incremental, watch, and LSP bootstrap design](experiments/0020-tscs-incremental-watch-lsp.md) | 2026-12-25 | Design only | Syntax-tree reuse boundary, invalidation model, LSP diagnostics loop, differential validation, and kill criteria; no incremental/LSP code merged |
-| 0021 | [Experiment 0021: full-repository correctness audit wave](experiments/0021-full-repository-correctness-audit-wave.md) | 2026-12-25/26 | First wave incomplete | 136/136 file registry and 40-unit functional matrix; multiple independently verified repair waves; full line-by-line audit not claimed |
+| 0021 | [Experiment 0021: full-repository correctness audit wave](experiments/0021-full-repository-correctness-audit-wave.md) | 2026-12-25/26 | Continuation incomplete; release held | Restored 2,649 xUnit/curated/held-out/robustness/VSCode/20261223 baseline on `3a149fb`; variance residuals, r6 0/4, visible declarations performance regression and partial line coverage keep `0.4.0` held |
 
 ## Wave logs
 
@@ -73,7 +73,7 @@ the `tscs` naming and package IDs unchanged.
 | [tscs 11-hour overnight wave — 2026-12-24/25](logs/20261225-nightly-tscs-goal.md) | 2026-12-24/25 | Frozen v7/v8 and real-project r5 coverage, harness upgrades, real-project correctness closure, subagent record, final verification and four-tool performance position |
 | [Structural performance sprint — 2026-12-25](logs/20261225-performance-sprint.md) | 2026-12-25 | Profile-guided sprint, subagent dispositions, 3800X quiet-host benchmark migration, sequential emit-write follow-up, final gates and evidence index |
 | [Correctness-first goal — 2026-12-25](logs/20261225-correctness-goal.md) | 2026-12-25 | Hourly checkpoints, subagent ledger, real-project/VSCode coverage, rejected probes, final frozen gates and residual gaps |
-| [Full-repository correctness audit goal — 2026-12-25/26](logs/20261226-correctness-audit-goal.md) | 2026-12-25/26 | Frozen first-wave audit process, late fixes, regression coverage, gate evidence and remaining queues |
+| [Full-repository correctness audit goal — 2026-12-25/26](logs/20261226-correctness-audit-goal.md) | 2026-12-25/26 | First wave plus continuation recovery commits, AOT/managed provenance reconciliation, 3800X A/B isolation, gate evidence, audit coverage and remaining queues |
 
 ## Architecture and decisions
 
