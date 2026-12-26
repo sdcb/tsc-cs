@@ -8683,6 +8683,8 @@ public sealed partial class Checker
         AmbientStatementState? ambientState,
         bool isDirectBlockChild)
     {
+        var combinedDeclareAsyncReported =
+            ReportCombinedDeclareAsyncModifierError(statement, inAmbientModuleBlock);
         // Provenance: pinned typescript-go internal/checker/grammarchecks.go
         // checkGrammarStatementInAmbientContext reports TS1036 once per containing block.
         if (inAmbientContext &&
@@ -8695,6 +8697,7 @@ public sealed partial class Checker
         }
 
         if (inAmbientModuleBlock &&
+            !combinedDeclareAsyncReported &&
             (GetStatementModifiers(statement) & SyntaxModifiers.Declare) != 0)
         {
             Report(
@@ -9229,17 +9232,22 @@ public sealed partial class Checker
         SyntaxModifiers modifiers,
         TextSpan declarationSpan,
         TypeSyntax? returnType,
-        IReadOnlyDictionary<string, TsType> environment)
+        IReadOnlyDictionary<string, TsType> environment,
+        bool reportModifierError = true)
     {
         if ((modifiers & SyntaxModifiers.Async) == 0)
         {
             return;
         }
 
-        Report(
-            FindKeywordSpan(declarationSpan, "async"u8),
-            1040,
-            DiagnosticMessages.Format(1040, "async"));
+        if (reportModifierError)
+        {
+            Report(
+                FindKeywordSpan(declarationSpan, "async"u8),
+                1040,
+                DiagnosticMessages.Format(1040, "async"));
+        }
+
         if (returnType is null)
         {
             return;
@@ -9253,6 +9261,31 @@ public sealed partial class Checker
                 1064,
                 DiagnosticMessages.Format(1064, resolved.DisplayName));
         }
+    }
+
+    private bool ReportCombinedDeclareAsyncModifierError(
+        StatementSyntax statement,
+        bool inAmbientModuleBlock)
+    {
+        var modifiers = GetStatementModifiers(statement);
+        if ((modifiers & (SyntaxModifiers.Declare | SyntaxModifiers.Async)) !=
+            (SyntaxModifiers.Declare | SyntaxModifiers.Async))
+        {
+            return false;
+        }
+
+        var declareSpan = FindKeywordSpan(statement.Span, "declare"u8);
+        var asyncSpan = FindKeywordSpan(statement.Span, "async"u8);
+        if (inAmbientModuleBlock && declareSpan.Start < asyncSpan.Start)
+        {
+            Report(declareSpan, 1038, DiagnosticMessages.Format(1038, "declare"));
+        }
+        else
+        {
+            Report(asyncSpan, 1040, DiagnosticMessages.Format(1040, "async"));
+        }
+
+        return true;
     }
 
     private void CheckVariableDeclarationListGrammar(
@@ -9625,7 +9658,10 @@ public sealed partial class Checker
                 declaration.Modifiers,
                 declaration.Span,
                 declaration.ReturnType,
-                functionEnvironment);
+                functionEnvironment,
+                reportModifierError:
+                    (declaration.Modifiers & (SyntaxModifiers.Declare | SyntaxModifiers.Async)) !=
+                    (SyntaxModifiers.Declare | SyntaxModifiers.Async));
             if (declaration.Body is not null)
             {
                 Report(declaration.Body.Span, 1183, DiagnosticMessages.Format(1183));

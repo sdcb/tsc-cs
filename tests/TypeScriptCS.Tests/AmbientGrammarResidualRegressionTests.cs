@@ -18,6 +18,9 @@ public sealed class AmbientGrammarResidualRegressionTests
         "Top-level declarations in .d.ts files must start with either a 'declare' or 'export' modifier.";
     private const string RestTrailingComma =
         "A rest parameter or binding pattern may not have a trailing comma.";
+    private const string AmbientAsync = "'async' modifier cannot be used in an ambient context.";
+    private const string AsyncReturnPromise =
+        "The return type of an async function or method must be the global Promise<T> type. Did you mean to write 'Promise<void>'?";
 
     [Fact]
     public void AmbientInitializersSuppressOuterRestCommaAndReportNestedImplementation()
@@ -180,6 +183,42 @@ public sealed class AmbientGrammarResidualRegressionTests
             Compile(
                 "f4.ts",
                 "declare namespace N { interface I { m(...a: number[],): void; } }"));
+    }
+
+    [Fact]
+    public void CombinedDeclareAndAsyncInAmbientModulesUseFirstModifierError()
+    {
+        Assert.Equal(
+            [(1, 22, 1038, RedundantDeclare), (1, 50, 1064, AsyncReturnPromise)],
+            Compile("r1.ts", """declare module "p" { declare async function f(): void; }"""));
+        Assert.Equal(
+            [(1, 22, 1038, RedundantDeclare)],
+            Compile("r2.ts", """declare module "p" { declare async function f(): Promise<void>; }"""));
+        Assert.Equal(
+            [(1, 29, 1038, RedundantDeclare)],
+            Compile("r3.ts", """declare module "p" { export declare async function f(): Promise<void>; }"""));
+        Assert.Equal(
+            [(1, 22, 1040, AmbientAsync), (1, 50, 1064, AsyncReturnPromise)],
+            Compile("r4.ts", """declare module "p" { async declare function f(): void; }"""));
+        Assert.Equal(
+            [(1, 22, 1040, AmbientAsync)],
+            Compile("r5.ts", """declare module "p" { async declare function f(): Promise<void>; }"""));
+        Assert.Equal(
+            [(1, 22, 1038, RedundantDeclare)],
+            Compile("r6.ts", """declare module "p" { declare async class C {} }"""));
+        Assert.Equal(
+            [(1, 29, 1038, RedundantDeclare)],
+            Compile("r7.ts", """declare module "p" { export declare async class C {} }"""));
+        Assert.Equal(
+            [(1, 22, 1040, AmbientAsync)],
+            Compile("r8.ts", """declare module "p" { async declare class C {} }"""));
+
+        Assert.Equal(
+            [(1, 22, 1040, AmbientAsync), (1, 42, 1064, AsyncReturnPromise)],
+            Compile("c4.ts", """declare module "p" { async function f(): void; }"""));
+        Assert.Equal(
+            [(1, 16, 1040, AmbientAsync)],
+            Compile("c9.d.ts", "export declare async function f(): Promise<void>;"));
     }
 
     private static (int Line, int Column, int Code, string Message)[] Compile(

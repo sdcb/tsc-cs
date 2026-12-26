@@ -880,6 +880,7 @@ public sealed class Parser
         TextSpan? lastDeclare = null;
         TextSpan? lastAsync = null;
         TextSpan? lastOverride = null;
+        var deferDeclareAsyncConflict = false;
         const SyntaxModifiers accessibilityMask =
             SyntaxModifiers.Public | SyntaxModifiers.Private | SyntaxModifiers.Protected;
 
@@ -1147,6 +1148,19 @@ public sealed class Parser
                         return ReportModifierError(span, 1030, "declare");
                     }
 
+                    if ((flags & SyntaxModifiers.Async) != 0 &&
+                        parentKind == ModifierParentKind.ModuleOrSource &&
+                        nodeKind is SyntaxKind.FunctionDeclaration or SyntaxKind.ClassDeclaration)
+                    {
+                        // The checker determines the first modifier error from the declaration's
+                        // ambient context (TS1038 for declare-before-async in ambient modules,
+                        // otherwise TS1040), while still checking async return types.
+                        flags |= SyntaxModifiers.Declare;
+                        lastDeclare = span;
+                        deferDeclareAsyncConflict = true;
+                        break;
+                    }
+
                     if ((flags & SyntaxModifiers.Async) != 0)
                     {
                         return ReportModifierError(span, 1040, "async");
@@ -1241,6 +1255,16 @@ public sealed class Parser
                         return ReportModifierError(span, 1030, "async");
                     }
 
+                    if ((flags & SyntaxModifiers.Declare) != 0 &&
+                        parentKind == ModifierParentKind.ModuleOrSource &&
+                        nodeKind is SyntaxKind.FunctionDeclaration or SyntaxKind.ClassDeclaration)
+                    {
+                        flags |= SyntaxModifiers.Async;
+                        lastAsync = span;
+                        deferDeclareAsyncConflict = true;
+                        break;
+                    }
+
                     if ((flags & SyntaxModifiers.Declare) != 0)
                     {
                         return ReportModifierError(span, 1040, "async");
@@ -1297,7 +1321,8 @@ public sealed class Parser
             return ReportModifierError(lastDeclare ?? default, 1079, "declare");
         }
 
-        if ((flags & SyntaxModifiers.Async) != 0 &&
+        if (!deferDeclareAsyncConflict &&
+            (flags & SyntaxModifiers.Async) != 0 &&
             nodeKind is not (SyntaxKind.FunctionDeclaration or SyntaxKind.MethodDeclaration))
         {
             return ReportModifierError(lastAsync ?? default, 1042, "async");
