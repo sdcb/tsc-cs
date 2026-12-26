@@ -625,6 +625,7 @@ public sealed class TypeAliasSymbol : TypeSymbol
     private readonly TypeResolver _resolver;
     private readonly TypeAliasDeclarationSyntax _declaration;
     private readonly bool _allowsReentrantInstantiation;
+    private readonly bool _suppressesSpeculativeConditionalRecursion;
 
     internal readonly record struct ResolutionFrame(TypeAliasSymbol Alias, int DeferredBoundaryDepth);
 
@@ -645,7 +646,26 @@ public sealed class TypeAliasSymbol : TypeSymbol
         _allowsReentrantInstantiation =
             declaration.Type is ConditionalTypeSyntax &&
             !TypeSyntaxReferencesName(declaration.Type, declaration.Name.Value);
+        _suppressesSpeculativeConditionalRecursion =
+            declaration.Type is ConditionalTypeSyntax conditional &&
+            ContainsInferType(conditional.ExtendsType);
     }
+
+    private static bool ContainsInferType(TypeSyntax type) => type switch
+    {
+        InferTypeSyntax => true,
+        ParenthesizedTypeSyntax parenthesized => ContainsInferType(parenthesized.Type),
+        ArrayTypeSyntax array => ContainsInferType(array.ElementType),
+        TypeOperatorSyntax typeOperator => ContainsInferType(typeOperator.Type),
+        RestTypeSyntax rest => ContainsInferType(rest.Type),
+        OptionalTypeSyntax optional => ContainsInferType(optional.Type),
+        NamedTupleMemberSyntax named => ContainsInferType(named.Type),
+        TupleTypeSyntax tuple => tuple.Elements.Any(ContainsInferType),
+        TypeReferenceSyntax reference => reference.TypeArguments.Any(ContainsInferType),
+        UnionTypeSyntax union => union.Types.Any(ContainsInferType),
+        IntersectionTypeSyntax intersection => intersection.Types.Any(ContainsInferType),
+        _ => false,
+    };
 
     public TypeAliasDeclarationSyntax Declaration => _declaration;
 
@@ -864,7 +884,8 @@ public sealed class TypeAliasSymbol : TypeSymbol
         RecursiveAliasInstantiation? recursiveSlot = null;
         if (IsStructuralRecursiveAlias(_declaration.Type) ||
             _declaration.Type is TypeReferenceSyntax &&
-            !TypeSyntaxReferencesName(_declaration.Type, Name))
+            !TypeSyntaxReferencesName(_declaration.Type, Name) ||
+            _suppressesSpeculativeConditionalRecursion)
         {
             var displayName = $"{Name}<{string.Join(", ", arguments.Select(static argument => argument.DisplayName))}>";
             recursiveSlot = new RecursiveAliasInstantiation(displayName);

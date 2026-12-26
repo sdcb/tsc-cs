@@ -9782,6 +9782,15 @@ public static class TypeRelations
                 return false;
             }
 
+            if (declaredType.CallSignatures.Count != 0 ||
+                declaredType.ConstructSignatures.Count != 0)
+            {
+                // Callable/constructable generic declarations are governed directly by
+                // signature relations (including strict constructor variance and optional
+                // mapped parameters). Keep the structural relation as authority.
+                return false;
+            }
+
             var declaredArguments = GetOrderedTypeArguments(declaredType, parameters);
             if (declaredArguments is null || argumentIndex >= declaredArguments.Count)
             {

@@ -13178,21 +13178,30 @@ public sealed class TypeResolver
             checkParameterIdentity = checkTypeParameter.Identity;
         }
 
+        var inheritedTrueBranchConstraints = _conditionalTrueBranchConstraints.ToArray();
         TsType ResolveTrueBranch()
         {
-            if (checkParameterIdentity is null)
+            if (checkParameterIdentity is null && inheritedTrueBranchConstraints.Length == 0)
             {
                 return ResolveType(conditional.TrueType, branchEnvironment);
             }
 
-            _conditionalTrueBranchConstraints.Add((checkParameterIdentity, extendsType));
+            var previousCount = _conditionalTrueBranchConstraints.Count;
+            _conditionalTrueBranchConstraints.AddRange(inheritedTrueBranchConstraints);
+            if (checkParameterIdentity is not null)
+            {
+                _conditionalTrueBranchConstraints.Add((checkParameterIdentity, extendsType));
+            }
+
             try
             {
                 return ResolveType(conditional.TrueType, branchEnvironment);
             }
             finally
             {
-                _conditionalTrueBranchConstraints.RemoveAt(_conditionalTrueBranchConstraints.Count - 1);
+                _conditionalTrueBranchConstraints.RemoveRange(
+                    previousCount,
+                    _conditionalTrueBranchConstraints.Count - previousCount);
             }
         }
 
@@ -13212,6 +13221,15 @@ public sealed class TypeResolver
                 checkParameter: checkParameter);
         }
 
+        if (environment is TypeParameterEnvironment &&
+            IsConcreteConditionalOperand(checkType) &&
+            IsConcreteConditionalOperand(extendsType))
+        {
+            return TypeRelations.IsAssignableTo(checkType, extendsType)
+                ? ResolveTrueBranch()
+                : ResolveType(conditional.FalseType, environment);
+        }
+
         var trueType = ResolveTrueBranch();
         var falseType = ResolveType(conditional.FalseType, environment);
         return new ConditionalType(
@@ -13221,6 +13239,14 @@ public sealed class TypeResolver
             falseType,
             checkParameterIdentity,
             checkParameter: checkParameter);
+    }
+
+    private static bool IsConcreteConditionalOperand(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        return !type.IsAny &&
+            type is not (DeferredType or TypeParameterType or InferTypePlaceholder) &&
+            !TypeOperations.ContainsUnresolved(type);
     }
 
     private enum InferConstraintSiteKind
