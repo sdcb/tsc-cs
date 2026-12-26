@@ -957,16 +957,11 @@ public sealed partial class Checker
     private static (int Minimum, int Maximum, bool HasRest, int EffectiveArguments) GetClassDecoratorArity(
         FunctionType signature)
     {
-        var parameters = signature.Parameters
-            .Where(static parameter => parameter.Name != "this")
-            .ToArray();
-        var hasRest = parameters.Any(static parameter => parameter.IsRest);
-        var minimum = parameters.Count(static parameter => !parameter.IsRest && !parameter.IsOptional);
-        var maximum = hasRest ? int.MaxValue : parameters.Length;
+        var arity = GetDecoratorArity(signature);
         // Standard decorators clamp the candidate argument count to one or two arguments
         // when checking whether a callable signature can be used as a decorator.
-        var effectiveArguments = Math.Min(Math.Max(parameters.Length, 1), 2);
-        return (minimum, maximum, hasRest, effectiveArguments);
+        var effectiveArguments = Math.Min(Math.Max(GetDecoratorParameterCount(signature), 1), 2);
+        return (arity.Minimum, arity.Maximum, arity.HasRest, effectiveArguments);
     }
 
     // Provenance: pinned typescript-go internal/checker/checker.go checkDecorators /
@@ -1064,7 +1059,7 @@ public sealed partial class Checker
 
                 var parameter = substitutedParameters[0];
                 var parameterType = parameter.IsRest
-                    ? GetDecoratorRestParameterType(parameter.Type)
+                    ? GetDecoratorRestParameterTypeAtPosition(substitutedParameters, parameter, 0)
                     : TypeRelations.Materialize(parameter.Type);
                 if (TypeRelations.TryCheckAssignable(targetType, parameterType, out var relationFailure))
                 {
@@ -1972,7 +1967,7 @@ public sealed partial class Checker
             }
 
             var parameterType = parameter.IsRest
-                ? GetDecoratorRestParameterType(parameter.Type)
+                ? GetDecoratorRestParameterTypeAtPosition(parameters, parameter, i)
                 : TypeRelations.Materialize(parameter.Type);
             if (!TypeRelations.TryCheckAssignable(runtimeArguments[i], parameterType, out var relationFailure))
             {
@@ -1990,15 +1985,23 @@ public sealed partial class Checker
         return true;
     }
 
-    private static TsType GetDecoratorRestParameterType(TsType type)
+    private static TsType GetDecoratorRestParameterTypeAtPosition(
+        IReadOnlyList<ParameterType> parameters,
+        ParameterType parameter,
+        int argumentIndex)
     {
-        var materialized = TypeRelations.Materialize(type);
-        return materialized switch
+        var runtimeParameterCount = parameters.Count(static item => item.Name != "this");
+        var prefixCount = Math.Max(0, runtimeParameterCount - 1);
+        var tupleIndex = argumentIndex - prefixCount;
+        if (TryGetRestTupleElementType(parameter.Type, tupleIndex) is { } tupleElement)
         {
-            ArrayType array => TypeRelations.Materialize(array.ElementType),
-            TupleType tuple when tuple.ElementTypes.Count > 0 => TypeRelations.Materialize(tuple.ElementTypes[^1]),
-            _ => materialized,
-        };
+            return TypeRelations.Materialize(tupleElement);
+        }
+
+        var materialized = TypeRelations.Materialize(parameter.Type);
+        return materialized is ArrayType array
+            ? TypeRelations.Materialize(array.ElementType)
+            : materialized;
     }
 
     // Provenance: pinned typescript-go internal/checker/grammarchecks.go checkGrammarDecorator.
@@ -2109,7 +2112,7 @@ public sealed partial class Checker
     }
 
     private static int CountDecoratorParameters(FunctionType signature) =>
-        signature.Parameters.Count(static parameter => parameter.Name != "this");
+        GetDecoratorParameterCount(signature);
 
     private static ParameterType? GetDecoratorParameter(IReadOnlyList<ParameterType> parameters, int index)
     {
@@ -2236,7 +2239,7 @@ public sealed partial class Checker
                 }
 
                 var targetType = parameter.IsRest
-                    ? GetDecoratorRestParameterType(parameter.Type)
+                    ? GetDecoratorRestParameterTypeAtPosition(substitutedParameters, parameter, argumentIndex)
                     : TypeRelations.Materialize(parameter.Type);
                 if (!TypeRelations.TryCheckAssignable(arguments[argumentIndex], targetType, out var failure))
                 {
@@ -2253,7 +2256,7 @@ public sealed partial class Checker
                 if (parameter is not null)
                 {
                     var targetType = parameter.IsRest
-                        ? GetDecoratorRestParameterType(parameter.Type)
+                        ? GetDecoratorRestParameterTypeAtPosition(substitutedParameters, parameter, 0)
                         : TypeRelations.Materialize(parameter.Type);
                     bestFailure = RelationFailure.Simple(
                         DiagnosticMessages.Format(2345, arguments[0].DisplayName, targetType.DisplayName),

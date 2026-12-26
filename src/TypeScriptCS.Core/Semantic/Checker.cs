@@ -28971,9 +28971,88 @@ public sealed partial class Checker
         var parameters = signature.Parameters
             .Where(static parameter => parameter.Name != "this")
             .ToArray();
-        var hasRest = parameters.Any(static parameter => parameter.IsRest);
-        var minimum = parameters.Count(static parameter => !parameter.IsRest && !parameter.IsOptional);
-        return (minimum, parameters.Length, hasRest);
+        if (parameters.Length == 0)
+        {
+            return (0, 0, false);
+        }
+
+        var last = parameters[^1];
+        if (!last.IsRest)
+        {
+            return (GetMinimumArgumentCount(parameters), parameters.Length, false);
+        }
+
+        var restType = TypeRelations.Materialize(last.Type);
+        if (restType is TypeParameterType { Constraint: { } constraint })
+        {
+            restType = TypeRelations.Materialize(constraint);
+        }
+
+        if (restType is not TupleType tuple)
+        {
+            return (GetMinimumArgumentCount(parameters), int.MaxValue, true);
+        }
+
+        // Provenance: pinned typescript-go internal/checker/relater.go
+        // getParameterCount / getMinArgumentCountEx / hasEffectiveRestParameter.
+        var prefixCount = parameters.Length - 1;
+        var variableRestIndex = FindDecoratorTupleVariableRestIndex(tuple);
+        var hasEffectiveRest = variableRestIndex >= 0;
+        var firstNonRequiredIndex = -1;
+        for (var i = 0; i < tuple.ElementTypes.Count; i++)
+        {
+            if (tuple.IsOptionalElement(i) ||
+                tuple.IsRestElement(i) ||
+                i == variableRestIndex)
+            {
+                firstNonRequiredIndex = i;
+                break;
+            }
+        }
+
+        var fixedLength = tuple.ElementTypes.Count - (hasEffectiveRest ? 1 : 0);
+        var requiredCount = firstNonRequiredIndex >= 0 ? firstNonRequiredIndex : fixedLength;
+        var prefix = parameters.Take(prefixCount).ToArray();
+        var prefixMinimum = GetMinimumArgumentCount(prefix);
+        var minimum = requiredCount > 0
+            ? Math.Max(prefixMinimum, prefixCount + requiredCount)
+            : prefixMinimum;
+        var maximum = hasEffectiveRest
+            ? int.MaxValue
+            : prefixCount + tuple.ElementTypes.Count;
+        return (minimum, maximum, hasEffectiveRest);
+    }
+
+    private static int FindDecoratorTupleVariableRestIndex(TupleType tuple)
+    {
+        for (var i = 0; i < tuple.ElementTypes.Count; i++)
+        {
+            if (tuple.IsRestElement(i) ||
+                tuple.RestElements is null && tuple.ElementTypes[i] is ArrayType)
+            {
+                return i;
+            }
+        }
+
+        return -1;
+    }
+
+    private static int GetDecoratorParameterCount(FunctionType signature)
+    {
+        var parameters = signature.Parameters
+            .Where(static parameter => parameter.Name != "this")
+            .ToArray();
+        var length = parameters.Length;
+        if (length > 0 &&
+            parameters[^1].IsRest &&
+            TypeRelations.Materialize(parameters[^1].Type) is TupleType tuple)
+        {
+            var hasVariableElement = FindDecoratorTupleVariableRestIndex(tuple) >= 0;
+            var fixedLength = tuple.ElementTypes.Count - (hasVariableElement ? 1 : 0);
+            return length + fixedLength - (hasVariableElement ? 0 : 1);
+        }
+
+        return length;
     }
 
     private TsType CheckTemplateExpression(TemplateExpressionSyntax expression, TsType? contextualType)
