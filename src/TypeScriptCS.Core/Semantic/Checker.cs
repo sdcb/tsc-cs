@@ -12156,7 +12156,7 @@ public sealed partial class Checker
             {
                 argumentTypes = tupleSpread.ElementTypes.ToArray();
                 invocationArguments = tupleSpread.ElementTypes
-                    .Select(_ => (ExpressionSyntax)spreadArgument.Expression)
+                    .Select(_ => (ExpressionSyntax)spreadArgument)
                     .ToArray();
                 inferredTypeArguments = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
             }
@@ -15168,13 +15168,15 @@ public sealed partial class Checker
         var returnType = function.ReturnType;
         if (function.TypeParameters.Count > 0)
         {
-            var mapping = BindGenericParameters(
+            var boundMapping = BindGenericParameters(
                 function.TypeParameters,
                 explicitTypeArguments,
                 parameters,
                 argumentTypes,
                 inferredTypeArguments,
                 returnType: function.ReturnType);
+            var mapping = new Dictionary<object, TsType>(boundMapping, ReferenceEqualityComparer.Instance);
+            EnforceClosedRestTupleConstraints(function.TypeParameters, parameters, mapping);
             parameters = parameters.Select(parameter => parameter with
             {
                 Type = NormalizeRestTupleFunctionType(TypeRelations.Materialize(TypeRelations.Substitute(parameter.Type, mapping))),
@@ -15365,6 +15367,7 @@ public sealed partial class Checker
             }
 
             CompleteGenericMapping(mapping, constructor.TypeParameters);
+            EnforceClosedRestTupleConstraints(constructor.TypeParameters, parameters, mapping);
             parameters = parameters.Select(parameter => parameter with
             {
                 Type = TypeRelations.Materialize(TypeRelations.Substitute(parameter.Type, mapping)),
@@ -15442,7 +15445,8 @@ public sealed partial class Checker
                         lastArgumentParameters,
                         argumentTypes,
                         argumentExpressions,
-                        mismatchCode);
+                        mismatchCode,
+                        callSpan);
                 }
                 else
                 {
@@ -15629,10 +15633,38 @@ public sealed partial class Checker
         IReadOnlyList<ParameterType> parameters,
         IReadOnlyList<TsType> argumentTypes,
         IReadOnlyList<ExpressionSyntax> argumentExpressions,
-        int mismatchCode)
+        int mismatchCode,
+        TextSpan callSpan)
     {
         var hasRest = parameters.LastOrDefault()?.IsRest == true;
         var restParameterIndex = hasRest ? parameters.Count - 1 : -1;
+        if (hasRest &&
+            TryGetDecoratorTupleRemainderFailure(
+                parameters,
+                argumentTypes,
+                out var remainderSource,
+                out var remainderTarget,
+                out var remainderFailure,
+                out var remainderFailureIndex))
+        {
+            var span = remainderFailureIndex is int failureIndex &&
+                       failureIndex >= 0 &&
+                       failureIndex < argumentExpressions.Count
+                ? argumentExpressions[failureIndex].Span
+                : callSpan;
+            var message = DiagnosticMessages.Format(
+                mismatchCode,
+                remainderSource.DisplayName,
+                remainderTarget.DisplayName);
+            if (remainderFailure.Chain.Count > 0)
+            {
+                message += "\n" + string.Join("\n", remainderFailure.Chain);
+            }
+
+            Report(span, mismatchCode, message);
+            return;
+        }
+
         for (var i = 0; i < argumentTypes.Count; i++)
         {
             var parameter = i < parameters.Count ? parameters[i] : hasRest ? parameters[^1] : null;
@@ -15646,8 +15678,11 @@ public sealed partial class Checker
             {
                 if (IsTupleRestParameter(parameter.Type))
                 {
-                    var tupleTarget = TryGetRestTupleElementType(parameter.Type, i - restParameterIndex);
-                    if (tupleTarget is null)
+                    if (!TryGetDecoratorTupleArgumentType(
+                            parameter.Type,
+                            i - restParameterIndex,
+                            argumentTypes.Count - restParameterIndex,
+                            out var tupleTarget))
                     {
                         return;
                     }
@@ -15960,7 +15995,8 @@ public sealed partial class Checker
                     lastArgumentParameters,
                     argumentTypes,
                     argumentExpressions,
-                    mismatchCode);
+                    mismatchCode,
+                    callSpan);
             }
             else
             {
@@ -16052,7 +16088,8 @@ public sealed partial class Checker
         out IReadOnlyDictionary<object, TsType>? mapping,
         out IReadOnlyList<ParameterType> substitutedParameters,
         TsType? resultType = null,
-        TsType? contextualType = null)
+        TsType? contextualType = null,
+        bool enforceDecoratorTupleConstraints = false)
     {
         if (explicitTypeArguments.Count > typeParameters.Count)
         {
@@ -16113,6 +16150,11 @@ public sealed partial class Checker
 
             EnforceInferredTypeParameterConstraints(boundMapping, typeParameters);
             CompleteGenericMapping(boundMapping, typeParameters);
+            EnforceClosedRestTupleConstraints(
+                typeParameters,
+                parameters,
+                boundMapping,
+                enforceDecoratorTupleConstraints);
         }
 
         mapping = boundMapping;
@@ -16126,6 +16168,49 @@ public sealed partial class Checker
                     : NormalizeRestTupleFunctionType(TypeRelations.Materialize(TypeRelations.Substitute(parameter.Type, mappedParameters))),
             }).ToArray();
         return true;
+    }
+
+    private static void EnforceClosedRestTupleConstraints(
+        IReadOnlyList<TypeParameterType> typeParameters,
+        IReadOnlyList<ParameterType> parameters,
+        Dictionary<object, TsType> mapping,
+        bool enforceAll = false)
+    {
+        foreach (var typeParameter in typeParameters)
+        {
+            if (!mapping.TryGetValue(typeParameter.Identity, out var inferred) ||
+                typeParameter.ActualConstraint is not { } declaredConstraint)
+            {
+                continue;
+            }
+
+            var validateTupleConstraint = enforceAll ||
+                parameters.Any(parameter =>
+                    parameter.IsRest &&
+                    parameter.Type is TypeParameterType restTypeParameter &&
+                    ReferenceEquals(restTypeParameter.Identity, typeParameter.Identity));
+            if (!validateTupleConstraint)
+            {
+                continue;
+            }
+
+            var constraint = TypeRelations.Materialize(
+                TypeRelations.Substitute(declaredConstraint, mapping));
+            if (constraint is not TupleType ||
+                TypeRelations.Materialize(inferred) is not TupleType ||
+                ContainsAnyTypeParameterIdentityCore(
+                    constraint,
+                    static _ => true,
+                    new HashSet<TsType>(ReferenceEqualityComparer.Instance),
+                    0) ||
+                TypeRelations.IsAssignableTo(inferred, constraint) ||
+                AreKnownIdentical(inferred, constraint))
+            {
+                continue;
+            }
+
+            mapping[typeParameter.Identity] = constraint;
+        }
     }
 
     // Provenance: upstream getInferredType (internal/checker/inference.go) validates an
@@ -21386,7 +21471,8 @@ public sealed partial class Checker
         }
 
         var elementType = tuple.ElementTypes[tupleIndex];
-        if (tupleIndex == restIndex && TypeRelations.Materialize(elementType) is ArrayType restArray)
+        if (tuple.IsRestElement(tupleIndex) &&
+            TypeRelations.Materialize(elementType) is ArrayType restArray)
         {
             elementType = restArray.ElementType;
         }
@@ -21526,6 +21612,35 @@ public sealed partial class Checker
             }
         }
 
+        if (!hadError &&
+            hasRestParameter &&
+            TryGetDecoratorTupleRemainderFailure(
+                parameters,
+                argumentTypes,
+                out var remainderSource,
+                out var remainderTarget,
+                out var remainderFailure,
+                out var remainderFailureIndex))
+        {
+            var span = remainderFailureIndex is int failureIndex &&
+                       failureIndex >= 0 &&
+                       failureIndex < argumentExpressions.Count
+                ? argumentExpressions[failureIndex].Span
+                : callSpan;
+            var message = DiagnosticMessages.Format(
+                mismatchCode,
+                remainderSource.DisplayName,
+                remainderTarget.DisplayName);
+            if (remainderFailure.Chain.Count > 0)
+            {
+                message += "\n" + string.Join("\n", remainderFailure.Chain);
+            }
+
+            Report(span, mismatchCode, message);
+            return false;
+        }
+
+        var restArgumentCount = hasRestParameter ? argumentTypes.Count - restParameterIndex : 0;
         for (var i = 0; i < argumentTypes.Count; i++)
         {
             ParameterType? parameter = i < parameters.Count ? parameters[i] : hasRestParameter ? parameters[^1] : null;
@@ -21539,11 +21654,16 @@ public sealed partial class Checker
             {
                 if (IsTupleRestParameter(parameter.Type))
                 {
-                    target = TryGetRestTupleElementType(parameter.Type, i - restParameterIndex);
-                    if (target is null)
+                    if (!TryGetDecoratorTupleArgumentType(
+                            parameter.Type,
+                            i - restParameterIndex,
+                            restArgumentCount,
+                            out var tupleTarget))
                     {
                         continue;
                     }
+
+                    target = tupleTarget;
                 }
                 else if (parameter.Type is ArrayType array)
                 {
@@ -29132,8 +29252,7 @@ public sealed partial class Checker
     {
         for (var i = 0; i < tuple.ElementTypes.Count; i++)
         {
-            if (tuple.IsRestElement(i) ||
-                tuple.RestElements is null && tuple.ElementTypes[i] is ArrayType)
+            if (tuple.IsRestElement(i))
             {
                 return i;
             }

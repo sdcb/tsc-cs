@@ -173,6 +173,70 @@ public sealed class DecoratorTupleRestRegressionTests
             """));
     }
 
+    [Fact]
+    public void TupleRestRemainderChecksAlsoApplyOutsideDecorators()
+    {
+        var call = Assert.Single(Compile("""
+            declare function f(...args: [string, ...any[], string]): void;
+            f("a");
+            """));
+        Assert.Equal((2, 1, 2345), (call.Line, call.Column, call.Code));
+        Assert.Equal(
+            "Argument of type '[]' is not assignable to parameter of type '[...any[], string]'.\n" +
+            "  Source has 0 element(s) but target requires 1.",
+            call.Message);
+
+        var constructor = Assert.Single(Compile("""
+            declare class K { constructor(...args: [string, ...any[], string]); }
+            new K("a");
+            """));
+        Assert.Equal((2, 1, 2345), (constructor.Line, constructor.Column, constructor.Code));
+        Assert.Equal(call.Message, constructor.Message);
+
+        var method = Assert.Single(Compile("""
+            const o = { f(...args: [string, ...any[], string]) {} };
+            o.f("a");
+            """));
+        Assert.Equal((2, 1, 2345), (method.Line, method.Column, method.Code));
+        Assert.Equal(call.Message, method.Message);
+
+        var constrained = Assert.Single(Compile("""
+            declare function f<T extends [string, ...any[], string]>(...args: T): void;
+            f("a");
+            """));
+        Assert.Equal((2, 1, 2345), (constrained.Line, constrained.Column, constrained.Code));
+        Assert.Equal(call.Message, constrained.Message);
+    }
+
+    [Fact]
+    public void InvalidConstrainedTupleRestDecoratorsAreRejected()
+    {
+        var diagnostic = Assert.Single(Compile("""
+            declare function dec<T extends [Function, string]>(...args: T): void;
+            @dec class C {}
+            """));
+        Assert.Equal((2, 2, 1238), (diagnostic.Line, diagnostic.Column, diagnostic.Code));
+        Assert.Equal(
+            "Unable to resolve signature of class decorator when called as an expression.\n" +
+            "  Argument of type 'ClassDecoratorContext<typeof C>' is not assignable to parameter of type 'string'.",
+            diagnostic.Message);
+    }
+
+    [Fact]
+    public void PrefixAndTailMethodDecoratorDiagnosticUsesDecoratorSpan()
+    {
+        var diagnostic = Assert.Single(Compile("""
+            declare function dec(...args: [() => number, any, ...any[], string]): void;
+            class C { @dec m(): number { return 1; } }
+            """));
+        Assert.Equal((2, 11, 1241), (diagnostic.Line, diagnostic.Column, diagnostic.Code));
+        Assert.Equal(
+            "Unable to resolve signature of method decorator when called as an expression.\n" +
+            "  Argument of type '[]' is not assignable to parameter of type '[...any[], string]'.\n" +
+            "    Source has 0 element(s) but target requires 1.",
+            diagnostic.Message);
+    }
+
     private static (int Line, int Column, int Code, string Message)[] Compile(
         string source,
         bool experimentalDecorators = false) =>

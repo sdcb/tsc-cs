@@ -1042,7 +1042,10 @@ public sealed partial class Checker
                         [],
                         inferredTypeArguments: null,
                         out var mapping,
-                        out var substitutedParameters))
+                        out var substitutedParameters,
+                        null,
+                        null,
+                        true))
                 {
                     continue;
                 }
@@ -1065,12 +1068,13 @@ public sealed partial class Checker
                         [targetType],
                         out var remainderSource,
                         out var remainderTarget,
-                        out var remainderFailure))
+                        out var remainderFailure,
+                        out var remainderFailureIndex))
                 {
                     bestFailure = remainderFailure;
                     bestSourceType = remainderSource;
                     bestParameterType = remainderTarget;
-                    bestSpan = decorator.Span;
+                    bestSpan = remainderFailureIndex is null ? decorator.Span : null;
                     continue;
                 }
 
@@ -2042,11 +2046,27 @@ public sealed partial class Checker
         IReadOnlyList<TsType> arguments,
         out TupleType sourceTuple,
         out TupleType targetTuple,
-        out RelationFailure failure)
+        out RelationFailure failure) =>
+        TryGetDecoratorTupleRemainderFailure(
+            rawParameters,
+            arguments,
+            out sourceTuple,
+            out targetTuple,
+            out failure,
+            out _);
+
+    private static bool TryGetDecoratorTupleRemainderFailure(
+        IReadOnlyList<ParameterType> rawParameters,
+        IReadOnlyList<TsType> arguments,
+        out TupleType sourceTuple,
+        out TupleType targetTuple,
+        out RelationFailure failure,
+        out int? failureArgumentIndex)
     {
         sourceTuple = null!;
         targetTuple = null!;
         failure = null!;
+        failureArgumentIndex = null;
         var parameters = rawParameters
             .Where(static parameter => parameter.Name != "this")
             .ToArray();
@@ -2121,7 +2141,7 @@ public sealed partial class Checker
         sourceTuple = new TupleType(remainingArguments);
         targetTuple = new TupleType(
             targetElements,
-            isReadonly: tuple.IsReadonly,
+            isReadonly: false,
             optionalElements: targetOptional,
             declaredElementTypes: targetDeclared,
             restElements: targetRest);
@@ -2131,6 +2151,9 @@ public sealed partial class Checker
                 DiagnosticMessages.Format(2345, sourceTuple.DisplayName, targetTuple.DisplayName),
                 ["  " + DiagnosticMessages.Format(2618, remainingArguments.Length, requiredSuffixCount)],
                 2345);
+            failureArgumentIndex = remainingArguments.Length == 0
+                ? null
+                : outerPrefixCount + restIndex;
             return true;
         }
 
@@ -2165,6 +2188,7 @@ public sealed partial class Checker
             }
 
             failure = new RelationFailure(elementFailure.Message, chain, elementFailure.PreferredCode);
+            failureArgumentIndex = outerPrefixCount + restIndex;
             return true;
         }
 
@@ -2356,6 +2380,7 @@ public sealed partial class Checker
         RelationFailure? bestFailure = null;
         TsType? bestSourceType = null;
         TsType? bestTargetType = null;
+        var bestSpan = default(TextSpan?);
         var hasArityCandidate = false;
         foreach (var signature in signatures)
         {
@@ -2380,7 +2405,10 @@ public sealed partial class Checker
                     [],
                     inferredTypeArguments: null,
                     out var mapping,
-                    out var substitutedParameters))
+                    out var substitutedParameters,
+                    null,
+                    null,
+                    true))
             {
                 continue;
             }
@@ -2398,11 +2426,13 @@ public sealed partial class Checker
                     arguments,
                     out var remainderSource,
                     out var remainderTarget,
-                    out var remainderFailure))
+                    out var remainderFailure,
+                    out var remainderFailureIndex))
             {
                 bestFailure = remainderFailure;
                 bestSourceType = remainderSource;
                 bestTargetType = remainderTarget;
+                bestSpan = remainderFailureIndex is null ? decorator.Span : null;
                 continue;
             }
 
@@ -2427,6 +2457,7 @@ public sealed partial class Checker
                     bestFailure = failure;
                     bestSourceType = arguments[argumentIndex];
                     bestTargetType = targetType;
+                    bestSpan = null;
                     break;
                 }
             }
@@ -2444,6 +2475,7 @@ public sealed partial class Checker
                         2345);
                     bestSourceType = arguments[0];
                     bestTargetType = targetType;
+                    bestSpan = null;
                 }
             }
         }
@@ -2499,7 +2531,8 @@ public sealed partial class Checker
                 bestSourceType,
                 bestTargetType,
                 bestFailure,
-                diagnosticCode);
+                diagnosticCode,
+                bestSpan);
             return;
         }
 
