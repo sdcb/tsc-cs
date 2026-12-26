@@ -211,6 +211,10 @@ ignoreDeprecations:String
     {
         "types", "typeRoots", "rootDirs", "customConditions", "moduleSuffixes",
     };
+    private static readonly HashSet<string> CommandLineOnlyOptions = new(StringComparer.Ordinal)
+    {
+        "help", "watch", "locale", "runExternalCode", "showConfig", "listFilesOnly", "ignoreConfig",
+    };
 
     private readonly record struct ObjectProperty(string Name, TextSpan NameSpan, TextSpan ValueSpan);
 
@@ -331,6 +335,17 @@ ignoreDeprecations:String
                         DiagnosticMessages.Format(5023, property.Name)));
                 }
 
+                continue;
+            }
+
+            if (CommandLineOnlyOptions.Contains(declaration.Name))
+            {
+                diagnostics.Add(new Diagnostic(
+                    configPath,
+                    location.NameSpan,
+                    DiagnosticSeverity.Error,
+                    6266,
+                    DiagnosticMessages.Format(6266, property.Name)));
                 continue;
             }
 

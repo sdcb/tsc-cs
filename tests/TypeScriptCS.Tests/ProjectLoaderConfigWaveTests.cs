@@ -761,6 +761,28 @@ public sealed class ProjectLoaderConfigWaveTests
         Assert.False(result.HasErrors);
     }
 
+    [Theory]
+    [InlineData("watch", "true")]
+    [InlineData("help", "true")]
+    [InlineData("locale", "\"en\"")]
+    [InlineData("runExternalCode", "true")]
+    [InlineData("showConfig", "true")]
+    [InlineData("listFilesOnly", "true")]
+    [InlineData("ignoreConfig", "true")]
+    public void CommandLineOnlyOptionsInTsconfigReportTs6266(string option, string value)
+    {
+        using var project = TemporaryProject.Create(
+            ("tsconfig.json", $$"""
+                { "compilerOptions": { "{{option}}": {{value}}, "noEmit": true }, "files": ["main.ts"] }
+                """),
+            ("main.ts", "export const x = 1;\n"));
+
+        var loaded = ProjectLoader.Load(project.Directory);
+
+        var diagnostic = Assert.Single(loaded.ConfigDiagnostics, static diagnostic => diagnostic.Code == 6266);
+        Assert.Equal($"Option '{option}' can only be specified on command line.", diagnostic.Message);
+    }
+
     private sealed class TemporaryProject : IDisposable
     {
         private TemporaryProject(string directory)
