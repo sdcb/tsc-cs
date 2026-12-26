@@ -8975,125 +8975,10 @@ public sealed partial class Checker
     {
         var start = Math.Clamp(container.Start, 0, _sourceFile.Source.Length);
         var end = Math.Clamp(container.End, start, _sourceFile.Source.Length);
-        var bytes = _sourceFile.Source.Bytes[start..end];
-        for (var index = 0; index < bytes.Length;)
-        {
-            var current = bytes[index];
-            if (IsWhitespace(current))
-            {
-                index++;
-                continue;
-            }
-
-            if (current == (byte)'/' && index + 1 < bytes.Length)
-            {
-                if (bytes[index + 1] == (byte)'/')
-                {
-                    index += 2;
-                    while (index < bytes.Length && bytes[index] is not ((byte)'\r' or (byte)'\n'))
-                    {
-                        index++;
-                    }
-
-                    continue;
-                }
-
-                if (bytes[index + 1] == (byte)'*')
-                {
-                    index += 2;
-                    while (index + 1 < bytes.Length &&
-                           !(bytes[index] == (byte)'*' && bytes[index + 1] == (byte)'/'))
-                    {
-                        index++;
-                    }
-
-                    index = Math.Min(bytes.Length, index + 2);
-                    continue;
-                }
-            }
-
-            if (current is (byte)'\'' or (byte)'"' or (byte)'`')
-            {
-                var quote = current;
-                index++;
-                while (index < bytes.Length)
-                {
-                    if (bytes[index] == (byte)'\\')
-                    {
-                        index = Math.Min(bytes.Length, index + 2);
-                        continue;
-                    }
-
-                    if (bytes[index] == quote)
-                    {
-                        index++;
-                        break;
-                    }
-
-                    index++;
-                }
-
-                continue;
-            }
-
-            if (keyword.Length > 0 &&
-                index + keyword.Length <= bytes.Length &&
-                bytes.Slice(index, keyword.Length).SequenceEqual(keyword) &&
-                (!IsIdentifierPart(keyword[0]) ||
-                 ((index == 0 || !IsIdentifierPart(bytes[index - 1])) &&
-                  (index + keyword.Length == bytes.Length ||
-                   !IsIdentifierPart(bytes[index + keyword.Length])))))
-            {
-                return new TextSpan(start + index, keyword.Length);
-            }
-
-            if (IsIdentifierPart(current))
-            {
-                index++;
-                while (index < bytes.Length && IsIdentifierPart(bytes[index]))
-                {
-                    index++;
-                }
-
-                continue;
-            }
-
-            index++;
-        }
-
-        return container;
-
-        static bool IsWhitespace(byte value) =>
-            value is (byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n' or 0x0b or 0x0c;
-
-        static bool IsIdentifierPart(byte value) =>
-            value is (>= (byte)'a' and <= (byte)'z') or
-                (>= (byte)'A' and <= (byte)'Z') or
-                (>= (byte)'0' and <= (byte)'9') or
-                (byte)'_' or (byte)'$' or >= 0x80;
-    }
-
-    private void ReportGeneratorGrammar(bool isGenerator, bool isAmbient, bool hasBody, TextSpan declarationSpan)
-    {
-        if (!isGenerator)
-        {
-            return;
-        }
-
-        if (isAmbient)
-        {
-            Report(
-                FindKeywordSpan(declarationSpan, "*"u8),
-                1221,
-                DiagnosticMessages.Format(1221));
-        }
-        else if (!hasBody)
-        {
-            Report(
-                FindKeywordSpan(declarationSpan, "*"u8),
-                1222,
-                DiagnosticMessages.Format(1222));
-        }
+        var relative = _sourceFile.Source.Bytes[start..end].IndexOf(keyword);
+        return relative >= 0
+            ? new TextSpan(start + relative, keyword.Length)
+            : container;
     }
 
     private void ReportAmbientAsyncDeclaration(
@@ -9351,12 +9236,6 @@ public sealed partial class Checker
 
                 break;
             case ComputedPropertyNameSyntax computedName:
-                if (computedName.Expression is BinaryExpressionSyntax { OperatorToken: SyntaxKind.CommaToken })
-                {
-                    // Provenance: pinned internal/checker/grammarchecks.go checkGrammarComputedPropertyName.
-                    Report(computedName.Expression.Span, 1171, DiagnosticMessages.Format(1171));
-                }
-
                 CheckExpressionGrammar(computedName.Expression, environment, namespacePath);
                 break;
             case QualifiedNameSyntax qualifiedName:
@@ -9439,11 +9318,6 @@ public sealed partial class Checker
             namespacePath);
         var isAmbientFunction =
             inAmbientContext || (declaration.Modifiers & SyntaxModifiers.Declare) != 0;
-        ReportGeneratorGrammar(
-            declaration.IsGenerator,
-            isAmbientFunction,
-            hasBody: declaration.Body is not null,
-            declaration.Span);
         if (isAmbientFunction)
         {
             ReportAmbientAsyncDeclaration(
@@ -9703,7 +9577,7 @@ public sealed partial class Checker
         return parameter.Span;
     }
 
-    private void CheckAccessorGrammar(
+    private bool CheckAccessorGrammar(
         NameSyntax name,
         IReadOnlyList<ParameterSyntax> parameters,
         TypeSyntax? returnType,
@@ -9718,18 +9592,18 @@ public sealed partial class Checker
         {
             var code = isGetter ? 1054 : 1049;
             Report(name.Span, code, DiagnosticMessages.Format(code));
-            return;
+            return true;
         }
 
         if (isGetter)
         {
-            return;
+            return false;
         }
 
         if (returnType is not null)
         {
             Report(name.Span, 1095, DiagnosticMessages.Format(1095));
-            return;
+            return true;
         }
 
         var valueParameter = hasThisParameter ? parameters[1] : parameters[0];
@@ -9739,6 +9613,7 @@ public sealed partial class Checker
                 GetRestParameterDotDotDotSpan(valueParameter),
                 1053,
                 DiagnosticMessages.Format(1053));
+            return true;
         }
         else if (valueParameter.IsOptional)
         {
@@ -9746,10 +9621,28 @@ public sealed partial class Checker
                 GetParameterQuestionTokenSpan(valueParameter),
                 1051,
                 DiagnosticMessages.Format(1051));
+            return true;
         }
         else if (valueParameter.Initializer is not null)
         {
             Report(name.Span, 1052, DiagnosticMessages.Format(1052));
+            return true;
+        }
+
+        return false;
+    }
+
+    private void CheckComputedPropertyNameCommaGrammar(NameSyntax name)
+    {
+        if (name is ComputedPropertyNameSyntax
+            {
+                Expression: BinaryExpressionSyntax { OperatorToken: SyntaxKind.CommaToken } comma,
+            })
+        {
+            // Provenance: pinned internal/checker/grammarchecks.go checkGrammarComputedPropertyName.
+            // Property declarations, signatures and binding patterns use separate grammar paths
+            // and must not inherit this diagnostic.
+            Report(comma.Span, 1171, DiagnosticMessages.Format(1171));
         }
     }
 
@@ -9855,11 +9748,7 @@ public sealed partial class Checker
             case MethodDeclarationSyntax methodDeclaration:
                 CheckDecoratorsGrammar(methodDeclaration.Decorators, environment, namespacePath);
                 CheckNameGrammar(methodDeclaration.Name, environment, namespacePath);
-                ReportGeneratorGrammar(
-                    methodDeclaration.IsGenerator,
-                    inAmbientContext,
-                    hasBody: methodDeclaration.Body is not null,
-                    methodDeclaration.Span);
+                CheckComputedPropertyNameCommaGrammar(methodDeclaration.Name);
                 // Provenance: pinned typescript-go internal/checker/checker.go
                 // checkMethodDeclaration reports TS1245 on the declaration name after grammar checks.
                 if ((methodDeclaration.Modifiers & SyntaxModifiers.Abstract) != 0 &&
@@ -9908,11 +9797,16 @@ public sealed partial class Checker
             case GetAccessorDeclarationSyntax getterDeclaration:
                 CheckDecoratorsGrammar(getterDeclaration.Decorators, environment, namespacePath);
                 CheckNameGrammar(getterDeclaration.Name, environment, namespacePath);
-                CheckAccessorGrammar(
+                var getterGrammarFailed = CheckAccessorGrammar(
                     getterDeclaration.Name,
                     getterDeclaration.Parameters,
                     getterDeclaration.ReturnType,
                     isGetter: true);
+                if (!getterGrammarFailed)
+                {
+                    CheckComputedPropertyNameCommaGrammar(getterDeclaration.Name);
+                }
+
                 CheckParametersGrammar(
                     getterDeclaration.Parameters,
                     hasBody: getterDeclaration.Body is not null,
@@ -9939,11 +9833,16 @@ public sealed partial class Checker
             case SetAccessorDeclarationSyntax setterDeclaration:
                 CheckDecoratorsGrammar(setterDeclaration.Decorators, environment, namespacePath);
                 CheckNameGrammar(setterDeclaration.Name, environment, namespacePath);
-                CheckAccessorGrammar(
+                var setterGrammarFailed = CheckAccessorGrammar(
                     setterDeclaration.Name,
                     setterDeclaration.Parameters,
                     setterDeclaration.ReturnType,
                     isGetter: false);
+                if (!setterGrammarFailed)
+                {
+                    CheckComputedPropertyNameCommaGrammar(setterDeclaration.Name);
+                }
+
                 CheckParametersGrammar(
                     setterDeclaration.Parameters,
                     hasBody: setterDeclaration.Body is not null,
@@ -10423,7 +10322,19 @@ public sealed partial class Checker
                     break;
                 case AssignmentExpressionSyntax assignmentExpression:
                     stack.Push((assignmentExpression.Right, currentEnvironment));
-                    stack.Push((assignmentExpression.Left, currentEnvironment));
+                    if (assignmentExpression.OperatorToken == SyntaxKind.EqualsToken &&
+                        assignmentExpression.Left is ObjectLiteralExpressionSyntax or ArrayLiteralExpressionSyntax)
+                    {
+                        PushDestructuringPatternGrammar(
+                            assignmentExpression.Left,
+                            currentEnvironment,
+                            stack);
+                    }
+                    else
+                    {
+                        stack.Push((assignmentExpression.Left, currentEnvironment));
+                    }
+
                     break;
                 case ConditionalExpressionSyntax conditionalExpression:
                     stack.Push((conditionalExpression.WhenFalse, currentEnvironment));
@@ -10490,10 +10401,12 @@ public sealed partial class Checker
                     stack.Push((taggedTemplate.Tag, currentEnvironment));
                     break;
                 case ArrowFunctionSyntax arrowFunction:
+                    var arrowFilePath = _sourceFile.Source.FilePath;
                     if (arrowFunction.TypeParameters.Count == 1 &&
                         !arrowFunction.HasTrailingTypeParameterComma &&
                         arrowFunction.TypeParameters[0].Constraint is null &&
-                        ModuleFormatHelpers.HasExtension(_sourceFile.Source.FilePath, ".mts", ".cts"))
+                        (arrowFilePath.EndsWith(".mts", StringComparison.Ordinal) ||
+                         arrowFilePath.EndsWith(".cts", StringComparison.Ordinal)))
                     {
                         // Provenance: pinned internal/checker/grammarchecks.go checkGrammarArrowFunction.
                         Report(
@@ -10917,6 +10830,7 @@ public sealed partial class Checker
             {
                 case PropertyAssignmentSyntax propertyAssignment:
                     CheckNameGrammar(propertyAssignment.Name, environment, namespacePath);
+                    CheckComputedPropertyNameCommaGrammar(propertyAssignment.Name);
                     stack.Push((propertyAssignment.Initializer, environment));
                     break;
                 case ShorthandPropertyAssignmentSyntax { Initializer: { } shorthandInitializer }:
@@ -10930,6 +10844,77 @@ public sealed partial class Checker
                     break;
             }
         }
+    }
+
+    private static void PushDestructuringPatternGrammar(
+        ExpressionSyntax pattern,
+        IReadOnlyDictionary<string, TsType> environment,
+        Stack<(ExpressionSyntax Expression, IReadOnlyDictionary<string, TsType> Environment)> stack)
+    {
+        while (pattern is ParenthesizedExpressionSyntax parenthesized)
+        {
+            pattern = parenthesized.Expression;
+        }
+
+        if (pattern is BinaryExpressionSyntax { OperatorToken: SyntaxKind.EqualsToken } binaryDefault)
+        {
+            PushDestructuringPatternGrammar(binaryDefault.Left, environment, stack);
+            stack.Push((binaryDefault.Right, environment));
+            return;
+        }
+
+        if (pattern is AssignmentExpressionSyntax { OperatorToken: SyntaxKind.EqualsToken } assignmentDefault)
+        {
+            PushDestructuringPatternGrammar(assignmentDefault.Left, environment, stack);
+            stack.Push((assignmentDefault.Right, environment));
+            return;
+        }
+
+        if (pattern is ObjectLiteralExpressionSyntax objectPattern)
+        {
+            foreach (var property in objectPattern.Properties)
+            {
+                switch (property)
+                {
+                    case PropertyAssignmentSyntax assignment:
+                        if (assignment.Name is ComputedPropertyNameSyntax computedName)
+                        {
+                            stack.Push((computedName.Expression, environment));
+                        }
+
+                        PushDestructuringPatternGrammar(assignment.Initializer, environment, stack);
+                        break;
+                    case ShorthandPropertyAssignmentSyntax { Initializer: { } initializer }:
+                        stack.Push((initializer, environment));
+                        break;
+                    case SpreadAssignmentSyntax spread:
+                        PushDestructuringPatternGrammar(spread.Expression, environment, stack);
+                        break;
+                }
+            }
+
+            return;
+        }
+
+        if (pattern is ArrayLiteralExpressionSyntax arrayPattern)
+        {
+            foreach (var element in arrayPattern.Elements)
+            {
+                if (element is OmittedExpressionSyntax)
+                {
+                    continue;
+                }
+
+                PushDestructuringPatternGrammar(
+                    element is SpreadElementSyntax spread ? spread.Expression : element,
+                    environment,
+                    stack);
+            }
+
+            return;
+        }
+
+        stack.Push((pattern, environment));
     }
 
     private void CheckJsxAttributesGrammar(
