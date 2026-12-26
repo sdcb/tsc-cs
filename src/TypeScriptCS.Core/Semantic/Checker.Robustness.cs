@@ -39,7 +39,6 @@ public sealed partial class Checker
         private List<ClassStaticMemberSlot>? _slots;
         private List<int>? _activeSlots;
         private IReadOnlyDictionary<string, TsType>? _environment;
-        private ObjectType? _staticThisType;
         private bool _resolvingAll;
         private bool _resolvedAll;
 
@@ -416,10 +415,7 @@ public sealed partial class Checker
                     else
                     {
                         returnType = method.ReturnType is null
-                            ? _checker._resolver.InferSimpleMethodReturnType(
-                                method,
-                                parameters,
-                                WithInferenceThis(methodEnvironment, GetStaticThisType()))
+                            ? PrimitiveType.Any
                             : _checker._resolver.ResolveTypeWithTypeQueryBindings(
                                 method.ReturnType,
                                 methodEnvironment,
@@ -447,12 +443,10 @@ public sealed partial class Checker
                             Unquote(setter.Name.Value) == getterName);
                     var getterType = getter.ReturnType is not null
                         ? _checker._resolver.ResolveType(getter.ReturnType, environment)
-                        : _checker._resolver.InferGetterReturnType(
-                            getter,
-                            environment,
-                            [],
-                            [],
-                            GetStaticThisType());
+                        : getter.Body is { Statements.Count: 1 } getterBody &&
+                          getterBody.Statements[0] is ReturnStatementSyntax { Expression: { } getterExpression }
+                            ? _checker._resolver.InferSimpleExpressionReturnType(getterExpression, environment)
+                            : PrimitiveType.Any;
                     return new TsProperty(
                         getterName,
                         getterType,
@@ -484,29 +478,6 @@ public sealed partial class Checker
                 default:
                     throw new InvalidOperationException($"Unexpected class static member: {member.GetType().Name}");
             }
-        }
-
-        private ObjectType GetStaticThisType()
-        {
-            EnsureSlots();
-            return _staticThisType ??= new ObjectType(
-                "this",
-                propertyResolver: () =>
-                {
-                    EnsureSlots();
-                    return _slots!.Select(static slot => slot.Resolved ?? slot.Shell).ToArray();
-                });
-        }
-
-        private static IReadOnlyDictionary<string, TsType> WithInferenceThis(
-            IReadOnlyDictionary<string, TsType> environment,
-            TsType thisType)
-        {
-            var copy = new Dictionary<string, TsType>(environment, StringComparer.Ordinal)
-            {
-                ["this"] = thisType,
-            };
-            return copy;
         }
 
         private sealed class ClassStaticMemberSlot
