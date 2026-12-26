@@ -118,6 +118,48 @@ public sealed class CompilationTests
         Assert.Equal(1010, diagnostic.Code);
     }
 
+    [Fact]
+    public void SkipLibCheckDoesNotReportUnusedExpectErrorDirectives()
+    {
+        using var project = TemporaryProject.Create(
+            """
+            {
+              "compilerOptions": {
+                "skipLibCheck": true,
+                "noEmit": true
+              },
+              "files": ["types.d.ts"]
+            }
+            """,
+            ("types.d.ts", "// @ts-expect-error\nexport declare const ok: number;\n"));
+
+        var result = Compiler.CompileProject(ProjectLoader.Load(project.Directory), emit: false);
+
+        Assert.False(result.HasErrors);
+        Assert.Empty(result.Diagnostics);
+    }
+
+    [Fact]
+    public void MissingCoreGlobalsSuppressUnusedExpectErrorDirectives()
+    {
+        using var project = TemporaryProject.Create(
+            """
+            {
+              "compilerOptions": {
+                "noLib": true,
+                "noEmit": true
+              },
+              "files": ["main.ts"]
+            }
+            """,
+            ("main.ts", "// @ts-expect-error\nexport const x = 1;\n"));
+
+        var result = Compiler.CompileProject(ProjectLoader.Load(project.Directory), emit: false);
+
+        Assert.Contains(result.Diagnostics, static diagnostic => diagnostic.Code == 2318);
+        Assert.DoesNotContain(result.Diagnostics, static diagnostic => diagnostic.Code == 2578);
+    }
+
     private sealed class TemporaryProject : IDisposable
     {
         private TemporaryProject(string directory)

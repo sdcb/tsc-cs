@@ -1807,6 +1807,31 @@ public sealed class AuditWaveRegressionTests
             mixedDiagnostic.Message);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ImplicitRootContainmentHonorsSourceRootAndMapRootTriggers(bool useSourceRoot)
+    {
+        var rootOption = useSourceRoot
+            ? "\"sourceRoot\": \"/src\","
+            : "\"mapRoot\": \"maps\",";
+        var config =
+            "{\"compilerOptions\":{\"sourceMap\":true," + rootOption +
+            "\"noEmit\":true,\"module\":\"esnext\",\"moduleResolution\":\"bundler\"}," +
+            "\"files\":[\"src/main.ts\"]}";
+        using var root = TemporaryProject.CreateRawIn(
+            "app",
+            config,
+            ("app/src/main.ts", "import { x } from \"../../shared/dep\";\nexport const y = x;\n"),
+            ("shared/dep.ts", "export const x: number = 1;\n"));
+
+        var result = Compiler.CompileProject(ProjectLoader.Load(Path.Combine(root.Directory, "app")), emit: false);
+
+        var diagnostic = Assert.Single(result.Diagnostics, static diagnostic => diagnostic.Code == 6059);
+        Assert.EndsWith("/app/src/main.ts", diagnostic.FilePath.Replace('\\', '/'));
+        Assert.Contains("/shared/dep.ts", diagnostic.Message.Replace('\\', '/'), StringComparison.Ordinal);
+    }
+
     private static Dictionary<string, object?> CreateDeclarationOptions() =>
         new()
         {

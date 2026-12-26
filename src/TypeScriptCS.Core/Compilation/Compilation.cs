@@ -428,7 +428,7 @@ public sealed partial class Compiler
             module.Diagnostics.RemoveSuppressedByComments(
                 module.Source,
                 module.Syntax.CommentDirectives,
-                reportUnused: !syntaxErrorModules.Contains(module));
+                reportUnused: false);
             checkedModules.Add((module, semantics, module.Diagnostics));
         }
         var checkModulesElapsed = Stopwatch.GetElapsedTime(phaseStarted);
@@ -642,6 +642,8 @@ public sealed partial class Compiler
         }
         else if (!string.IsNullOrEmpty(project.ConfigPath) &&
                  (!string.IsNullOrEmpty(options.OutDir) ||
+                  !string.IsNullOrEmpty(options.SourceRoot) ||
+                  !string.IsNullOrEmpty(options.MapRoot) ||
                   options.HasCompositeOrDeclaration && !string.IsNullOrEmpty(options.DeclarationDir)))
         {
             rootDirectory = Path.GetFullPath(project.Directory);
@@ -2348,12 +2350,14 @@ public sealed partial class Compiler
 
     private static string GetJavaScriptOutputExtension(string sourceFilePath, CompilerOptions options)
     {
-        if (sourceFilePath.EndsWith(".mts", StringComparison.OrdinalIgnoreCase))
+        if (sourceFilePath.EndsWith(".mts", StringComparison.OrdinalIgnoreCase) ||
+            sourceFilePath.EndsWith(".mjs", StringComparison.OrdinalIgnoreCase))
         {
             return ".mjs";
         }
 
-        if (sourceFilePath.EndsWith(".cts", StringComparison.OrdinalIgnoreCase))
+        if (sourceFilePath.EndsWith(".cts", StringComparison.OrdinalIgnoreCase) ||
+            sourceFilePath.EndsWith(".cjs", StringComparison.OrdinalIgnoreCase))
         {
             return ".cjs";
         }
@@ -2371,12 +2375,14 @@ public sealed partial class Compiler
 
     private static string GetDeclarationOutputExtension(string sourceFilePath)
     {
-        if (sourceFilePath.EndsWith(".mts", StringComparison.OrdinalIgnoreCase))
+        if (sourceFilePath.EndsWith(".mts", StringComparison.OrdinalIgnoreCase) ||
+            sourceFilePath.EndsWith(".mjs", StringComparison.OrdinalIgnoreCase))
         {
             return ".d.mts";
         }
 
-        if (sourceFilePath.EndsWith(".cts", StringComparison.OrdinalIgnoreCase))
+        if (sourceFilePath.EndsWith(".cts", StringComparison.OrdinalIgnoreCase) ||
+            sourceFilePath.EndsWith(".cjs", StringComparison.OrdinalIgnoreCase))
         {
             return ".d.cts";
         }

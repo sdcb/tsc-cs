@@ -294,6 +294,62 @@ public sealed class ModuleOptionWave1Tests
     }
 
     [Fact]
+    public void EmitsMjsAlongsideTsWithoutOutputCollision()
+    {
+        using var project = TemporaryProject.Create(
+            """
+            {
+              "compilerOptions": {
+                "target": "es2022",
+                "module": "esnext",
+                "moduleResolution": "bundler",
+                "outDir": "out",
+                "allowJs": true,
+                "skipLibCheck": true
+              },
+              "files": ["a.ts", "a.mjs"]
+            }
+            """,
+            ("a.ts", "export const fromTs = 1;\n"),
+            ("a.mjs", "export const fromMjs = 2;\n"));
+
+        var result = Compiler.CompileProject(ProjectLoader.Load(project.Directory));
+
+        Assert.False(result.HasErrors, Format(result));
+        Assert.Contains(Path.Combine(project.Directory, "out", "a.js"), result.EmittedFiles);
+        Assert.Contains(Path.Combine(project.Directory, "out", "a.mjs"), result.EmittedFiles);
+    }
+
+    [Fact]
+    public void PreservesMjsAndCjsOutputAndDeclarationExtensions()
+    {
+        using var project = TemporaryProject.Create(
+            """
+            {
+              "compilerOptions": {
+                "target": "es2022",
+                "module": "nodenext",
+                "outDir": "out",
+                "allowJs": true,
+                "declaration": true,
+                "skipLibCheck": true
+              },
+              "files": ["a.mjs", "b.cjs"]
+            }
+            """,
+            ("a.mjs", "export const esm = 1;\n"),
+            ("b.cjs", "export const cjs = 2;\n"));
+
+        var result = Compiler.CompileProject(ProjectLoader.Load(project.Directory));
+
+        Assert.False(result.HasErrors, Format(result));
+        Assert.Contains(Path.Combine(project.Directory, "out", "a.mjs"), result.EmittedFiles);
+        Assert.Contains(Path.Combine(project.Directory, "out", "a.d.mts"), result.EmittedFiles);
+        Assert.Contains(Path.Combine(project.Directory, "out", "b.cjs"), result.EmittedFiles);
+        Assert.Contains(Path.Combine(project.Directory, "out", "b.d.cts"), result.EmittedFiles);
+    }
+
+    [Fact]
     public void ResolvesConditionalExportsPatternsAndBlocksUnexportedSubpaths()
     {
         using var project = TemporaryProject.Create(
