@@ -1785,11 +1785,13 @@ public sealed class ArrowFunctionSyntax(
     IReadOnlyList<ParameterSyntax> parameters,
     TypeSyntax? returnType,
     SyntaxNode body,
-    IReadOnlyList<TypeParameterSyntax>? typeParameters = null)
+    IReadOnlyList<TypeParameterSyntax>? typeParameters = null,
+    bool hasTrailingTypeParameterComma = false)
     : ExpressionSyntax(SyntaxKind.ArrowFunction, source, span)
 {
     public SyntaxModifiers Modifiers { get; } = modifiers;
     public IReadOnlyList<TypeParameterSyntax> TypeParameters { get; } = typeParameters ?? [];
+    public bool HasTrailingTypeParameterComma { get; } = hasTrailingTypeParameterComma;
     public IReadOnlyList<ParameterSyntax> Parameters { get; } = parameters;
     public TypeSyntax? ReturnType { get; } = returnType;
     public SyntaxNode Body { get; } = body;

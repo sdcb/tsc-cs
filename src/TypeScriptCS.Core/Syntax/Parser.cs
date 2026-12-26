@@ -1475,9 +1475,14 @@ public sealed class Parser
         return new TypeAliasDeclarationSyntax(_source, SpanFrom(start), modifiers, name, typeParameters, type);
     }
 
+    private IReadOnlyList<TypeParameterSyntax> ParseTypeParameters(TypeParameterOwnerKind ownerKind = TypeParameterOwnerKind.Other) =>
+        ParseTypeParameters(ownerKind, out _);
+
     private IReadOnlyList<TypeParameterSyntax> ParseTypeParameters(
-        TypeParameterOwnerKind ownerKind = TypeParameterOwnerKind.Other)
+        TypeParameterOwnerKind ownerKind,
+        out bool hasTrailingComma)
     {
+        hasTrailingComma = false;
         var allowVariance = ownerKind is TypeParameterOwnerKind.VarianceOnly or TypeParameterOwnerKind.VarianceAndConst;
         var allowConst = ownerKind is TypeParameterOwnerKind.VarianceAndConst or TypeParameterOwnerKind.ConstOnly;
         var result = new SyntaxListBuilder<TypeParameterSyntax>();
@@ -1606,7 +1611,14 @@ public sealed class Parser
             }
 
             result.Add(new TypeParameterSyntax(_source, SpanFrom(start), modifiers, name, constraint, @default));
-            if (!Take(SyntaxKind.CommaToken))
+            if (Take(SyntaxKind.CommaToken))
+            {
+                if (At(SyntaxKind.GreaterThanToken))
+                {
+                    hasTrailingComma = true;
+                }
+            }
+            else
             {
                 if (At(SyntaxKind.GreaterThanToken) ||
                     At(SyntaxKind.EndOfFileToken) ||
@@ -5539,7 +5551,9 @@ public sealed class Parser
                 if (looksLikeGenericArrow)
                 {
                     NextToken();
-                    var asyncTypeParameters = ParseTypeParameters(TypeParameterOwnerKind.ConstOnly);
+                    var asyncTypeParameters = ParseTypeParameters(
+                        TypeParameterOwnerKind.ConstOnly,
+                        out var asyncTypeParameterTrailingComma);
                     var asyncParameters = ParseParameters(isGenerator: false, isAsync: true);
                     TypeSyntax? asyncReturnType = null;
                     if (Take(SyntaxKind.ColonToken))
@@ -5548,14 +5562,22 @@ public sealed class Parser
                     }
 
                     ExpectArrowToken();
-                    return ParseArrowBody(start, SyntaxModifiers.Async, asyncParameters, asyncReturnType, asyncTypeParameters);
+                    return ParseArrowBody(
+                        start,
+                        SyntaxModifiers.Async,
+                        asyncParameters,
+                        asyncReturnType,
+                        asyncTypeParameters,
+                        asyncTypeParameterTrailingComma);
                 }
             }
         }
 
         if (At(SyntaxKind.LessThanToken) && LooksLikeGenericArrowFunction())
         {
-            var typeParameters = ParseTypeParameters(TypeParameterOwnerKind.ConstOnly);
+            var typeParameters = ParseTypeParameters(
+                TypeParameterOwnerKind.ConstOnly,
+                out var typeParameterTrailingComma);
             var genericParameters = ParseParameters();
             TypeSyntax? genericReturnType = null;
             if (Take(SyntaxKind.ColonToken))
@@ -5564,7 +5586,13 @@ public sealed class Parser
             }
 
             ExpectArrowToken();
-            return ParseArrowBody(start, SyntaxModifiers.None, genericParameters, genericReturnType, typeParameters);
+            return ParseArrowBody(
+                start,
+                SyntaxModifiers.None,
+                genericParameters,
+                genericReturnType,
+                typeParameters,
+                typeParameterTrailingComma);
         }
 
         if (!At(SyntaxKind.OpenParenToken))
@@ -5870,7 +5898,8 @@ public sealed class Parser
         SyntaxModifiers modifiers,
         IReadOnlyList<ParameterSyntax> parameters,
         TypeSyntax? returnType = null,
-        IReadOnlyList<TypeParameterSyntax>? typeParameters = null)
+        IReadOnlyList<TypeParameterSyntax>? typeParameters = null,
+        bool hasTrailingTypeParameterComma = false)
     {
         var previous = _inGenerator;
         var previousAwait = _awaitContext;
@@ -5885,7 +5914,15 @@ public sealed class Parser
         try
         {
             SyntaxNode body = isBlockBody ? ParseBlock() : ParseAssignmentExpression();
-            return new ArrowFunctionSyntax(_source, SpanFrom(start), modifiers, parameters, returnType, body, typeParameters);
+            return new ArrowFunctionSyntax(
+                _source,
+                SpanFrom(start),
+                modifiers,
+                parameters,
+                returnType,
+                body,
+                typeParameters,
+                hasTrailingTypeParameterComma);
         }
         finally
         {

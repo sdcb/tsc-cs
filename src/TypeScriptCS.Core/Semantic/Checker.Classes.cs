@@ -9236,6 +9236,12 @@ public sealed partial class Checker
 
                 break;
             case ComputedPropertyNameSyntax computedName:
+                if (computedName.Expression is BinaryExpressionSyntax { OperatorToken: SyntaxKind.CommaToken })
+                {
+                    // Provenance: pinned internal/checker/grammarchecks.go checkGrammarComputedPropertyName.
+                    Report(computedName.Expression.Span, 1171, DiagnosticMessages.Format(1171));
+                }
+
                 CheckExpressionGrammar(computedName.Expression, environment, namespacePath);
                 break;
             case QualifiedNameSyntax qualifiedName:
@@ -9775,6 +9781,16 @@ public sealed partial class Checker
             case PropertyDeclarationSyntax propertyDeclaration:
                 CheckDecoratorsGrammar(propertyDeclaration.Decorators, environment, namespacePath);
                 CheckNameGrammar(propertyDeclaration.Name, environment, namespacePath);
+                if (propertyDeclaration.Name is LiteralNameSyntax
+                    {
+                        Kind: SyntaxKind.StringLiteral,
+                        } literalName &&
+                    JsStringLiteralDecoder.DecodeQuoted(literalName.Source.Slice(literalName.Span)).Value == "constructor")
+                {
+                    // Provenance: pinned internal/checker/grammarchecks.go checkGrammarProperty.
+                    Report(literalName.Span, 18006, DiagnosticMessages.Format(18006));
+                }
+
                 if (propertyDeclaration.Type is not null)
                 {
                     CheckTypeGrammar(propertyDeclaration.Type, environment, namespacePath);
@@ -10284,6 +10300,18 @@ public sealed partial class Checker
                     stack.Push((taggedTemplate.Tag, currentEnvironment));
                     break;
                 case ArrowFunctionSyntax arrowFunction:
+                    if (arrowFunction.TypeParameters.Count == 1 &&
+                        !arrowFunction.HasTrailingTypeParameterComma &&
+                        arrowFunction.TypeParameters[0].Constraint is null &&
+                        ModuleFormatHelpers.HasExtension(_sourceFile.Source.FilePath, ".mts", ".cts"))
+                    {
+                        // Provenance: pinned internal/checker/grammarchecks.go checkGrammarArrowFunction.
+                        Report(
+                            arrowFunction.TypeParameters[0].Span,
+                            7060,
+                            DiagnosticMessages.Format(7060));
+                    }
+
                     var arrowEnvironment = CheckTypeParametersGrammar(
                         arrowFunction.TypeParameters,
                         currentEnvironment,

@@ -1,0 +1,150 @@
+using System.Text.Json;
+using TypeScriptCS.Compilation;
+using TypeScriptCS.Project;
+
+namespace TypeScriptCS.Tests;
+
+public sealed class ClassAndArrowGrammarResidualRegressionTests
+{
+    [Fact]
+    public void QuotedConstructorFieldReportsTs18006()
+    {
+        Assert.Equal(
+            [(1, 11, 18006)],
+            Compile("class C { \"constructor\" = 1; }"));
+        Assert.Equal(
+            [(1, 11, 18006)],
+            Compile("class C { 'constructor' = 1; }"));
+        Assert.Equal(
+            [(1, 18, 18006)],
+            Compile("class C { static \"constructor\" = 1; }"));
+        Assert.Equal(
+            [(1, 11, 18006)],
+            Compile("class C { \"\\u0063onstructor\" = 1; }"));
+
+        Assert.Empty(Compile("class C { constructor() {} [\"constructor\"] = 1; \"other\" = 2; }"));
+    }
+
+    [Fact]
+    public void CommaExpressionInComputedNamesReportsTs1171()
+    {
+        Assert.Equal(
+            [(2, 14, 1171)],
+            Compile("""
+                declare function key(): number;
+                const o = { [key(), 2]: 3 };
+                """));
+        Assert.Equal(
+            [(2, 14, 1171)],
+            Compile("""
+                declare function key(): number;
+                const o = { [key(), 2]() { return 3; } };
+                """));
+        Assert.Equal(
+            [(2, 12, 1171)],
+            Compile("""
+                declare function key(): number;
+                class C { [key(), 2]() {} }
+                """));
+        Assert.Equal(
+            [(2, 16, 1171)],
+            Compile("""
+                declare function side(): number;
+                class C { get [side(), "x"]() { return 1; } }
+                """));
+
+        Assert.Empty(Compile("""
+            declare function key(): number;
+            const o = { [key()]: 1, [key()]() {} };
+            class C { [key()]() {} }
+            """));
+    }
+
+    [Fact]
+    public void MtsAndCtsSingleGenericArrowReportsTs7060()
+    {
+        var mts = CompileProject("case.mts", "export const f = <T>(x: T) => x;", "nodenext");
+        Assert.Equal([(1, 19, 7060)], mts);
+
+        var cts = CompileProject("case.cts", "export const f = <T>(x: T) => x;", "nodenext");
+        Assert.Equal([(1, 19, 7060)], cts);
+
+        var asyncMts = CompileProject("case.mts", "export const f = async <T>(x: T) => x;", "nodenext");
+        Assert.Equal([(1, 25, 7060)], asyncMts);
+
+        Assert.Empty(CompileProject("case.mts", "export const f = <T,>(x: T) => x;", "nodenext"));
+        Assert.Empty(CompileProject("case.mts", "export const f = <T extends unknown>(x: T) => x;", "nodenext"));
+        Assert.Empty(CompileProject("case.mts", "export const f = <T, U>(x: T, y: U) => x;", "nodenext"));
+        Assert.Empty(CompileProject("case.mts", "export function f<T>(x: T) { return x; }", "nodenext"));
+        Assert.Empty(CompileProject("case.ts", "export const f = <T>(x: T) => x;", "esnext"));
+    }
+
+    private static (int Line, int Column, int Code)[] Compile(string source) =>
+        TestCompiler.CompileDiagnosticsWithPositions(source, target: "esnext", module: "esnext")
+            .Select(static diagnostic => (diagnostic.Line, diagnostic.Column, diagnostic.Code))
+            .ToArray();
+
+    private static (int Line, int Column, int Code)[] CompileProject(
+        string fileName,
+        string source,
+        string moduleKind)
+    {
+        using var project = TemporaryProject.Create(
+            JsonSerializer.Serialize(new Dictionary<string, object?>
+            {
+                ["compilerOptions"] = new Dictionary<string, object?>
+                {
+                    ["strict"] = true,
+                    ["noEmit"] = true,
+                    ["target"] = "esnext",
+                    ["module"] = moduleKind,
+                    ["moduleResolution"] = moduleKind == "esnext" ? "bundler" : moduleKind,
+                    ["skipLibCheck"] = true,
+                },
+                ["files"] = new[] { fileName },
+            }),
+            (fileName, source));
+        var result = Compiler.CompileProject(ProjectLoader.Load(project.Directory), emit: false);
+        return result.Diagnostics
+            .OrderBy(static diagnostic => diagnostic.Span.Start)
+            .ThenBy(static diagnostic => diagnostic.Code)
+            .Select(diagnostic =>
+            {
+                var file = result.Files.First(candidate => candidate.Source.FilePath == diagnostic.FilePath);
+                var position = file.Source.GetLinePosition(diagnostic.Span.Start);
+                return (position.Line + 1, position.Character + 1, diagnostic.Code);
+            })
+            .ToArray();
+    }
+
+    private sealed class TemporaryProject(string directory) : IDisposable
+    {
+        public string Directory { get; } = directory;
+
+        public static TemporaryProject Create(string config, params (string Path, string Content)[] files)
+        {
+            var directory = Path.Combine(
+                Path.GetTempPath(),
+                "typescriptcs-class-arrow-grammar",
+                Guid.NewGuid().ToString("N"));
+            System.IO.Directory.CreateDirectory(directory);
+            File.WriteAllText(Path.Combine(directory, "tsconfig.json"), config);
+            foreach (var (relativePath, content) in files)
+            {
+                var path = Path.Combine(directory, relativePath);
+                System.IO.Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                File.WriteAllText(path, content);
+            }
+
+            return new TemporaryProject(directory);
+        }
+
+        public void Dispose()
+        {
+            if (System.IO.Directory.Exists(Directory))
+            {
+                System.IO.Directory.Delete(Directory, recursive: true);
+            }
+        }
+    }
+}
