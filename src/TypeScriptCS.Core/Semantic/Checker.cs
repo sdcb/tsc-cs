@@ -198,6 +198,7 @@ public sealed partial class Checker
     private int _arrowFunctionDepth;
     private TsType? _currentNewTargetType;
     private bool _preserveTemplateLiteralInference;
+    private HashSet<TsType>? _templateInlineObjectOrArrayLiteralTypes;
     private int _namespaceBlockDepth;
     private bool _inGeneratorFunction;
     private bool _currentGeneratorHasReturnType;
@@ -6915,6 +6916,15 @@ public sealed partial class Checker
                         list.DeclarationKind == SyntaxKind.ConstKeyword,
                         declaration,
                         list.DeclarationKind);
+                    if (declaration.Type is null &&
+                        declaration.Name is ObjectBindingPatternSyntax impliedObjectPattern &&
+                        initializerType is not null)
+                    {
+                        ReportImpliedObjectBindingPatternExcessProperties(
+                            impliedObjectPattern,
+                            declaration.Initializer,
+                            list.DeclarationKind == SyntaxKind.ConstKeyword);
+                    }
                 }
 
                 continue;
@@ -8274,12 +8284,18 @@ public sealed partial class Checker
             receiverType: null);
         List<ExpressionSyntax> argumentExpressions = [taggedTemplate.Template];
         List<TsType> argumentTypes = [ResolveGlobalTypeOrAny("TemplateStringsArray")];
+        var inlineObjectOrArrayLiteralTypes = new HashSet<TsType>(ReferenceEqualityComparer.Instance);
         if (taggedTemplate.Template is TemplateExpressionSyntax template)
         {
             foreach (var span in template.Spans)
             {
                 argumentExpressions.Add(span.Expression);
-                argumentTypes.Add(CheckExpression(span.Expression));
+                var spanType = CheckExpression(span.Expression);
+                argumentTypes.Add(spanType);
+                if (IsInlineObjectOrArrayLiteralExpression(span.Expression))
+                {
+                    inlineObjectOrArrayLiteralTypes.Add(TypeRelations.Materialize(spanType));
+                }
             }
         }
 
@@ -8288,7 +8304,9 @@ public sealed partial class Checker
             .ToArray();
         var inferredTypeArguments = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
         var previousPreserveLiteralInference = _preserveTemplateLiteralInference;
+        var previousInlineObjectOrArrayLiteralTypes = _templateInlineObjectOrArrayLiteralTypes;
         _preserveTemplateLiteralInference = true;
+        _templateInlineObjectOrArrayLiteralTypes = inlineObjectOrArrayLiteralTypes;
         try
         {
             return CheckInvocation(
@@ -8306,7 +8324,26 @@ public sealed partial class Checker
         finally
         {
             _preserveTemplateLiteralInference = previousPreserveLiteralInference;
+            _templateInlineObjectOrArrayLiteralTypes = previousInlineObjectOrArrayLiteralTypes;
         }
+    }
+
+    private static bool IsInlineObjectOrArrayLiteralExpression(ExpressionSyntax expression)
+    {
+        while (true)
+        {
+            expression = UnwrapParentheses(expression);
+            if (expression is AsExpressionSyntax assertion &&
+                (assertion.Kind == SyntaxKind.SatisfiesExpression || IsConstAssertion(assertion)))
+            {
+                expression = assertion.Expression;
+                continue;
+            }
+
+            break;
+        }
+
+        return expression is ObjectLiteralExpressionSyntax or ArrayLiteralExpressionSyntax;
     }
 
     private TsType CheckInstantiationExpression(InstantiationExpressionSyntax instantiation)
@@ -17162,7 +17199,8 @@ public sealed partial class Checker
             templateCandidateState.FinalizeCollectedCandidates(
                 returnType,
                 inferenceMapping,
-                preserveLiteralCandidates: true);
+                preserveLiteralCandidates: true,
+                templateInlineObjectOrArrayLiteralTypes: _templateInlineObjectOrArrayLiteralTypes);
         }
 
         if (inferredTypeArguments is not null)
@@ -18232,7 +18270,8 @@ public sealed partial class Checker
             TsType? returnType,
             Dictionary<object, TsType> destination,
             bool fixedWiden = false,
-            bool preserveLiteralCandidates = false)
+            bool preserveLiteralCandidates = false,
+            IReadOnlySet<TsType>? templateInlineObjectOrArrayLiteralTypes = null)
         {
             if (_candidateSets is null)
             {
@@ -18279,12 +18318,68 @@ public sealed partial class Checker
                     }
                 }
 
-                destination[pair.Key] = InferencePriorityMasks.ImpliesCombination(pair.Value.Priority)
-                    ? CombineInferenceCandidatesAsUnion(normalized)
-                    : CombineInferenceCandidates(normalized);
+                var hasInlineLiteralCandidate = false;
+                IReadOnlyList<TsType> combinedCandidates = normalized;
+                if (preserveLiteralCandidates && templateInlineObjectOrArrayLiteralTypes is not null)
+                {
+                    var inlineLiteralCandidates = new List<TsType>();
+                    var nonLiteralCandidates = new List<TsType>(normalized.Count);
+                    foreach (var candidate in normalized)
+                    {
+                        var materialized = TypeRelations.Materialize(candidate);
+                        if (templateInlineObjectOrArrayLiteralTypes.Contains(materialized))
+                        {
+                            inlineLiteralCandidates.Add(materialized);
+                        }
+                        else
+                        {
+                            nonLiteralCandidates.Add(candidate);
+                        }
+                    }
+
+                    if (inlineLiteralCandidates.Count > 0)
+                    {
+                        hasInlineLiteralCandidate = true;
+                        var literalUnion = inlineLiteralCandidates.Count == 1
+                            ? inlineLiteralCandidates[0]
+                            : new UnionType((IEnumerable<TsType>)inlineLiteralCandidates);
+                        nonLiteralCandidates.Add(literalUnion);
+                        combinedCandidates = nonLiteralCandidates;
+                    }
+                }
+
+                var combined = InferencePriorityMasks.ImpliesCombination(pair.Value.Priority)
+                    ? CombineInferenceCandidatesAsUnion(combinedCandidates)
+                    : CombineInferenceCandidates(combinedCandidates);
+                if (preserveLiteralCandidates &&
+                    hasInlineLiteralCandidate &&
+                    IsStructuredTemplateLiteralInferenceResult(combined))
+                {
+                    // Provenance: pinned typescript-go internal/checker/inference.go
+                    // getCovariantInference ends in getWidenedType. For inline object/array
+                    // substitution candidates, widen the combined structured result after
+                    // union construction so literal properties widen and union siblings gain
+                    // optional undefined properties. Primitive-only tagged template results
+                    // retain the existing literal-preserving behavior.
+                    combined = WidenType(combined);
+                }
+
+                destination[pair.Key] = combined;
             }
         }
     }
+
+    private static bool IsStructuredTemplateLiteralInferenceResult(TsType rawType) =>
+        TypeRelations.Materialize(rawType) switch
+        {
+            ObjectType { Name: null, AliasDisplayName: null } => true,
+            ArrayType or TupleType => true,
+            PrimitiveType { DisplayName: "null" or "undefined" } => true,
+            UnionType union => union.Types.Count > 0 &&
+                union.Types.Any(IsStructuredTemplateLiteralInferenceResult) &&
+                union.Types.All(IsStructuredTemplateLiteralInferenceResult),
+            _ => false,
+        };
 
     private static bool TryInferTypeAliasArguments(
         TsType parameterType,
@@ -22772,17 +22867,207 @@ public sealed partial class Checker
             sourceExpression);
     }
 
+    // Provenance: pinned typescript-go internal/checker/checker.go
+    // getTypeFromBindingPattern(..., includePatternInType: true) and
+    // getContextualTypeForInitializerExpression. An unannotated object binding pattern
+    // implies an object shape from its optional defaulted properties, so a fresh object
+    // initializer is checked for excess properties against that implied shape.
+    private void ReportImpliedObjectBindingPatternExcessProperties(
+        ObjectBindingPatternSyntax pattern,
+        ExpressionSyntax? sourceExpression,
+        bool preserveLiteralDefault,
+        int depth = 0)
+    {
+        if (depth > 16 ||
+            sourceExpression is null ||
+            GetImpliedBindingPatternFreshObjectLiteralExpression(sourceExpression) is not { } sourceLiteral)
+        {
+            return;
+        }
+
+        ObjectType? impliedTarget;
+        var previousFlow = _flow;
+        _flow = previousFlow.Clone();
+        _diagnosticSuppressionDepth++;
+        try
+        {
+            impliedTarget = BuildImpliedObjectBindingPatternType(pattern, preserveLiteralDefault, depth);
+        }
+        finally
+        {
+            _diagnosticSuppressionDepth--;
+            _flow = previousFlow;
+        }
+
+        if (impliedTarget is null)
+        {
+            return;
+        }
+
+        // The whole-pattern symbol type may have been display-widened for a const object
+        // initializer (clearing IsFreshLiteral). Re-evaluate the direct literal expression
+        // under diagnostic suppression so the excess-property check observes its freshness.
+        var freshSourceType = CheckImpliedBindingPatternExpressionType(sourceExpression);
+        _ = ReportFreshObjectLiteralExcessProperties(
+            freshSourceType,
+            impliedTarget,
+            sourceExpression,
+            impliedBindingPatternContext: true);
+
+        foreach (var element in pattern.Elements)
+        {
+            if (element.IsRest || element.Name is not ObjectBindingPatternSyntax nestedPattern)
+            {
+                continue;
+            }
+
+            var key = ResolveObjectDestructuringKey(element.PropertyName ?? element.Name);
+            if (key.PropertyName is null ||
+                !TryGetObjectLiteralPropertyInitializerExpression(sourceLiteral, key.PropertyName, out var nestedExpression))
+            {
+                continue;
+            }
+
+            ReportImpliedObjectBindingPatternExcessProperties(
+                nestedPattern,
+                nestedExpression,
+                preserveLiteralDefault,
+                depth + 1);
+        }
+    }
+
+    private ObjectType? BuildImpliedObjectBindingPatternType(
+        ObjectBindingPatternSyntax pattern,
+        bool preserveLiteralDefault,
+        int depth)
+    {
+        if (depth > 16)
+        {
+            return null;
+        }
+
+        var properties = new List<TsProperty>(pattern.Elements.Count);
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var element in pattern.Elements)
+        {
+            if (element.IsRest)
+            {
+                return null;
+            }
+
+            var key = ResolveObjectDestructuringKey(element.PropertyName ?? element.Name);
+            if (key.PropertyName is null)
+            {
+                return null;
+            }
+
+            if (!names.Add(key.PropertyName))
+            {
+                continue;
+            }
+
+            var isOptional = element.Initializer is not null;
+            TsType propertyType;
+            if (isOptional)
+            {
+                if (element.Name is ObjectBindingPatternSyntax or ArrayBindingPatternSyntax)
+                {
+                    return null;
+                }
+
+                var defaultType = CheckImpliedBindingPatternExpressionType(element.Initializer!);
+                if (defaultType is ErrorType)
+                {
+                    return null;
+                }
+
+                propertyType = WidenInferredVariableType(
+                    element.Initializer,
+                    defaultType,
+                    preserveLiteralDefault);
+                if (TypeRelations.StrictNullChecks && !ContainsUndefinedType(propertyType))
+                {
+                    propertyType = new UnionType(new List<TsType> { propertyType, PrimitiveType.Undefined });
+                }
+            }
+            else if (element.Name is ObjectBindingPatternSyntax nestedPattern)
+            {
+                var nestedType = BuildImpliedObjectBindingPatternType(
+                    nestedPattern,
+                    preserveLiteralDefault,
+                    depth + 1);
+                if (nestedType is null)
+                {
+                    return null;
+                }
+
+                propertyType = nestedType;
+            }
+            else
+            {
+                propertyType = PrimitiveType.Any;
+            }
+
+            properties.Add(new TsProperty(
+                key.PropertyName,
+                propertyType,
+                isOptional,
+                IsReadonly: false));
+        }
+
+        return new ObjectType(null, () => properties);
+    }
+
+    private TsType CheckImpliedBindingPatternExpressionType(ExpressionSyntax expression)
+    {
+        var previousFlow = _flow;
+        _flow = previousFlow.Clone();
+        _diagnosticSuppressionDepth++;
+        try
+        {
+            return TypeRelations.Materialize(CheckExpression(expression));
+        }
+        finally
+        {
+            _diagnosticSuppressionDepth--;
+            _flow = previousFlow;
+        }
+    }
+
+    private bool TryGetObjectLiteralPropertyInitializerExpression(
+        ObjectLiteralExpressionSyntax literal,
+        string propertyName,
+        out ExpressionSyntax expression)
+    {
+        foreach (var property in literal.Properties)
+        {
+            if (property is PropertyAssignmentSyntax assignment &&
+                TryGetObjectLiteralGrammarPropertyName(assignment.Name, out var candidateName) &&
+                candidateName == propertyName)
+            {
+                expression = assignment.Initializer;
+                return true;
+            }
+        }
+
+        expression = null!;
+        return false;
+    }
+
     // Provenance: internal/checker/relater.go hasExcessProperties. A fresh object literal
     // keeps its freshness through assignment expressions, so outer assignments, initializers
     // and return statements perform the same excess-property check as the inner literal.
     private bool ReportFreshObjectLiteralExcessProperties(
         TsType rawSource,
         TsType rawTarget,
-        ExpressionSyntax? sourceExpression = null)
+        ExpressionSyntax? sourceExpression = null,
+        bool impliedBindingPatternContext = false)
     {
         var source = TypeRelations.Materialize(rawSource);
         var target = TypeRelations.Materialize(rawTarget);
-        var freshLiteralExpression = GetFreshObjectLiteralExpression(sourceExpression);
+        var freshLiteralExpression = impliedBindingPatternContext
+            ? GetImpliedBindingPatternFreshObjectLiteralExpression(sourceExpression)
+            : GetFreshObjectLiteralExpression(sourceExpression);
         if (target is ErrorType || target.IsAny ||
             freshLiteralExpression is null ||
             !TryGetContextualObjectType(target, out var targetObject, freshLiteralExpression))
@@ -22802,6 +23087,16 @@ public sealed partial class Checker
             foreach (var property in obj.Properties)
             {
                 if (!property.IsObjectLiteralDirectProperty || property.NameSpan is not { } nameSpan)
+                {
+                    continue;
+                }
+
+                // Provenance: pinned typescript-go internal/checker/checker.go
+                // checkObjectLiteral. When the contextual type is the implied type of a
+                // binding pattern, its direct known-property check covers property
+                // assignments, shorthands, and methods, but not accessor declarations.
+                if (impliedBindingPatternContext &&
+                    IsObjectLiteralAccessorProperty(freshLiteralExpression, nameSpan))
                 {
                     continue;
                 }
@@ -22874,6 +23169,53 @@ public sealed partial class Checker
         expression is null
             ? null
             : UnwrapElaborationExpression(expression) as ObjectLiteralExpressionSyntax;
+
+    // An implied binding-pattern initializer context reaches grouping parentheses,
+    // const assertions, and the result expression of a comma operator, but it does
+    // not propagate through an assignment expression's right-hand side.
+    private static ObjectLiteralExpressionSyntax? GetImpliedBindingPatternFreshObjectLiteralExpression(
+        ExpressionSyntax? expression) =>
+        expression is null
+            ? null
+            : UnwrapImpliedBindingPatternInitializerExpression(expression) as ObjectLiteralExpressionSyntax;
+
+    private static ExpressionSyntax UnwrapImpliedBindingPatternInitializerExpression(
+        ExpressionSyntax expression)
+    {
+        while (true)
+        {
+            expression = UnwrapParentheses(expression);
+            if (expression is AsExpressionSyntax constAssertion && IsConstAssertion(constAssertion))
+            {
+                expression = constAssertion.Expression;
+                continue;
+            }
+
+            if (expression is BinaryExpressionSyntax { OperatorToken: SyntaxKind.CommaToken } comma)
+            {
+                expression = comma.Right;
+                continue;
+            }
+
+            return expression;
+        }
+    }
+
+    private static bool IsObjectLiteralAccessorProperty(
+        ObjectLiteralExpressionSyntax literal,
+        TextSpan nameSpan)
+    {
+        foreach (var element in literal.Properties)
+        {
+            if ((element is GetAccessorDeclarationSyntax getter && getter.Name.Span == nameSpan) ||
+                (element is SetAccessorDeclarationSyntax setter && setter.Name.Span == nameSpan))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 
     private static bool IsNumericPropertyName(string name)
     {
@@ -31110,6 +31452,14 @@ public sealed partial class Checker
                     declaration,
                     CreateDestructuredBindingGroup(patternSymbol.Type),
                     propertyPath: null);
+                if (declaration.Type is null &&
+                    declaration.Name is ObjectBindingPatternSyntax impliedObjectPattern)
+                {
+                    ReportImpliedObjectBindingPatternExcessProperties(
+                        impliedObjectPattern,
+                        declaration.Initializer,
+                        isConst);
+                }
             }
         }
 
