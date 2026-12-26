@@ -61,6 +61,17 @@ public sealed class BindingPatternRecoveryRegressionTests
     }
 
     [Fact]
+    public void ArrayAndObjectLiteralRecoveryStopsAtEnclosingSemicolon()
+    {
+        Assert.Equal(
+            [(1, 22, 1137, "Expression or comma expected.")],
+            Compile("const [...a = []] = [;"));
+        Assert.Equal(
+            [(1, 27, 1136, "Property assignment expected.")],
+            Compile("const { ...x: y = {} } = {;"));
+    }
+
+    [Fact]
     public void BindingPatternMissingTerminatorsAbortAtEnclosingLists()
     {
         Assert.Equal(

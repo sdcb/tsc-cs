@@ -6782,6 +6782,29 @@ public sealed class Parser
                 continue;
             }
 
+            if (!At(SyntaxKind.DotDotDotToken) &&
+                !At(SyntaxKind.DotToken) &&
+                !IsStartOfExpressionKind(_current.Kind))
+            {
+                _diagnostics.ReportError(_source, _current.Span, 1137, DiagnosticMessages.Format(1137));
+                if (At(SyntaxKind.CloseBracketToken) ||
+                    At(SyntaxKind.EndOfFileToken) ||
+                    At(SyntaxKind.SemicolonToken) ||
+                    CanStartEnclosingStatement())
+                {
+                    break;
+                }
+
+                var skipped = _current.Start;
+                NextToken();
+                if (_current.Start == skipped && !At(SyntaxKind.EndOfFileToken))
+                {
+                    NextToken();
+                }
+
+                continue;
+            }
+
             var before = _current.Start;
             var elementStart = _current.Start;
             if (Take(SyntaxKind.DotDotDotToken))
@@ -6832,6 +6855,31 @@ public sealed class Parser
         {
         while (!At(SyntaxKind.CloseBraceToken) && !At(SyntaxKind.EndOfFileToken))
         {
+            if (!At(SyntaxKind.DotDotDotToken) &&
+                !At(SyntaxKind.DotToken) &&
+                !At(SyntaxKind.OpenBracketToken) &&
+                !At(SyntaxKind.AsteriskToken) &&
+                !IsLiteralPropertyName(_current.Kind))
+            {
+                _diagnostics.ReportError(_source, _current.Span, 1136, DiagnosticMessages.Format(1136));
+                if (At(SyntaxKind.CloseBraceToken) ||
+                    At(SyntaxKind.EndOfFileToken) ||
+                    At(SyntaxKind.SemicolonToken) ||
+                    CanStartEnclosingStatement())
+                {
+                    break;
+                }
+
+                var skipped = _current.Start;
+                NextToken();
+                if (_current.Start == skipped && !At(SyntaxKind.EndOfFileToken))
+                {
+                    NextToken();
+                }
+
+                continue;
+            }
+
             var before = _current.Start;
             var propertyStart = _current.Start;
             if (Take(SyntaxKind.DotDotDotToken))
@@ -6942,7 +6990,14 @@ public sealed class Parser
                 }
 
                 _diagnostics.ReportError(_source, new TextSpan(_current.Start, 0), 1005, "',' expected.");
-                if (_current.Start == before)
+                if (At(SyntaxKind.SemicolonToken) && !_current.PrecedingLineBreak)
+                {
+                    // Provenance: pinned typescript-go parseDelimitedList for
+                    // PCObjectLiteralMembers skips a same-line semicolon after reporting
+                    // the missing comma so the closing-bracket error lands at EOF.
+                    NextToken();
+                }
+                else if (_current.Start == before)
                 {
                     NextToken();
                 }
