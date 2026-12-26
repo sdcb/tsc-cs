@@ -149,6 +149,158 @@ public sealed class CheckerDeltaRegressionTests
     }
 
     [Fact]
+    public void OptionalCallsOnFunctionInterfaceRemainUntypedCallable()
+    {
+        Assert.Empty(TestCompiler.CompileDiagnosticsWithPositions("""
+            declare const f: Function;
+            f?.();
+            const result: number = f?.(1);
+
+            type F = Function;
+            declare const aliased: F;
+            aliased?.(1);
+
+            interface MyF extends Function {}
+            declare const extended: MyF;
+            extended?.();
+
+            declare const nullable: Function | null;
+            nullable?.(1);
+
+            declare const intersected: Function & { tag: number };
+            const intersectedResult: number = intersected?.(1);
+
+            declare const mixedWithCallable: Function | ((x: number) => string);
+            const asNumber: number = mixedWithCallable?.(1);
+            const asString: string = mixedWithCallable?.(1);
+            """));
+
+        var namedExtendedUnion = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions("""
+            interface MyF extends Function {}
+            declare const value: MyF | ((x: number) => string);
+            value?.(1);
+            """));
+        Assert.Equal((3, 1, 2349), (namedExtendedUnion.Line, namedExtendedUnion.Column, namedExtendedUnion.Code));
+        Assert.Equal(
+            "This expression is not callable.\n  Not all constituents of type 'MyF | ((x: number) => string)' are callable.\n    Type 'MyF' has no call signatures.",
+            namedExtendedUnion.Message);
+    }
+
+    [Fact]
+    public void MixedCallableUnionsReportNotAllConstituentsCallable()
+    {
+        var numberUnion = TestCompiler.CompileDiagnosticsWithPositions("""
+            declare const value: ((x: number) => string) | number;
+            value(1);
+            value?.(1);
+            """);
+        Assert.Equal(
+            [(2, 1, 2349), (3, 1, 2349)],
+            numberUnion.Select(static d => (d.Line, d.Column, d.Code)).ToArray());
+        Assert.All(numberUnion, static diagnostic => Assert.Equal(
+            "This expression is not callable.\n  Not all constituents of type 'number | ((x: number) => string)' are callable.\n    Type 'number' has no call signatures.",
+            diagnostic.Message));
+
+        var objectUnion = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions("""
+            declare const value: ((x: number) => string) | { p: number };
+            value?.(1);
+            """));
+        Assert.Equal((2, 1, 2349), (objectUnion.Line, objectUnion.Column, objectUnion.Code));
+        Assert.Equal(
+            "This expression is not callable.\n  Not all constituents of type '((x: number) => string) | { p: number; }' are callable.\n    Type '{ p: number; }' has no call signatures.",
+            objectUnion.Message);
+
+        var multipleCallables = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions("""
+            declare const value: ((x: number) => string) | ((x: string) => number) | number;
+            value?.(1);
+            """));
+        Assert.Equal((2, 1, 2349), (multipleCallables.Line, multipleCallables.Column, multipleCallables.Code));
+        Assert.Equal(
+            "This expression is not callable.\n  Not all constituents of type 'number | ((x: number) => string) | ((x: string) => number)' are callable.\n    Type 'number' has no call signatures.",
+            multipleCallables.Message);
+
+        Assert.Empty(TestCompiler.CompileDiagnosticsWithPositions("""
+            declare const ok: ((x: number) => string) | null | undefined;
+            const result: string | undefined = ok?.(1);
+            """));
+    }
+
+    [Fact]
+    public void OptionalCallsUseEmptyObjectDisplayForUnknownAndObject()
+    {
+        var unionDiagnostics = TestCompiler.CompileDiagnosticsWithPositions("""
+            declare const left: unknown | null;
+            left?.(1);
+            declare const right: null | unknown;
+            right?.(1);
+            """);
+        Assert.Equal(
+            [(2, 1, 2349), (4, 1, 2349)],
+            unionDiagnostics.Select(static d => (d.Line, d.Column, d.Code)).ToArray());
+        Assert.All(unionDiagnostics, static diagnostic => Assert.Equal(
+            "This expression is not callable.\n  Type '{}' has no call signatures.",
+            diagnostic.Message));
+
+        var objectDiagnostic = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions("""
+            declare const value: object;
+            value?.();
+            """));
+        Assert.Equal(
+            "This expression is not callable.\n  Type '{}' has no call signatures.",
+            objectDiagnostic.Message);
+
+        var unconstrained = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions(
+            "function f<T>(x: T) { x?.(); }"));
+        Assert.Equal((1, 23, 2349), (unconstrained.Line, unconstrained.Column, unconstrained.Code));
+        Assert.Equal(
+            "This expression is not callable.\n  Type '{}' has no call signatures.",
+            unconstrained.Message);
+
+        var constrainedUnknown = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions(
+            "function f<T extends unknown>(x: T) { x?.(); }"));
+        Assert.Equal((1, 39, 2349), (constrainedUnknown.Line, constrainedUnknown.Column, constrainedUnknown.Code));
+        Assert.Equal(
+            "This expression is not callable.\n  Type '{}' has no call signatures.",
+            constrainedUnknown.Message);
+
+        var ordinaryCall = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions(
+            "function f<T>(x: T) { x(); }"));
+        Assert.Equal((1, 23, 2349), (ordinaryCall.Line, ordinaryCall.Column, ordinaryCall.Code));
+        Assert.Equal(
+            "This expression is not callable.\n  Type 'unknown' has no call signatures.",
+            ordinaryCall.Message);
+    }
+
+    [Fact]
+    public void InferredObjectLiteralMethodsUseMethodSignatureDisplay()
+    {
+        var inferredMethod = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions("""
+            const value = { get() { return () => ""; } };
+            const bad: number = value;
+            """));
+        Assert.Equal((2, 7, 2322), (inferredMethod.Line, inferredMethod.Column, inferredMethod.Code));
+        Assert.Equal(
+            "Type '{ get(): () => string; }' is not assignable to type 'number'.",
+            inferredMethod.Message);
+
+        var functionProperty = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions("""
+            const value = { get: () => () => "" };
+            const bad: number = value;
+            """));
+        Assert.Equal(
+            "Type '{ get: () => () => string; }' is not assignable to type 'number'.",
+            functionProperty.Message);
+
+        var annotatedMethods = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions("""
+            declare const value: { a(): string; b(x: number): () => boolean };
+            const bad: number = value;
+            """));
+        Assert.Equal(
+            "Type '{ a(): string; b(x: number): () => boolean; }' is not assignable to type 'number'.",
+            annotatedMethods.Message);
+    }
+
+    [Fact]
     public void InstanceofUsesSymbolHasInstanceCallContract()
     {
         var plainProperty = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions("""

@@ -14938,6 +14938,7 @@ public sealed partial class Checker
             PrimitiveType { DisplayName: "boolean" } => "Boolean",
             PrimitiveType { DisplayName: "bigint" } => "BigInt",
             PrimitiveType { DisplayName: "symbol" } => "Symbol",
+            PrimitiveType { DisplayName: "object" or "unknown" } => "{}",
             LiteralType { BaseType.DisplayName: "number" } => "Number",
             LiteralType { BaseType.DisplayName: "string" } => "String",
             LiteralType { BaseType.DisplayName: "boolean" } => "Boolean",
@@ -15153,8 +15154,15 @@ public sealed partial class Checker
             Report(
                 calleeSpan,
                 2349,
-                $"This expression is not callable.\n  Type '{unknownCallee.DisplayName}' has no call signatures.");
+                isOptionalChainCall
+                    ? "This expression is not callable.\n  Type '{}' has no call signatures."
+                    : $"This expression is not callable.\n  Type '{unknownCallee.DisplayName}' has no call signatures.");
             return ErrorType.Instance;
+        }
+
+        if (!isNew && IsUntypedFunctionCall(originalCallee, callee))
+        {
+            return PrimitiveType.Any;
         }
 
         switch (callee)
@@ -15210,11 +15218,6 @@ public sealed partial class Checker
 
                 if (isTypeParameterCallee && !isNew)
                 {
-                    if (IsUntypedFunctionCall(originalCallee, objectType))
-                    {
-                        return PrimitiveType.Any;
-                    }
-
                     Report(
                         calleeSpan,
                         2349,
@@ -15236,6 +15239,22 @@ public sealed partial class Checker
 
                 return PrimitiveType.Any;
             case UnionType union:
+                if (isOptionalChainCall && union.Types.Count == 1)
+                {
+                    return CheckInvocation(
+                        union.Types[0],
+                        callSpan,
+                        calleeSpan,
+                        argumentExpressions,
+                        argumentTypes,
+                        explicitTypeArguments,
+                        inferredTypeArguments,
+                        mismatchCode,
+                        isNew,
+                        contextualReturnType,
+                        isOptionalChainCall);
+                }
+
                 if (union.Types.Any(static member => ContainsAnyType(member)))
                 {
                     return PrimitiveType.Any;
@@ -15270,6 +15289,27 @@ public sealed partial class Checker
                         return ErrorType.Instance;
                     }
 
+                    return PrimitiveType.Any;
+                }
+
+                var allCallableLike = union.Types.All(IsUnionCallableConstituent);
+                if (!isNew && !allCallableLike)
+                {
+                    // Provenance: pinned typescript-go internal/checker/checker.go
+                    // invocationErrorDetails reports the first non-callable union constituent and
+                    // chains "Not all constituents ... are callable" for mixed callable unions.
+                    var nonCallable = union.Types.First(type => !HasCallSignatures(type));
+                    Report(
+                        calleeSpan,
+                        2349,
+                        $"This expression is not callable.\n  Not all constituents of type '{union.DisplayName}' are callable.\n    Type '{nonCallable.DisplayName}' has no call signatures.");
+                    return ErrorType.Instance;
+                }
+
+                if (union.Types.Any(IsGlobalFunctionType))
+                {
+                    // Provenance: pinned typescript-go resolveUnionTypeMembers supplies the
+                    // unknownSignature for the global Function interface; its return is error/any.
                     return PrimitiveType.Any;
                 }
 
@@ -15370,7 +15410,7 @@ public sealed partial class Checker
         // Function interface, with no apparent call or construct signatures, is callable through
         // the untyped Function call rule and yields any.
         var type = TypeRelations.Materialize(apparentFuncType);
-        if (type is UnionType || type.IsNever || HasCallOrConstructSignatures(type))
+        if (type.IsAny || type is ErrorType or UnionType || type.IsNever || HasCallOrConstructSignatures(type))
         {
             return false;
         }
@@ -15384,6 +15424,21 @@ public sealed partial class Checker
             TypeRelations.Materialize(funcType),
             TypeRelations.Materialize(functionSymbol.Type));
     }
+
+    private bool IsGlobalFunctionType(TsType rawType)
+    {
+        if (_libraries is null || !_libraries.TryGetType("Function", out var functionSymbol))
+        {
+            return false;
+        }
+
+        return ReferenceEquals(
+            TypeRelations.Materialize(rawType),
+            TypeRelations.Materialize(functionSymbol.Type));
+    }
+
+    private bool IsUnionCallableConstituent(TsType rawType) =>
+        HasCallSignatures(rawType) || IsGlobalFunctionType(rawType);
 
     private static bool HasCallOrConstructSignatures(TsType rawType, int depth = 0)
     {

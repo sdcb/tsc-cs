@@ -889,6 +889,9 @@ public sealed class UnionType : TsType
         }
     }
 
+    // Provenance: pinned typescript-go internal/checker/utilities.go CompareTypes diagnostic order.
+    // Arrays precede anonymous objects/callables/construct signatures, which share a stable tie
+    // rank ahead of tuples.
     private static double GetUnionRank(TsType type) => type switch
     {
         PrimitiveType primitive => GetPrimitiveUnionRank(primitive),
@@ -896,10 +899,9 @@ public sealed class UnionType : TsType
         EnumType => 5,
         TypeParameterType => 7,
         ObjectType obj when (obj.Name ?? obj.AliasDisplayName) is not null => 8,
-        ObjectType => 9,
-        ArrayType => 10,
+        ArrayType => 9,
+        ObjectType or FunctionType or ConstructorType => 10,
         TupleType => 11,
-        FunctionType or ConstructorType => 12,
         IntersectionType => 13,
         UnionType { AliasDisplayName: not null } aliasedUnion => GetAliasedUnionRank(aliasedUnion),
         _ => 14,
@@ -1316,7 +1318,8 @@ public sealed record TsProperty(
     CheckFlags CheckFlags = CheckFlags.None,
     SyntaxNode? Declaration = null,
     bool IsObjectLiteralDirectProperty = false,
-    bool IsSymbolKey = false);
+    bool IsSymbolKey = false,
+    bool IsMethod = false);
 
 public sealed record IndexSignatureType(
     TsType KeyType,
@@ -1994,7 +1997,7 @@ public sealed class ObjectType : TsType
         var typeName = property.Type.DisplayName;
         var readonlyPrefix = property.IsReadonly ? "readonly " : string.Empty;
         // Method declarations print as "m(): T", not as a function-valued property "m: () => T".
-        if (property.Declaration is MethodSignatureSyntax or MethodDeclarationSyntax &&
+        if ((property.IsMethod || property.Declaration is MethodSignatureSyntax or MethodDeclarationSyntax) &&
             TypeRelations.Materialize(property.Type) is FunctionType method)
         {
             return $"{readonlyPrefix}{property.Name}{(property.IsOptional ? "?" : string.Empty)}{method.FormatMethodSignature()}";

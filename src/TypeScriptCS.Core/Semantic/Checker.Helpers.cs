@@ -6851,7 +6851,8 @@ public sealed partial class Checker
                             method.IsOptional,
                             inConstContext,
                             NameSpan: method.Name.Span,
-                            IsObjectLiteralDirectProperty: true));
+                            IsObjectLiteralDirectProperty: true,
+                            IsMethod: true));
                         if (propertySpans is not null)
                         {
                             propertySpans.TryAdd(methodName, method.Name.Span);
