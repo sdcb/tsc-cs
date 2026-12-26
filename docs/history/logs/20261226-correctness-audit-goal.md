@@ -51,7 +51,8 @@ Serialized final gates:
   `configuration-editing` 1).
 - Available real-project checkouts (`20261223` check): **0/4 pass**. `ts-pattern` had 3 extra
   diagnostics, `type-fest` 10 extra, `fp-ts` 1 extra, and `zod` timed out at 90 s. Other
-  frozen batches could not run because their checkouts are absent locally.
+  frozen batches could not run because their checkouts are absent locally. This batch was
+  rerun on the final source build with the same results.
 
 The delivery report separates verified results from stale or unavailable snapshots. Coverage
 remains partial: this run is a first wave, not a claim that the full 156,000+ line repository
