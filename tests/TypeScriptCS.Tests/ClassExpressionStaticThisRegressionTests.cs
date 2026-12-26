@@ -80,4 +80,29 @@ public sealed class ClassExpressionStaticThisRegressionTests
             """));
         Assert.Equal(2540, readonlyDiagnostic.Code);
     }
+
+    [Fact]
+    public void ClassExpressionStaticGetterSetterPairsAllowWritesAndTemplateGettersWidenToString()
+    {
+        Assert.Empty(TestCompiler.CompileDiagnostics("""
+            const C = class {
+              static _v = 1;
+              static get value() { return this._v; }
+              static set value(v: number) { this._v = v; }
+            };
+            C.value = 2;
+            """));
+
+        var templateDiagnostic = Assert.Single(TestCompiler.CompileDiagnostics("""
+            const C = class {
+              static name = "x";
+              static get label() {
+                return `item:${this.name}`;
+              }
+            };
+            const good: string = C.label;
+            const bad: number = C.label;
+            """));
+        Assert.Equal(2322, templateDiagnostic.Code);
+    }
 }

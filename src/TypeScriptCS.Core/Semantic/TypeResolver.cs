@@ -7975,16 +7975,21 @@ public sealed class TypeResolver
                     break;
                 case GetAccessorDeclarationSyntax getter
                     when (getter.Modifiers & SyntaxModifiers.Static) != 0:
+                    var getterName = ResolvePropertyName(getter.Name);
                     var getterType = getter.ReturnType is not null
                         ? ResolveType(getter.ReturnType, environment)
                         : getter.Body is not null
                             ? InferGetterReturnType(getter, environment, properties, [])
                             : PrimitiveType.Any;
+                    var hasStaticSetter = expression.Members
+                        .OfType<SetAccessorDeclarationSyntax>()
+                        .Any(setter => (setter.Modifiers & SyntaxModifiers.Static) != 0 &&
+                                       ResolvePropertyName(setter.Name) == getterName);
                     SetClassExpressionStaticProperty(properties, new TsProperty(
-                        ResolvePropertyName(getter.Name),
+                        getterName,
                         getterType,
                         false,
-                        true,
+                        !hasStaticSetter,
                         NameSpan: getter.Name.Span,
                         TypeSpan: getter.ReturnType?.Span,
                         Declaration: getter));
@@ -8195,6 +8200,8 @@ public sealed class TypeResolver
                     SyntaxKind.BigIntLiteralExpression => PrimitiveType.BigInt,
                     _ => PrimitiveType.Any,
                 };
+            case TemplateExpressionSyntax:
+                return PrimitiveType.String;
             case IdentifierExpressionSyntax identifier:
                 return TryResolveSimpleValueType(identifier.Value, environment, out var simpleIdentifierType)
                     ? simpleIdentifierType
