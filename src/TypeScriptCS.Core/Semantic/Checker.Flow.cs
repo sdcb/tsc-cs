@@ -6111,10 +6111,14 @@ public sealed partial class Checker
                 exists = true;
                 return PrimitiveType.Number;
             case ArrayType array:
-                exists = true;
-                return TryParseCanonicalTupleIndex(propertyName, out _)
-                    ? array.ElementType
-                    : PrimitiveType.Any;
+                if (TryParseCanonicalTupleIndex(propertyName, out _))
+                {
+                    exists = true;
+                    return array.ElementType;
+                }
+
+                exists = TryGetPropertyType(array, propertyName, out var arrayPropertyType);
+                return exists ? arrayPropertyType : PrimitiveType.Undefined;
             case TupleType tuple when propertyName == "length":
                 exists = true;
                 return tuple.OptionalElements is null &&
@@ -6122,15 +6126,30 @@ public sealed partial class Checker
                     ? NumericLiteralType(tuple.ElementTypes.Count)
                     : PrimitiveType.Number;
             case TupleType tuple:
-                if (TryParseCanonicalTupleIndex(propertyName, out var position) &&
-                    position >= 0 && position < tuple.ElementTypes.Count)
+                if (TryParseCanonicalTupleIndex(propertyName, out var position))
                 {
-                    exists = true;
-                    return tuple.ElementTypes[position];
+                    if (position >= 0 && position < tuple.ElementTypes.Count)
+                    {
+                        exists = true;
+                        var elementType = tuple.ElementTypes[position];
+                        return tuple.IsRestElement(position) &&
+                            TryGetIterableElementType(elementType, out var projectedRestElement)
+                            ? projectedRestElement
+                            : elementType;
+                    }
+
+                    if (TryGetTupleRestElementType(tuple, out var restElementType))
+                    {
+                        exists = true;
+                        return restElementType;
+                    }
+
+                    exists = false;
+                    return PrimitiveType.Undefined;
                 }
 
-                exists = true;
-                return tuple.ElementTypes.Count == 0 ? PrimitiveType.Undefined : new UnionType(tuple.ElementTypes);
+                exists = TryGetPropertyType(tuple, propertyName, out var tuplePropertyType);
+                return exists ? tuplePropertyType : PrimitiveType.Undefined;
             case PrimitiveType { IsAny: true }:
                 exists = true;
                 return PrimitiveType.Any;
@@ -6138,8 +6157,14 @@ public sealed partial class Checker
                 exists = true;
                 return PrimitiveType.Number;
             case PrimitiveType { DisplayName: "string" }:
-                exists = true;
-                return PrimitiveType.Any;
+                if (TryParseCanonicalTupleIndex(propertyName, out _))
+                {
+                    exists = true;
+                    return PrimitiveType.String;
+                }
+
+                exists = TryGetPropertyType(type, propertyName, out var stringPropertyType);
+                return exists ? stringPropertyType : PrimitiveType.Undefined;
             case PrimitiveType { DisplayName: "null" or "undefined" }:
                 exists = false;
                 return PrimitiveType.Undefined;
