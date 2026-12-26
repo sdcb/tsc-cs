@@ -325,6 +325,15 @@ public sealed class ModernEmitterPrecisionTests
         Assert.Equal(
             "\"use strict\";\nconst { x: [...a,] } = { x: [1] };\n",
             EmitSource("const { x: [...a,] } = { x: [1] };\n"));
+        Assert.Equal(
+            "\"use strict\";\nconst [...b // c\n = []] = [];\n",
+            EmitSource("const [...b // c\n = []] = [];\n"));
+        Assert.Equal(
+            "\"use strict\";\nconst { x: d // c\n = 1 } = {};\n",
+            EmitSource("const { x: d // c\n = 1 } = {};\n"));
+        Assert.Equal(
+            "\"use strict\";\nconst [...a /*c*/ = []] = [];\n",
+            EmitSource("const [...a /*c*/ = []] = [];\n"));
     }
 
     [Fact]

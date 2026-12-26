@@ -3389,8 +3389,7 @@ public sealed partial class JavaScriptEmitter
                     EmitBindingName(element.Name);
                     if (element.Initializer is not null)
                     {
-                        _writer.Write(" = ");
-                        WriteExpression(element.Initializer);
+                        WriteBindingElementInitializer(element);
                     }
 
                     var isLastElement = i + 1 == objectPattern.Elements.Count;
@@ -3509,8 +3508,7 @@ public sealed partial class JavaScriptEmitter
                         EmitBindingName(element.Name);
                         if (element.Initializer is not null)
                         {
-                            _writer.Write(" = ");
-                            WriteExpression(element.Initializer);
+                            WriteBindingElementInitializer(element);
                         }
                     }
 
@@ -3579,6 +3577,48 @@ public sealed partial class JavaScriptEmitter
                 WriteIdentifier(name);
                 break;
         }
+    }
+
+    private void WriteBindingElementInitializer(BindingElementSyntax element)
+    {
+        var initializer = element.Initializer!;
+        if (_sourceMayHaveComments &&
+            RangeContainsSlash(element.Source, element.Name.Span.End, initializer.Span.Start))
+        {
+            var equalsPosition = SourceMapRanges.FindToken(
+                element.Source,
+                element.Name.Span.End,
+                initializer.Span.Start,
+                "=");
+            if (equalsPosition >= 0)
+            {
+                _writer.Write(' ');
+                EmitCommentsInRange(
+                    element.Source,
+                    element.Name.Span.End,
+                    equalsPosition,
+                    pendingBlockSpace: false,
+                    spaceBeforeInlineComment: false);
+                _writer.Write(" = ");
+                if (RangeContainsSlash(element.Source, equalsPosition + 1, initializer.Span.Start) &&
+                    EmitCommentsInRange(
+                        element.Source,
+                        equalsPosition + 1,
+                        initializer.Span.Start,
+                        pendingBlockSpace: false,
+                        spaceBeforeInlineComment: false) &&
+                    !_writer.IsAtStartOfLine)
+                {
+                    _writer.Write(' ');
+                }
+
+                WriteExpression(initializer);
+                return;
+            }
+        }
+
+        _writer.Write(" = ");
+        WriteExpression(initializer);
     }
 
     private void EmitEmbeddedStatement(StatementSyntax statement)
