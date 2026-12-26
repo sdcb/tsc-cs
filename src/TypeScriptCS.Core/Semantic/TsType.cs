@@ -8544,6 +8544,46 @@ public static class TypeRelations
         };
     }
 
+    // Provenance: pinned typescript-go internal/checker/relater.go compareSignaturesRelated.
+    // Callback parameter detection strips nullish wrapper members before looking for a single
+    // call signature, but only when both source and target parameters have the same
+    // undefined-or-null facts; otherwise optional and required callbacks must relate through
+    // their declared union types.
+    private static TsType RemoveNullishForCallbackRelation(TsType rawType)
+    {
+        var type = Materialize(rawType);
+        if (type is PrimitiveType { DisplayName: "undefined" or "null" })
+        {
+            return PrimitiveType.Never;
+        }
+
+        if (type is not UnionType union)
+        {
+            return type;
+        }
+
+        var remaining = union.Types
+            .Where(static member => Materialize(member) is not PrimitiveType { DisplayName: "undefined" or "null" })
+            .ToArray();
+        return remaining.Length switch
+        {
+            0 => PrimitiveType.Never,
+            1 => remaining[0],
+            _ => UnionType.CreateFromResolvedTypes(remaining),
+        };
+    }
+
+    private static bool ContainsUndefinedOrNullForRelation(TsType rawType)
+    {
+        var type = Materialize(rawType);
+        return type switch
+        {
+            PrimitiveType { DisplayName: "undefined" or "null" } => true,
+            UnionType union => union.Types.Any(ContainsUndefinedOrNullForRelation),
+            _ => false,
+        };
+    }
+
     private static bool ContainsUndefinedForRelation(TsType rawType)
     {
         var type = Materialize(rawType);
@@ -12122,11 +12162,15 @@ public static class TypeRelations
 
             var sourceParameterIsRest = sourceHasRest && i >= sourceNonRestCount;
             var targetParameterIsRest = targetHasRest && i >= targetNonRestCount;
+            var sourceCallbackType = RemoveNullishForCallbackRelation(sourceParameterType);
+            var targetCallbackType = RemoveNullishForCallbackRelation(targetParameterType);
             if (!callbackParameterMode &&
                 !sourceParameterIsRest &&
                 !targetParameterIsRest &&
-                sourceParameterType is FunctionType sourceCallback &&
-                targetParameterType is FunctionType targetCallback &&
+                ContainsUndefinedOrNullForRelation(sourceParameterType) ==
+                    ContainsUndefinedOrNullForRelation(targetParameterType) &&
+                sourceCallbackType is FunctionType sourceCallback &&
+                targetCallbackType is FunctionType targetCallback &&
                 sourceCallback.TypePredicate is null &&
                 targetCallback.TypePredicate is null)
             {
