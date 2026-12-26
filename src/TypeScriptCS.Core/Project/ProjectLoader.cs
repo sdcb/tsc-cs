@@ -984,19 +984,11 @@ public static partial class ProjectLoader
             string? actual = null;
             if (Directory.Exists(candidate))
             {
-                actual = Directory.EnumerateDirectories(current)
-                    .FirstOrDefault(directory => string.Equals(
-                        Path.GetFileName(directory),
-                        segment,
-                        StringComparison.OrdinalIgnoreCase));
+                actual = Directory.EnumerateDirectories(current, segment).FirstOrDefault();
             }
             else if (File.Exists(candidate))
             {
-                actual = Directory.EnumerateFiles(current)
-                    .FirstOrDefault(file => string.Equals(
-                        Path.GetFileName(file),
-                        segment,
-                        StringComparison.OrdinalIgnoreCase));
+                actual = Directory.EnumerateFiles(current, segment).FirstOrDefault();
             }
 
             current = actual ?? candidate;

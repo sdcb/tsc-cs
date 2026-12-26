@@ -1425,6 +1425,16 @@ public sealed partial class Compiler
         var incomingPaths = new HashSet<string>(pathComparer);
         foreach (var module in graph.Modules)
         {
+            var hasModuleDeclaration = false;
+            for (var statementIndex = 0; statementIndex < module.Syntax.Statements.Count; statementIndex++)
+            {
+                if (module.Syntax.Statements[statementIndex] is ModuleDeclarationSyntax)
+                {
+                    hasModuleDeclaration = true;
+                    break;
+                }
+            }
+
             if (module.IsDeclarationFile ||
                 module.IsJsonFile ||
                 module.IsGeneratedLibrary ||
@@ -1433,7 +1443,7 @@ public sealed partial class Compiler
                 !module.FilePath.EndsWith(".ts", StringComparison.OrdinalIgnoreCase) ||
                 module.Diagnostics.HasErrors ||
                 module.Source.Memory.Span.IndexOf("///"u8) >= 0 ||
-                module.Syntax.Statements.Any(static statement => statement is ModuleDeclarationSyntax))
+                hasModuleDeclaration)
             {
                 return results;
             }
@@ -1531,8 +1541,10 @@ public sealed partial class Compiler
             return false;
         }
 
-        foreach (var statement in syntax.Statements)
+        var statements = syntax.Statements;
+        for (var statementIndex = 0; statementIndex < statements.Count; statementIndex++)
         {
+            var statement = statements[statementIndex];
             if (statement.HasDecorators)
             {
                 return false;
@@ -1559,13 +1571,16 @@ public sealed partial class Compiler
             }
         }
 
-        foreach (var statement in syntax.Statements)
+        for (var statementIndex = 0; statementIndex < statements.Count; statementIndex++)
         {
+            var statement = statements[statementIndex];
             switch (statement)
             {
                 case InterfaceDeclarationSyntax declaration:
-                    foreach (var member in declaration.Members)
+                    var members = declaration.Members;
+                    for (var memberIndex = 0; memberIndex < members.Count; memberIndex++)
                     {
+                        var member = members[memberIndex];
                         if (member is not PropertySignatureSyntax
                             {
                                 HasDecorators: false,
@@ -1582,8 +1597,10 @@ public sealed partial class Compiler
 
                     break;
                 case VariableStatementSyntax variableStatement:
-                    foreach (var variable in variableStatement.DeclarationList.Declarations)
+                    var declarations = variableStatement.DeclarationList.Declarations;
+                    for (var declarationIndex = 0; declarationIndex < declarations.Count; declarationIndex++)
                     {
+                        var variable = declarations[declarationIndex];
                         if (variable.Name is not IdentifierNameSyntax ||
                             variable.HasExclamation ||
                             variable.Initializer is null ||
@@ -1633,15 +1650,9 @@ public sealed partial class Compiler
                 SyntaxKind.FalseLiteralExpression or
                 SyntaxKind.NullLiteralExpression,
             ArrayLiteralExpressionSyntax array =>
-                array.Elements.All(IsParallelSafeInitializer),
+                AreParallelSafeInitializers(array.Elements),
             ObjectLiteralExpressionSyntax objectLiteral =>
-                objectLiteral.Properties.All(static property =>
-                    property is PropertyAssignmentSyntax
-                    {
-                        HasDecorators: false,
-                        Name: IdentifierNameSyntax or LiteralNameSyntax,
-                        Initializer: { } initializer,
-                    } assignment && IsParallelSafeInitializer(initializer)),
+                AreParallelSafeObjectProperties(objectLiteral.Properties),
             ParenthesizedExpressionSyntax parenthesized =>
                 IsParallelSafeInitializer(parenthesized.Expression),
             PrefixUnaryExpressionSyntax
@@ -1654,6 +1665,39 @@ public sealed partial class Compiler
             } => true,
             _ => false,
         };
+
+    private static bool AreParallelSafeInitializers(IReadOnlyList<ExpressionSyntax> elements)
+    {
+        for (var index = 0; index < elements.Count; index++)
+        {
+            if (!IsParallelSafeInitializer(elements[index]))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool AreParallelSafeObjectProperties(IReadOnlyList<ObjectLiteralElementSyntax> properties)
+    {
+        for (var index = 0; index < properties.Count; index++)
+        {
+            var property = properties[index];
+            if (property is not PropertyAssignmentSyntax
+                {
+                    HasDecorators: false,
+                    Name: IdentifierNameSyntax or LiteralNameSyntax,
+                    Initializer: { } initializer,
+                } ||
+                !IsParallelSafeInitializer(initializer))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
 
     private static bool EmitFiles(
         CompilerProject project,

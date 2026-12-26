@@ -2897,9 +2897,17 @@ public sealed class TypeResolver
     private readonly BundledLibraryLoader? _libraries;
     private readonly IReadOnlyDictionary<string, ModuleBinder>? _umdNamespaceTargets;
     private readonly Dictionary<InterfaceDeclarationSyntax, HashSet<string>> _resolvingInterfaces = new(SyntaxIdentityComparer<InterfaceDeclarationSyntax>.Instance);
+    private readonly HashSet<InterfaceDeclarationSyntax> _resolvingNonGenericInterfaces = new(SyntaxIdentityComparer<InterfaceDeclarationSyntax>.Instance);
     private readonly HashSet<ClassDeclarationSyntax> _resolvingClasses = new(SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance);
     private readonly HashSet<ClassDeclarationSyntax> _resolvingClassArrayElementTypes = new(SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance);
     private readonly HashSet<InterfaceSymbol> _completingInterfaceDefaults = new(ReferenceEqualityComparer.Instance);
+
+    private sealed class InterfaceThisMembers
+    {
+        internal IReadOnlyList<TsProperty>? Properties { get; set; }
+
+        internal IReadOnlyList<TsProperty> GetProperties() => Properties ?? [];
+    }
 
     [ThreadStatic]
     private static Dictionary<TypeSymbol, HashSet<TypeParameterSyntax>>? t_resolvingDeclaredConstraints;
@@ -6327,30 +6335,41 @@ public sealed class TypeResolver
 
     internal ResolvedObjectMembers ResolveInterfaceMembers(InterfaceDeclarationSyntax declaration, IReadOnlyDictionary<string, TsType>? suppliedArguments = null)
     {
-        var argumentsKey = GetInterfaceMemberResolutionKey(declaration.TypeParameters, suppliedArguments);
-        if (_resolvingInterfaces.TryGetValue(declaration, out var activeArguments) && !activeArguments.Add(argumentsKey))
+        var isGeneric = declaration.TypeParameters.Count > 0;
+        string? argumentsKey = null;
+        HashSet<string>? activeArguments = null;
+        if (isGeneric)
+        {
+            argumentsKey = GetInterfaceMemberResolutionKey(declaration.TypeParameters, suppliedArguments);
+            if (_resolvingInterfaces.TryGetValue(declaration, out activeArguments) && !activeArguments.Add(argumentsKey))
+            {
+                return ResolvedObjectMembers.Provisional;
+            }
+
+            if (activeArguments is null)
+            {
+                activeArguments = new HashSet<string>(StringComparer.Ordinal) { argumentsKey };
+                _resolvingInterfaces[declaration] = activeArguments;
+            }
+        }
+        else if (!_resolvingNonGenericInterfaces.Add(declaration))
         {
             return ResolvedObjectMembers.Provisional;
-        }
-
-        if (activeArguments is null)
-        {
-            activeArguments = new HashSet<string>(StringComparer.Ordinal) { argumentsKey };
-            _resolvingInterfaces[declaration] = activeArguments;
         }
 
         var pushedNamespace = PushDeclarationNamespace(declaration);
         try
         {
             var environment = CreateEnvironment(declaration.TypeParameters, suppliedArguments);
-            IReadOnlyList<TsProperty>? interfaceThisProperties = null;
+            InterfaceThisMembers? interfaceThisMembers = null;
             var memberEnvironment = environment;
             if (!memberEnvironment.ContainsKey("this") &&
                 declaration.Source.Slice(declaration.Span).IndexOf("this"u8) >= 0)
             {
+                var thisMembers = new InterfaceThisMembers();
                 var interfaceThisConstraint = new ObjectType(
                     declaration.Name.Value,
-                    () => interfaceThisProperties ?? [],
+                    thisMembers.GetProperties,
                     environment);
                 var memberEnvironmentBuilder = ImmutableDictionary.CreateBuilder<string, TsType>();
                 foreach (var pair in environment)
@@ -6360,6 +6379,7 @@ public sealed class TypeResolver
 
                 memberEnvironmentBuilder["this"] = CreatePolymorphicThisType(interfaceThisConstraint);
                 memberEnvironment = memberEnvironmentBuilder.ToImmutable();
+                interfaceThisMembers = thisMembers;
             }
 
             List<TsProperty>? properties = null;
@@ -6619,7 +6639,10 @@ public sealed class TypeResolver
             }
 
             IReadOnlyList<TsProperty> resolvedProperties = properties is null ? own.Properties : properties;
-            interfaceThisProperties = resolvedProperties;
+            if (interfaceThisMembers is not null)
+            {
+                interfaceThisMembers.Properties = resolvedProperties;
+            }
             IReadOnlyList<IndexSignatureType> resolvedIndexSignatures = indexSignatures is null
                 ? Array.Empty<IndexSignatureType>()
                 : indexSignatures;
@@ -6646,13 +6669,23 @@ public sealed class TypeResolver
                 _namespaceScopes.Pop();
             }
 
-            activeArguments.Remove(argumentsKey);
-            if (activeArguments.Count == 0)
+            if (isGeneric)
             {
-                _resolvingInterfaces.Remove(declaration);
+                activeArguments!.Remove(argumentsKey!);
+                if (activeArguments.Count == 0)
+                {
+                    _resolvingInterfaces.Remove(declaration);
+                }
+            }
+            else
+            {
+                _resolvingNonGenericInterfaces.Remove(declaration);
             }
         }
     }
+
+    private bool IsResolvingInterface(InterfaceDeclarationSyntax declaration) =>
+        _resolvingInterfaces.ContainsKey(declaration) || _resolvingNonGenericInterfaces.Contains(declaration);
 
     private static string GetInterfaceMemberResolutionKey(
         IReadOnlyList<TypeParameterSyntax> parameters,
@@ -6711,7 +6744,7 @@ public sealed class TypeResolver
         AddOrReplaceProperty(properties, "length", PrimitiveType.Number, false, arrayType.IsReadonly);
         var arrayInterface = FindArrayInterface(arrayType);
         if (arrayInterface is null ||
-            arrayInterface.AllDeclarations.Any(declaration => _resolvingInterfaces.ContainsKey(declaration.Declaration)))
+            arrayInterface.AllDeclarations.Any(declaration => IsResolvingInterface(declaration.Declaration)))
         {
             return;
         }
@@ -6829,7 +6862,7 @@ public sealed class TypeResolver
     {
         var arrayInterface = FindArrayInterface(arrayType);
         if (arrayInterface is null ||
-            arrayInterface.AllDeclarations.Any(declaration => _resolvingInterfaces.ContainsKey(declaration.Declaration)))
+            arrayInterface.AllDeclarations.Any(declaration => IsResolvingInterface(declaration.Declaration)))
         {
             return null;
         }
@@ -10808,6 +10841,14 @@ public sealed class TypeResolver
 
     private bool IsActivelyResolvingHeritage(SyntaxNode heritage)
     {
+        foreach (var declaration in _resolvingNonGenericInterfaces)
+        {
+            if (declaration.Extends.Any(extended => ReferenceEquals(extended, heritage)))
+            {
+                return true;
+            }
+        }
+
         foreach (var declaration in _resolvingInterfaces.Keys)
         {
             if (declaration.Extends.Any(extended => ReferenceEquals(extended, heritage)))

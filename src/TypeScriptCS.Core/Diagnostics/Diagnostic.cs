@@ -127,6 +127,11 @@ public sealed class DiagnosticBag
         IReadOnlyList<CommentDirective> directives,
         bool reportUnused)
     {
+        if (directives.Count == 0)
+        {
+            return;
+        }
+
         if (source.LineCount == 0)
         {
             return;
