@@ -18439,6 +18439,11 @@ public sealed partial class Checker
             case ObjectType parameterObject when
                 parameterObject.Name is { } iterableName &&
                 BaseGenericName(iterableName) == "Iterable" &&
+                parameterObject.GenericSymbol is InterfaceSymbol
+                {
+                    Declaration.Source.FilePath: var iterableDeclarationPath,
+                } &&
+                iterableDeclarationPath.StartsWith("<bundled>/", StringComparison.Ordinal) &&
                 TryGetIterableElementType(argumentType, out var inferableIterableElement):
                 var iterableBindingParameters = TypeRelations.GetTypeArgumentValues(parameterObject);
                 if (iterableBindingParameters is not { Count: > 0 })
@@ -18484,6 +18489,9 @@ public sealed partial class Checker
                     argumentObject.TypeArguments is { Count: > 0 } argumentArguments &&
                     parameterArguments.Count == argumentArguments.Count &&
                     parameterObject.Name is not null && argumentObject.Name is not null &&
+                    (parameterObject.GenericSymbol is null ||
+                     argumentObject.GenericSymbol is null ||
+                     ReferenceEquals(parameterObject.GenericSymbol, argumentObject.GenericSymbol)) &&
                     BaseGenericName(parameterObject.Name) == BaseGenericName(argumentObject.Name))
                 {
                     var left = TypeRelations.GetTypeArgumentValues(parameterObject, parameterArguments);

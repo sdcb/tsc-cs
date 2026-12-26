@@ -7939,8 +7939,9 @@ public sealed class TypeResolver
                 var right = InferSimpleReturnExpressionType(binary.Right, environment);
                 return binary.OperatorToken switch
                 {
-                    SyntaxKind.BarBarToken or SyntaxKind.QuestionQuestionToken => CombineSimpleUnionTypes(left, right),
-                    SyntaxKind.AmpersandAmpersandToken => right,
+                    SyntaxKind.BarBarToken => InferSimpleLogicalOrType(left, right),
+                    SyntaxKind.QuestionQuestionToken => InferSimpleNullishCoalesceType(left, right),
+                    SyntaxKind.AmpersandAmpersandToken => InferSimpleLogicalAndType(left, right),
                     SyntaxKind.PlusToken when IsStringLike(left) || IsStringLike(right) => PrimitiveType.String,
                     SyntaxKind.PlusToken or SyntaxKind.MinusToken or SyntaxKind.AsteriskToken or SyntaxKind.SlashToken or
                         SyntaxKind.PercentToken or SyntaxKind.AsteriskAsteriskToken or SyntaxKind.AmpersandToken or
@@ -9321,6 +9322,149 @@ public sealed class TypeResolver
         return UnionType.CreateFromResolvedTypes([left, right]);
     }
 
+    private static TsType InferSimpleLogicalAndType(TsType left, TsType right)
+    {
+        if (!CanBeTruthySimple(left))
+        {
+            return left;
+        }
+
+        return CombineSimpleUnionTypes(ExtractDefinitelyFalsySimple(left), right);
+    }
+
+    private static TsType InferSimpleLogicalOrType(TsType left, TsType right)
+    {
+        if (!CanBeFalsySimple(left))
+        {
+            return left;
+        }
+
+        return CombineSimpleUnionTypes(
+            RemoveSimpleNullishForNonNullAssertion(RemoveDefinitelyFalsySimple(left)),
+            right);
+    }
+
+    private static TsType InferSimpleNullishCoalesceType(TsType left, TsType right)
+    {
+        if (!MayBeNullishSimple(left))
+        {
+            return left;
+        }
+
+        return CombineSimpleUnionTypes(RemoveSimpleNullishForNonNullAssertion(left), right);
+    }
+
+    private static bool CanBeTruthySimple(TsType rawType) =>
+        TypeRelations.Materialize(rawType) switch
+        {
+            PrimitiveType { DisplayName: "null" or "undefined" or "void" or "never" } => false,
+            LiteralType literal => !IsFalsySimpleLiteral(literal),
+            UnionType union => union.Types.Any(CanBeTruthySimple),
+            IntersectionType intersection => intersection.Types.All(CanBeTruthySimple),
+            TypeParameterType { Constraint: { } constraint } => CanBeTruthySimple(constraint),
+            TypeParameterType => true,
+            _ => true,
+        };
+
+    private static bool CanBeFalsySimple(TsType rawType) =>
+        TypeRelations.Materialize(rawType) switch
+        {
+            PrimitiveType { DisplayName: "string" or "number" or "bigint" or "boolean" or "any" or "unknown" } => true,
+            PrimitiveType { DisplayName: "null" or "undefined" or "void" } => true,
+            LiteralType literal => IsFalsySimpleLiteral(literal),
+            UnionType union => union.Types.Any(CanBeFalsySimple),
+            IntersectionType intersection => intersection.Types.All(CanBeFalsySimple),
+            TypeParameterType { Constraint: { } constraint } => CanBeFalsySimple(constraint),
+            TypeParameterType => true,
+            _ => false,
+        };
+
+    private static bool MayBeNullishSimple(TsType rawType) =>
+        TypeRelations.Materialize(rawType) switch
+        {
+            PrimitiveType { DisplayName: "null" or "undefined" or "void" or "any" or "unknown" } => true,
+            UnionType union => union.Types.Any(MayBeNullishSimple),
+            TypeParameterType { Constraint: { } constraint } => MayBeNullishSimple(constraint),
+            TypeParameterType => true,
+            _ => false,
+        };
+
+    private static TsType ExtractDefinitelyFalsySimple(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        if (type is UnionType union)
+        {
+            var falsy = new List<TsType>(union.Types.Count);
+            foreach (var member in union.Types)
+            {
+                var part = ExtractDefinitelyFalsySimple(member);
+                if (!part.IsNever)
+                {
+                    falsy.Add(part);
+                }
+            }
+
+            return falsy.Count == 0
+                ? PrimitiveType.Never
+                : UnionType.CreateFromResolvedTypes(falsy.ToArray());
+        }
+
+        return type switch
+        {
+            PrimitiveType { DisplayName: "string" or "number" or "bigint" or "boolean" or "null" or "undefined" or "void" or "any" or "unknown" } => type,
+            LiteralType literal when IsFalsySimpleLiteral(literal) => literal.BaseType,
+            TypeParameterType { Constraint: { } constraint } => ExtractDefinitelyFalsySimple(constraint),
+            _ => PrimitiveType.Never,
+        };
+    }
+
+    private static TsType RemoveDefinitelyFalsySimple(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        if (type is UnionType union)
+        {
+            var kept = new List<TsType>(union.Types.Count);
+            foreach (var member in union.Types)
+            {
+                var remaining = RemoveDefinitelyFalsySimple(member);
+                if (!remaining.IsNever)
+                {
+                    kept.Add(remaining);
+                }
+            }
+
+            return kept.Count switch
+            {
+                0 => PrimitiveType.Never,
+                1 => kept[0],
+                _ => UnionType.CreateFromResolvedTypes(kept.ToArray()),
+            };
+        }
+
+        if (!CanBeTruthySimple(type))
+        {
+            return PrimitiveType.Never;
+        }
+
+        if (type is TypeParameterType { Constraint: { } constraint } parameter)
+        {
+            var remaining = RemoveDefinitelyFalsySimple(constraint);
+            return remaining.IsNever ? PrimitiveType.Never : parameter;
+        }
+
+        return type;
+    }
+
+    private static bool IsFalsySimpleLiteral(LiteralType literal) =>
+        literal.BaseType.DisplayName switch
+        {
+            "boolean" => literal.Value == "false",
+            "number" => literal.Value is "0" or "0.0" or "-0",
+            "bigint" => literal.Value is "0n" or "0",
+            "string" => literal.Value is "\"\"" or "''",
+            _ => false,
+        };
+
     private TsType InferSimpleNewExpressionType(NewExpressionSyntax expression, IReadOnlyDictionary<string, TsType> environment)
     {
         var explicitTypeArguments = expression.TypeArguments
@@ -9488,7 +9632,7 @@ public sealed class TypeResolver
 
                 return intersectionTypes.Length == 1
                     ? intersectionTypes[0]
-                    : UnionType.CreateFromResolvedTypes(intersectionTypes);
+                    : IntersectionType.CreateNormalized(intersectionTypes);
             default:
                 return PrimitiveType.Any;
         }
