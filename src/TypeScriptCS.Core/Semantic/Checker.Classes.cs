@@ -10532,7 +10532,34 @@ public sealed partial class Checker
                 var seenRestElement = false;
                 foreach (var element in tupleType.Elements)
                 {
-                    var isRestElement = element is RestTypeSyntax or NamedTupleMemberSyntax { IsRest: true };
+                    // Provenance: pinned typescript-go internal/checker/checker.go checkTupleType.
+                    // A variadic element is only a rest element for TS1265/TS1266 when its
+                    // type is a definite array type or a tuple that already has a rest
+                    // element. Generic variadic tuple elements such as [...A, ...B] remain
+                    // variadic without counting as a rest element. Classify syntax here to
+                    // avoid resolving infer placeholders during the grammar pass.
+                    var restElementType = element switch
+                    {
+                        RestTypeSyntax rest => rest.Type,
+                        NamedTupleMemberSyntax { IsRest: true } named => named.Type,
+                        _ => null,
+                    };
+                    var isRestElement = false;
+                    while (restElementType is ParenthesizedTypeSyntax parenthesizedRest)
+                    {
+                        restElementType = parenthesizedRest.Type;
+                    }
+
+                    if (restElementType is ArrayTypeSyntax)
+                    {
+                        isRestElement = true;
+                    }
+                    else if (restElementType is TupleTypeSyntax nestedTuple)
+                    {
+                        isRestElement = nestedTuple.Elements.Any(
+                            static nested => nested is RestTypeSyntax or NamedTupleMemberSyntax { IsRest: true });
+                    }
+
                     var isOptionalElement = element is OptionalTypeSyntax or NamedTupleMemberSyntax { IsOptional: true };
                     if (isRestElement)
                     {
