@@ -87,6 +87,20 @@ public sealed class ModernJsxEmitterTests
             Emit(source, "react-jsx"));
     }
 
+    [Fact]
+    public void AcceptsUnicodeAndEscapedJsxFactoryEntityNames()
+    {
+        Assert.Equal(
+            "\"use strict\";\n/** @jsx ℘ */\nconst x = ℘(\"div\", null);\n",
+            Emit("/** @jsx ℘ */\nconst x = <div />;\n", "react"));
+        Assert.Equal(
+            "\"use strict\";\n/** @jsx 𝕊 */\nconst x = 𝕊(\"div\", null);\n",
+            Emit("/** @jsx 𝕊 */\nconst x = <div />;\n", "react"));
+        Assert.Equal(
+            "\"use strict\";\n/** @jsx h\\u0078 */\nconst x = hx(\"div\", null);\n",
+            Emit("/** @jsx h\\u0078 */\nconst x = <div />;\n", "react"));
+    }
+
     private static string Emit(
         string text,
         string jsx,

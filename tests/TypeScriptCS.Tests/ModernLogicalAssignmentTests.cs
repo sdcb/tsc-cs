@@ -100,6 +100,31 @@ public sealed class ModernLogicalAssignmentTests
             Emit(source, "esnext", useDefineForClassFields: true));
     }
 
+    [Fact]
+    public void PlacesConciseArrowParameterPrologueAndTempsInArrowScope()
+    {
+        const string nested = """
+            const get = () => ({ a: 7 });
+            function outer() {
+              const f = (b = get().a ||= 7) => b;
+              return f();
+            }
+            """;
+
+        var nestedJs = Emit(nested, "es2015");
+        Assert.Contains(
+            "const f = (b) => { var _a; if (b === void 0) { b = (_a = get()).a || (_a.a = 7); } return b; };",
+            nestedJs);
+        Assert.DoesNotContain("function outer() {\n    var _a;", nestedJs.Replace("\r\n", "\n", StringComparison.Ordinal));
+
+        const string topLevel = "const run = (b = get().a ||= 7) => b;\n";
+        var topLevelJs = Emit(topLevel, "es2015");
+        Assert.Contains(
+            "const run = (b) => { var _a; if (b === void 0) { b = (_a = get()).a || (_a.a = 7); } return b; };",
+            topLevelJs);
+        Assert.DoesNotContain("var _a;\nconst run", topLevelJs.Replace("\r\n", "\n", StringComparison.Ordinal));
+    }
+
     private static string Emit(string text, string target, bool? useDefineForClassFields = null)
     {
         var diagnostics = new DiagnosticBag();

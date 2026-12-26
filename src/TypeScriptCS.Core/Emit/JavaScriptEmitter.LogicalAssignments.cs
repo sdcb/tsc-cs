@@ -11,10 +11,10 @@ public sealed partial class JavaScriptEmitter
     private List<AssignmentExpressionSyntax>? _pendingNullishAssignmentsStorage;
     private List<ExpressionSyntax>? _pendingLogicalCapturesStorage;
     private HashSet<SyntaxNode>? _pendingLogicalCaptureSetStorage;
-    private Dictionary<SyntaxNode, BlockSyntax?>? _logicalPendingScopesStorage;
+    private Dictionary<SyntaxNode, object?>? _logicalPendingScopesStorage;
     private Dictionary<object, List<string>>? _scopedNullishTempDeclarationsStorage;
-    private Dictionary<BlockSyntax, List<string>>? _scopedLogicalTempDeclarationsStorage;
-    private HashSet<BlockSyntax>? _logicalParameterHoistScopesStorage;
+    private Dictionary<object, List<string>>? _scopedLogicalTempDeclarationsStorage;
+    private HashSet<object>? _logicalParameterHoistScopesStorage;
     private Dictionary<SyntaxNode, string> _logicalCaptureTemps => _logicalCaptureTempsStorage ??= new(ReferenceEqualityComparer.Instance);
     private Dictionary<SyntaxNode, string> _logicalResultTemps => _logicalResultTempsStorage ??= new(ReferenceEqualityComparer.Instance);
     private List<string> _logicalAssignmentTempDeclarations => _logicalAssignmentTempDeclarationsStorage ??= [];
@@ -22,12 +22,12 @@ public sealed partial class JavaScriptEmitter
     private List<AssignmentExpressionSyntax> _pendingNullishAssignments => _pendingNullishAssignmentsStorage ??= [];
     private List<ExpressionSyntax> _pendingLogicalCaptures => _pendingLogicalCapturesStorage ??= [];
     private HashSet<SyntaxNode> _pendingLogicalCaptureSet => _pendingLogicalCaptureSetStorage ??= new(ReferenceEqualityComparer.Instance);
-    private Dictionary<SyntaxNode, BlockSyntax?> _logicalPendingScopes => _logicalPendingScopesStorage ??= new(ReferenceEqualityComparer.Instance);
+    private Dictionary<SyntaxNode, object?> _logicalPendingScopes => _logicalPendingScopesStorage ??= new(ReferenceEqualityComparer.Instance);
     private Dictionary<object, List<string>> _scopedNullishTempDeclarations => _scopedNullishTempDeclarationsStorage ??= new(ReferenceEqualityComparer.Instance);
-    private Dictionary<BlockSyntax, List<string>> _scopedLogicalTempDeclarations => _scopedLogicalTempDeclarationsStorage ??= new(ReferenceEqualityComparer.Instance);
-    private HashSet<BlockSyntax> _logicalParameterHoistScopes =>
+    private Dictionary<object, List<string>> _scopedLogicalTempDeclarations => _scopedLogicalTempDeclarationsStorage ??= new(ReferenceEqualityComparer.Instance);
+    private HashSet<object> _logicalParameterHoistScopes =>
         _logicalParameterHoistScopesStorage ??= new(ReferenceEqualityComparer.Instance);
-    private BlockSyntax? _logicalFunctionScope;
+    private object? _logicalFunctionScope;
     private bool _planningLogicalParameterInitializer;
 
     private void PrepareLogicalAssignments(SourceFileSyntax sourceFile)
@@ -100,25 +100,14 @@ public sealed partial class JavaScriptEmitter
         }
     }
 
-    private string AllocateLogicalTempName(BlockSyntax? scope)
+    private string AllocateLogicalTempName(object? scope)
     {
         return AllocateLegacyTempName(scope);
     }
 
-    private static void AddScopedTemp(Dictionary<BlockSyntax, List<string>> scopes, BlockSyntax block, string temp)
+    private void EmitScopedLogicalTempDeclarations(object scopeKey)
     {
-        if (!scopes.TryGetValue(block, out var names))
-        {
-            names = [];
-            scopes[block] = names;
-        }
-
-        names.Add(temp);
-    }
-
-    private void EmitScopedLogicalTempDeclarations(BlockSyntax block)
-    {
-        EmitScopeTempDeclarations(block);
+        EmitScopeTempDeclarations(scopeKey);
     }
 
     private void EmitLogicalTempDeclarations()
@@ -552,13 +541,13 @@ public sealed partial class JavaScriptEmitter
         }
     }
 
-    private void VisitLogicalInFunctionScope(BlockSyntax? body, Action visit)
+    private void VisitLogicalInFunctionScope(object? functionScope, Action visit)
     {
         var previous = _logicalFunctionScope;
         var previousPlanningParameterInitializer = _planningLogicalParameterInitializer;
-        if (body is not null)
+        if (functionScope is not null)
         {
-            _logicalFunctionScope = body;
+            _logicalFunctionScope = functionScope;
         }
 
         _planningLogicalParameterInitializer = false;
@@ -651,19 +640,19 @@ public sealed partial class JavaScriptEmitter
                 VisitLogicalExpression(tagged.Template);
                 break;
             case ArrowFunctionSyntax arrow:
-                if (arrow.Body is BlockSyntax arrowBlock)
-                {
-                    VisitLogicalInFunctionScope(arrowBlock, () =>
-                    {
-                        VisitLogicalParameters(arrow.Parameters);
-                        VisitLogicalStatement(arrowBlock);
-                    });
-                }
-                else
+                var arrowScope = arrow.Body is BlockSyntax arrowBlock ? (object)arrowBlock : arrow;
+                VisitLogicalInFunctionScope(arrowScope, () =>
                 {
                     VisitLogicalParameters(arrow.Parameters);
-                    if (arrow.Body is ExpressionSyntax arrowExpression) VisitLogicalExpression(arrowExpression);
-                }
+                    if (arrow.Body is BlockSyntax blockBody)
+                    {
+                        VisitLogicalStatement(blockBody);
+                    }
+                    else if (arrow.Body is ExpressionSyntax arrowExpression)
+                    {
+                        VisitLogicalExpression(arrowExpression);
+                    }
+                });
 
                 break;
             case FunctionExpressionSyntax function:

@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using TypeScriptCS.Diagnostics;
 using TypeScriptCS.Syntax;
 using TypeScriptCS.Text;
 
@@ -319,13 +320,59 @@ internal static class JsxEmitHelpers
         if (string.IsNullOrEmpty(text)) return false;
         text = text.Trim();
         if (text.Length == 0) return false;
-        var segments = text.Split('.');
-        foreach (var segment in segments)
+
+        // Provenance: pinned typescript-go internal/checker/jsx.go parseIsolatedEntityName
+        // delegates to parser.ParseIsolatedEntityName, so pragma/option entity names use the
+        // real scanner/parser identifier rules (full Unicode ID_Start/ID_Continue and escapes).
+        var source = SourceText.FromString(text, "entity.js");
+        var diagnostics = new DiagnosticBag();
+        var sourceFile = Parser.ParseSourceFile(source, diagnostics, isJsx: false);
+        if (diagnostics.HasErrors ||
+            sourceFile.Statements.Count != 1 ||
+            sourceFile.Statements[0] is not ExpressionStatementSyntax { Expression: var expression } ||
+            expression.Span.Start != 0 ||
+            expression.Span.End != source.Length ||
+            !TryGetEntityNameText(expression, out entity))
         {
-            if (!IsValidIdentifierText(segment)) return false;
+            entity = string.Empty;
+            return false;
         }
 
-        entity = text;
+        return true;
+    }
+
+    private static bool TryGetEntityNameText(ExpressionSyntax expression, out string entity)
+    {
+        var segments = new List<string>();
+        var current = expression;
+        while (current is PropertyAccessExpressionSyntax { IsOptional: false } access)
+        {
+            if (access.Name.Value.Length == 0)
+            {
+                entity = string.Empty;
+                return false;
+            }
+
+            segments.Add(access.Name.Value);
+            current = access.Expression;
+        }
+
+        if (current is not IdentifierExpressionSyntax identifier)
+        {
+            entity = string.Empty;
+            return false;
+        }
+
+        var root = new IdentifierNameSyntax(identifier.Source, identifier.Span).Value;
+        if (root.Length == 0)
+        {
+            entity = string.Empty;
+            return false;
+        }
+
+        segments.Add(root);
+        segments.Reverse();
+        entity = string.Join('.', segments);
         return true;
     }
 

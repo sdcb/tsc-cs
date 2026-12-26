@@ -540,15 +540,13 @@ public sealed partial class JavaScriptEmitter
                scopedNullish.TryGetValue(scopeKey, out var nullish) && nullish.Count > 0);
         return hasTemps || HasPrivateOperationTemps(scopeKey) ||
                GetSuperArrowTempDeclarations(scopeKey) is { Count: > 0 } ||
+               (_scopedLogicalTempDeclarationsStorage is { } scopedLogical &&
+                scopedLogical.TryGetValue(scopeKey, out var logicalNames) && logicalNames.Count > 0) ||
                _hoistedParameterProloguesByScopeStorage?.ContainsKey(scopeKey) == true;
     }
 
     private bool HasScopeTempPrelude(object scopeKey) =>
-        HasScopeLegacyTemps(scopeKey) ||
-        (scopeKey is BlockSyntax block &&
-         _scopedLogicalTempDeclarationsStorage is { } scopedLogical &&
-         scopedLogical.TryGetValue(block, out var logicalNames) &&
-         logicalNames.Count > 0);
+        HasScopeLegacyTemps(scopeKey);
 
     private static Legacy2020Ir MakeNotNullCondition(Legacy2020Ir left, Legacy2020Ir right, bool invert)
     {
@@ -2175,9 +2173,8 @@ public sealed partial class JavaScriptEmitter
             WriteTempDeclarationGroupInline(superTemps.ToList(), singleLine);
         }
 
-        if (scopeKey is BlockSyntax block &&
-            _scopedLogicalTempDeclarationsStorage is { } scopedLogical &&
-            scopedLogical.TryGetValue(block, out var logical))
+        if (_scopedLogicalTempDeclarationsStorage is { } scopedLogical &&
+            scopedLogical.TryGetValue(scopeKey, out var logical))
         {
             WriteTempDeclarationGroupInline(logical, singleLine);
         }
