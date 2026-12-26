@@ -9585,11 +9585,11 @@ public sealed partial class Checker
         }
 
         // Provenance: internal/checker/flow.go isMatchingReference. Non-literal element
-        // keys can still match by symbol identity.
+        // keys can still match by symbol identity only for constant variables and
+        // unassigned parameters or mutable locals.
         if (expression is IdentifierExpressionSyntax identifier &&
             TryLookupValueIncludingGlobals(identifier.Value, out var symbol) &&
-            (symbol.IsConst ||
-             symbol.DeclarationKind == SyntaxKind.LetKeyword && symbol.VariableDeclaration is not null))
+            IsStableFlowReferenceSymbol(symbol))
         {
             if (!_flowElementKeyTokens.TryGetValue(symbol, out segment!))
             {
