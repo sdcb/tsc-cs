@@ -34,6 +34,8 @@ public sealed class Parser
     private readonly bool _isNoCheck;
     private readonly bool _experimentalDecorators;
     private List<ImportTypeSyntax>? _importTypes;
+    private static readonly ConditionalWeakTable<StatementSyntax, CombinedDeclareAsyncModifierSpans>
+        CombinedDeclareAsyncModifierSpansByStatement = new();
 
     private readonly record struct PendingReservedAwaitIdentifier(TextSpan Span, bool IsTopLevelModuleCandidate);
 
@@ -624,6 +626,7 @@ public sealed class Parser
         var firstTokenSpan = _current.Span;
         var parsedModifiers = ParseModifiers(out var modifierNodes);
         var statement = ParseDeclarationAfterModifiers(start, parsedModifiers);
+        RecordCombinedDeclareAsyncModifierSpans(statement, in modifierNodes);
         var reportedContextError = ReportModuleElementContextErrorIfNeeded(statement, firstTokenSpan, parsedModifiers);
         if (!reportedContextError)
         {
@@ -1329,6 +1332,50 @@ public sealed class Parser
             return ReportModifierError(lastAsync ?? default, 1042, "async");
         }
 
+        return false;
+    }
+
+    private static void RecordCombinedDeclareAsyncModifierSpans(
+        StatementSyntax statement,
+        in ParsedModifierList modifiers)
+    {
+        TextSpan? declareSpan = null;
+        TextSpan? asyncSpan = null;
+        for (var i = 0; i < modifiers.Count; i++)
+        {
+            var modifier = modifiers[i];
+            if (modifier.Kind == SyntaxKind.DeclareKeyword)
+            {
+                declareSpan = modifier.Span;
+            }
+            else if (modifier.Kind == SyntaxKind.AsyncKeyword)
+            {
+                asyncSpan = modifier.Span;
+            }
+        }
+
+        if (declareSpan is { } declare && asyncSpan is { } async)
+        {
+            CombinedDeclareAsyncModifierSpansByStatement.AddOrUpdate(
+                statement,
+                new CombinedDeclareAsyncModifierSpans(declare, async));
+        }
+    }
+
+    internal static bool TryGetCombinedDeclareAsyncModifierSpans(
+        StatementSyntax statement,
+        out TextSpan declareSpan,
+        out TextSpan asyncSpan)
+    {
+        if (CombinedDeclareAsyncModifierSpansByStatement.TryGetValue(statement, out var spans))
+        {
+            declareSpan = spans.DeclareSpan;
+            asyncSpan = spans.AsyncSpan;
+            return true;
+        }
+
+        declareSpan = default;
+        asyncSpan = default;
         return false;
     }
 
@@ -8717,6 +8764,8 @@ public sealed class Parser
     private readonly record struct ParserState(ScannerState ScannerState, Token Current, int LastEnd, int ImportTypeCount);
 
     private readonly record struct ParsedModifier(SyntaxKind Kind, SyntaxModifiers Flag, TextSpan Span);
+
+    private sealed record CombinedDeclareAsyncModifierSpans(TextSpan DeclareSpan, TextSpan AsyncSpan);
 
     // Most declaration and member modifier lists contain one to three entries. Keep those
     // entries inline in the caller frame so validation does not allocate and grow a List<T>.

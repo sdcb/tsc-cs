@@ -221,6 +221,76 @@ public sealed class AmbientGrammarResidualRegressionTests
             Compile("c9.d.ts", "export declare async function f(): Promise<void>;"));
     }
 
+    [Fact]
+    public void NonAmbientCombinedDeclareAsyncModifiersReportOracleSelectedToken()
+    {
+        Assert.Equal(
+            [
+                (1, 7, 1040, AmbientAsync),
+                (2, 14, 1040, AmbientAsync),
+                (3, 7, 1040, AmbientAsync),
+                (4, 21, 1040, AmbientAsync),
+            ],
+            Compile(
+                "n1.ts",
+                "async declare function f(): Promise<void>;\nexport async declare function g(): Promise<void>;\nasync declare class C {}\nnamespace N { async declare function h(): Promise<void>; }"));
+        Assert.Equal(
+            [
+                (1, 9, 1040, AmbientAsync),
+                (2, 16, 1040, AmbientAsync),
+                (3, 9, 1040, AmbientAsync),
+                (4, 23, 1040, AmbientAsync),
+            ],
+            Compile(
+                "n2.ts",
+                "declare async function f(): Promise<void>;\nexport declare async function g(): Promise<void>;\ndeclare async class C {}\nnamespace N { declare async function h(): Promise<void>; }"));
+    }
+
+    [Fact]
+    public void CommentsBetweenCombinedModifiersDoNotBecomeDiagnosticSpans()
+    {
+        Assert.Equal(
+            [
+                (1, 21, 1040, AmbientAsync),
+                (2, 21, 1040, AmbientAsync),
+                (3, 28, 1040, AmbientAsync),
+                (4, 35, 1040, AmbientAsync),
+            ],
+            Compile(
+                "m1.ts",
+                "async /* declare */ declare function f(): Promise<void>;\ndeclare /* async */ async function g(): Promise<void>;\nexport async /* declare */ declare function h(): Promise<void>;\nnamespace N { declare /* async */ async function i(): Promise<void>; }"));
+        Assert.Equal(
+            [
+                (2, 22, 1038, RedundantDeclare),
+                (3, 10, 1040, AmbientAsync),
+                (4, 10, 1038, RedundantDeclare),
+            ],
+            Compile(
+                "m2.ts",
+                "declare module \"fmt\" {\n  export /* async */ declare async function f(): Promise<void>;\n  export async /* declare */ declare function g(): Promise<void>;\n  export declare /* async */ async function h(): Promise<void>;\n}"));
+    }
+
+    [Fact]
+    public void AmbientModuleCombinedModifierPositiveControlsStayAligned()
+    {
+        Assert.Equal(
+            [(1, 24, 1038, RedundantDeclare)],
+            Compile(
+                "p1.ts",
+                """declare module "fmt" { declare async function f(): Promise<void>; }"""));
+        Assert.Equal(
+            [(1, 24, 1040, AmbientAsync)],
+            Compile(
+                "p2.ts",
+                """declare module "fmt" { async declare function f(): Promise<void>; }"""));
+        Assert.Equal(
+            [(1, 1, 1040, AmbientAsync)],
+            Compile("p3.d.ts", "async declare function f(): Promise<void>;"));
+        Assert.Equal(
+            [(1, 9, 1040, AmbientAsync)],
+            Compile("p4.d.ts", "declare async function f(): Promise<void>;"));
+    }
+
     private static (int Line, int Column, int Code, string Message)[] Compile(
         string fileName,
         string source)

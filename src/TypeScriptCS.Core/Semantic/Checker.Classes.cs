@@ -8684,7 +8684,7 @@ public sealed partial class Checker
         bool isDirectBlockChild)
     {
         var combinedDeclareAsyncReported =
-            ReportCombinedDeclareAsyncModifierError(statement, inAmbientModuleBlock);
+            ReportCombinedDeclareAsyncModifierError(statement, inAmbientContext, inAmbientModuleBlock);
         // Provenance: pinned typescript-go internal/checker/grammarchecks.go
         // checkGrammarStatementInAmbientContext reports TS1036 once per containing block.
         if (inAmbientContext &&
@@ -9265,6 +9265,7 @@ public sealed partial class Checker
 
     private bool ReportCombinedDeclareAsyncModifierError(
         StatementSyntax statement,
+        bool inAmbientContext,
         bool inAmbientModuleBlock)
     {
         var modifiers = GetStatementModifiers(statement);
@@ -9274,15 +9275,32 @@ public sealed partial class Checker
             return false;
         }
 
-        var declareSpan = FindKeywordSpan(statement.Span, "declare"u8);
-        var asyncSpan = FindKeywordSpan(statement.Span, "async"u8);
-        if (inAmbientModuleBlock && declareSpan.Start < asyncSpan.Start)
+        if (!Parser.TryGetCombinedDeclareAsyncModifierSpans(
+                statement,
+                out var declareSpan,
+                out var asyncSpan))
+        {
+            declareSpan = FindKeywordSpan(statement.Span, "declare"u8);
+            asyncSpan = FindKeywordSpan(statement.Span, "async"u8);
+        }
+
+        var declarePrecedesAsync = declareSpan.Start < asyncSpan.Start;
+        // Provenance: pinned typescript-go internal/checker/grammarchecks.go
+        // checkGrammarModifiers selects its first modifier error in traversal order:
+        // declare in an ambient ModuleBlock is TS1038 at declare; async in an ambient
+        // context is TS1040 at async; a non-ambient conflict is TS1040 at the second
+        // modifier (declare after async, or async after declare).
+        if (inAmbientModuleBlock && declarePrecedesAsync)
         {
             Report(declareSpan, 1038, DiagnosticMessages.Format(1038, "declare"));
         }
-        else
+        else if (inAmbientContext || inAmbientModuleBlock || declarePrecedesAsync)
         {
             Report(asyncSpan, 1040, DiagnosticMessages.Format(1040, "async"));
+        }
+        else
+        {
+            Report(declareSpan, 1040, DiagnosticMessages.Format(1040, "async"));
         }
 
         return true;
