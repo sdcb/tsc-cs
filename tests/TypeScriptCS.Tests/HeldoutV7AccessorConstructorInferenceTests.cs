@@ -148,6 +148,45 @@ public sealed class HeldoutV7AccessorConstructorInferenceTests
     }
 
     [Fact]
+    public void InfersAccessorTypesWrittenFromForOfAndForInBindings()
+    {
+        var diagnostics = TestCompiler.CompileDiagnosticsWithPositions("""
+            class FromValues {
+              accessor value;
+              constructor(values: number[]) {
+                for (const value of values) {
+                  this.value = value;
+                }
+              }
+            }
+            const badValue: string = new FromValues([]).value;
+
+            class FromKeys {
+              accessor key;
+              constructor(keys: object) {
+                for (const key in keys) {
+                  this.key = key;
+                }
+              }
+            }
+            const badKey: number = new FromKeys({}).key;
+            """,
+            target: "esnext",
+            strict: true,
+            sortByFile: false);
+
+        Assert.Equal(2, diagnostics.Length);
+        Assert.Contains(diagnostics, diagnostic =>
+            diagnostic.Line == 9 &&
+            diagnostic.Code == 2322 &&
+            diagnostic.Message.Contains("Type 'number | undefined' is not assignable to type 'string'.", StringComparison.Ordinal));
+        Assert.Contains(diagnostics, diagnostic =>
+            diagnostic.Line == 19 &&
+            diagnostic.Code == 2322 &&
+            diagnostic.Message.Contains("Type 'string | undefined' is not assignable to type 'number'.", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public void InfersConstructorFlowTypesForFieldsAccessorsDestructuringAndGenerics()
     {
         const string source = """

@@ -6358,6 +6358,7 @@ public sealed partial class Checker
         private readonly List<(string Label, List<Dictionary<string, ClassPropertyFlowState>> Breaks)> _labelBreakTargets = [];
         private readonly HashSet<string> _assignedKeys = new(StringComparer.Ordinal);
         private readonly HashSet<VariableDeclarationSyntax> _activeLocalBindings = new(ReferenceEqualityComparer.Instance);
+        private readonly Dictionary<VariableDeclarationSyntax, TsType> _loopBindingTypes = new(ReferenceEqualityComparer.Instance);
         private Dictionary<string, ClassPropertyFlowState>? _current;
 
         public ClassAssignmentFlowResult Analyze(IReadOnlyList<StatementSyntax> statements)
@@ -6986,6 +6987,16 @@ public sealed partial class Checker
             {
                 if (initializerDeclaration is not null)
                 {
+                    foreach (var declaration in initializerDeclaration.Declarations)
+                    {
+                        if (declaration.Name is IdentifierNameSyntax &&
+                            declaration.Type is null &&
+                            declaration.Initializer is null)
+                        {
+                            _loopBindingTypes[declaration] = GetRepresentativeType(assignedState);
+                        }
+                    }
+
                     AnalyzeVariableDeclarationList(initializerDeclaration);
                 }
 
@@ -8258,6 +8269,11 @@ public sealed partial class Checker
                     {
                         return _checker._resolver.ResolveType(binding.Type, _typeEnvironment);
                     }
+                }
+
+                if (_loopBindingTypes.TryGetValue(binding.Declaration, out var loopBindingType))
+                {
+                    return loopBindingType;
                 }
 
                 if (binding.Initializer is not null)
