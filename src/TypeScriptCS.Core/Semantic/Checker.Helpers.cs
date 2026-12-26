@@ -1722,6 +1722,7 @@ public sealed partial class Checker
         }
 
         failure = GeneralizeBooleanLiteralRelationFailure(source, target, failure);
+        failure = GeneralizeEnumLiteralRelationFailure(source, target, failure);
         var code = usePreferredCode ? failure.PreferredCode ?? fallbackCode : fallbackCode;
         if (fallbackCode == 1360)
         {
@@ -12590,6 +12591,113 @@ public sealed partial class Checker
             original.Message,
             generalizedFailure.Chain,
             original.PreferredCode ?? generalizedFailure.PreferredCode);
+    }
+
+    private static RelationFailure GeneralizeEnumLiteralRelationFailure(
+        TsType rawSource,
+        TsType rawTarget,
+        RelationFailure original)
+    {
+        var source = TypeRelations.Materialize(rawSource);
+        var target = TypeRelations.Materialize(rawTarget);
+        if (target is PrimitiveType { IsNever: true } ||
+            TypeCouldHaveTopLevelSingletonTypes(target))
+        {
+            return original;
+        }
+
+        var sourceMembers = source is UnionType union
+            ? FlattenUnionMembers(union).ToArray()
+            : [source];
+        var enumGroups = new Dictionary<string, List<double>>(StringComparer.Ordinal);
+        var generalizedMembers = new List<TsType>(sourceMembers.Length);
+        var hasEnumLiteral = false;
+        var allLiteral = true;
+        foreach (var rawMember in sourceMembers)
+        {
+            var member = TypeRelations.Materialize(rawMember);
+            if (member is LiteralType
+                {
+                    BaseType.DisplayName: "number",
+                    UnderlyingValue: { } underlyingValue,
+                } literal &&
+                TrySplitEnumMemberDisplayName(literal.DisplayName, out var enumName) &&
+                double.TryParse(
+                    underlyingValue,
+                    System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    out var numericValue))
+            {
+                hasEnumLiteral = true;
+                if (!enumGroups.TryGetValue(enumName, out var values))
+                {
+                    values = [];
+                    enumGroups[enumName] = values;
+                    generalizedMembers.Add(new EnumType(
+                        enumName,
+                        values,
+                        hasUnknownValues: false,
+                        isNumeric: true));
+                }
+
+                if (!values.Any(existing => Math.Abs(existing - numericValue) < double.Epsilon))
+                {
+                    values.Add(numericValue);
+                }
+
+                continue;
+            }
+
+            if (member is not (LiteralType or PrimitiveType { DisplayName: "null" or "undefined" }))
+            {
+                allLiteral = false;
+            }
+
+            generalizedMembers.Add(member);
+        }
+
+        if (!hasEnumLiteral)
+        {
+            return original;
+        }
+
+        var generalized = generalizedMembers.Count == 1
+            ? generalizedMembers[0]
+            : new UnionType(generalizedMembers);
+        if (TypeRelations.TryCheckAssignable(generalized, target, out var generalizedFailure) ||
+            generalizedFailure is null)
+        {
+            return original;
+        }
+
+        var generalizedChain = generalizedFailure.Chain.Count > 0
+            ? generalizedFailure.Chain
+            : ["  " + generalizedFailure.Message];
+        if (allLiteral)
+        {
+            return new RelationFailure(
+                generalizedFailure.Message,
+                generalizedChain,
+                original.PreferredCode ?? generalizedFailure.PreferredCode);
+        }
+
+        return new RelationFailure(
+            original.Message,
+            generalizedChain,
+            original.PreferredCode ?? generalizedFailure.PreferredCode);
+    }
+
+    private static bool TrySplitEnumMemberDisplayName(string displayName, out string enumName)
+    {
+        var separator = displayName.LastIndexOf('.');
+        if (separator <= 0 || separator == displayName.Length - 1)
+        {
+            enumName = string.Empty;
+            return false;
+        }
+
+        enumName = displayName[..separator];
+        return true;
     }
 
     private static bool TypeCouldHaveTopLevelSingletonTypes(TsType rawType)

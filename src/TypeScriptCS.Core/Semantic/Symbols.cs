@@ -1411,8 +1411,30 @@ public sealed class EnumSymbol : TypeSymbol
     {
         var members = new Dictionary<string, double>(StringComparer.Ordinal);
         var knownValues = new List<double>();
+        var numericMemberNames = new Dictionary<double, string>();
         var hasUnknownValues = false;
         var hasStringValues = false;
+
+        void RecordKnownNumericValue(double value, string memberName)
+        {
+            var alreadyKnown = false;
+            for (var knownIndex = 0; knownIndex < knownValues.Count; knownIndex++)
+            {
+                if (Math.Abs(knownValues[knownIndex] - value) < double.Epsilon)
+                {
+                    alreadyKnown = true;
+                    break;
+                }
+            }
+
+            if (!alreadyKnown)
+            {
+                knownValues.Add(value);
+            }
+
+            numericMemberNames.TryAdd(value, memberName);
+        }
+
         for (var declarationIndex = 0; declarationIndex < declarations.Count; declarationIndex++)
         {
             var declaration = declarations[declarationIndex];
@@ -1427,7 +1449,7 @@ public sealed class EnumSymbol : TypeSymbol
                     if (nextValue is { } next)
                     {
                         members[name] = next;
-                        knownValues.Add(next);
+                        RecordKnownNumericValue(next, name);
                         nextValue = next + 1;
                     }
                     else
@@ -1448,21 +1470,7 @@ public sealed class EnumSymbol : TypeSymbol
                 if (TryEvaluateNumeric(member.Initializer, members, out var value))
                 {
                     members[name] = value;
-                    var alreadyKnown = false;
-                    for (var knownIndex = 0; knownIndex < knownValues.Count; knownIndex++)
-                    {
-                        if (Math.Abs(knownValues[knownIndex] - value) < double.Epsilon)
-                        {
-                            alreadyKnown = true;
-                            break;
-                        }
-                    }
-
-                    if (!alreadyKnown)
-                    {
-                        knownValues.Add(value);
-                    }
-
+                    RecordKnownNumericValue(value, name);
                     nextValue = value + 1;
                 }
                 else
@@ -1473,7 +1481,12 @@ public sealed class EnumSymbol : TypeSymbol
             }
         }
 
-        return new EnumType(declarations[0].Name.Value, knownValues, hasUnknownValues, isNumeric: !hasStringValues);
+        return new EnumType(
+            declarations[0].Name.Value,
+            knownValues,
+            hasUnknownValues,
+            isNumeric: !hasStringValues,
+            numericMemberNames: numericMemberNames.Count > 0 ? numericMemberNames : null);
     }
 
     private static string GetEnumMemberName(NameSyntax name)

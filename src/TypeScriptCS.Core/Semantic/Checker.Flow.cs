@@ -7690,28 +7690,22 @@ public sealed partial class Checker
             enumType.KnownNumericValues.Count > 0)
         {
             var knownValues = enumType.KnownNumericValues.Distinct().ToArray();
-            var keptValues = new List<double>(knownValues.Length);
+            var keptMembers = new List<TsType>(knownValues.Length);
             foreach (var knownValue in knownValues)
             {
-                var singleMemberEnum = new EnumType(
-                    enumType.Name,
-                    [knownValue],
-                    hasUnknownValues: false,
-                    isNumeric: true);
-                if (predicate(singleMemberEnum))
+                var memberType = CreateFlowEnumMemberType(enumType, knownValue);
+                if (predicate(memberType))
                 {
-                    keptValues.Add(knownValue);
+                    keptMembers.Add(memberType);
                 }
             }
 
-            if (keptValues.Count == knownValues.Length)
+            if (keptMembers.Count == knownValues.Length)
             {
                 return type;
             }
 
-            return keptValues.Count == 0
-                ? PrimitiveType.Never
-                : new EnumType(enumType.Name, keptValues, hasUnknownValues: false, isNumeric: true);
+            return CombineFlowTypes(keptMembers);
         }
 
         if (type is not UnionType union)
@@ -7721,15 +7715,39 @@ public sealed partial class Checker
 
         var sourceMembers = FlattenUnionMembers(union).ToArray();
         var kept = new List<TsType>(sourceMembers.Length);
+        var changed = false;
         foreach (var member in sourceMembers)
         {
-            if (predicate(member))
+            var filteredMember = FilterFlowType(member, predicate);
+            if (IsFlowNeverType(filteredMember))
             {
-                kept.Add(member);
+                changed = true;
+                continue;
             }
+
+            changed |= !ReferenceEquals(filteredMember, member);
+            kept.Add(filteredMember);
         }
 
-        return kept.Count == sourceMembers.Length ? type : CombineFlowTypes(kept);
+        return !changed && kept.Count == sourceMembers.Length ? type : CombineFlowTypes(kept);
+    }
+
+    private static TsType CreateFlowEnumMemberType(EnumType enumType, double value)
+    {
+        var memberName = enumType.GetNumericMemberName(value);
+        if (memberName is not null)
+        {
+            return new LiteralType(
+                new ExpressionSyntaxValue($"{enumType.Name}.{memberName}"),
+                PrimitiveType.Number,
+                underlyingValue: TemplateLiteralFormatting.FormatJsNumber(value));
+        }
+
+        return new EnumType(
+            enumType.Name,
+            [value],
+            hasUnknownValues: false,
+            isNumeric: true);
     }
 
     // Provenance: internal/checker/relater.go isTypeSubsetOf. This is deliberately source-set
@@ -7746,6 +7764,21 @@ public sealed partial class Checker
 
         if (source is EnumType &&
             TypeRelations.IsAssignableTo(source, target))
+        {
+            return true;
+        }
+
+        if (source is LiteralType sourceLiteral &&
+            target is PrimitiveType targetPrimitive &&
+            sourceLiteral.BaseType.DisplayName == targetPrimitive.DisplayName)
+        {
+            return true;
+        }
+
+        if (source is LiteralType { UnderlyingValue: not null } enumLiteral &&
+            target is EnumType targetEnum &&
+            TrySplitEnumMemberDisplayName(enumLiteral.DisplayName, out var enumName) &&
+            enumName == targetEnum.Name)
         {
             return true;
         }

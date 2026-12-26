@@ -2581,7 +2581,8 @@ public sealed class EnumType(
     string name,
     IReadOnlyList<double> knownNumericValues,
     bool hasUnknownValues,
-    bool isNumeric = true) : TsType
+    bool isNumeric = true,
+    IReadOnlyDictionary<double, string>? numericMemberNames = null) : TsType
 {
     public string Name { get; } = name;
 
@@ -2591,10 +2592,35 @@ public sealed class EnumType(
 
     public bool IsNumeric { get; } = isNumeric;
 
+    public IReadOnlyDictionary<double, string>? NumericMemberNames { get; } = numericMemberNames;
+
     public override string DisplayName => Name;
 
     public bool ContainsNumber(double value) =>
         HasUnknownValues || KnownNumericValues.Any(known => Math.Abs(known - value) < double.Epsilon);
+
+    public string? GetNumericMemberName(double value)
+    {
+        if (NumericMemberNames is null)
+        {
+            return null;
+        }
+
+        if (NumericMemberNames.TryGetValue(value, out var exactName))
+        {
+            return exactName;
+        }
+
+        foreach (var pair in NumericMemberNames)
+        {
+            if (Math.Abs(pair.Key - value) < double.Epsilon)
+            {
+                return pair.Value;
+            }
+        }
+
+        return null;
+    }
 }
 
 public sealed class OpaqueType(string displayName) : TsType
