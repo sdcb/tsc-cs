@@ -4424,7 +4424,7 @@ public sealed class TypeResolver
             return;
         }
 
-        if (TypeRelations.Materialize(indexType) is PrimitiveType { DisplayName: "number" } &&
+        if (IsApplicableNumericIndexType(indexType) &&
             ConstraintHasNumericIndex(constraint))
         {
             return;
@@ -4635,6 +4635,62 @@ public sealed class TypeResolver
                 obj.IndexValueType is not null,
             _ => false,
         };
+    }
+
+    private static bool IsApplicableNumericIndexType(TsType rawType, int depth = 0)
+    {
+        if (depth > 16)
+        {
+            return false;
+        }
+
+        var type = TypeRelations.Materialize(rawType);
+        return type switch
+        {
+            PrimitiveType { DisplayName: "number" } => true,
+            LiteralType { BaseType.DisplayName: "number" } => true,
+            LiteralType { BaseType.DisplayName: "string" } literal
+                when TypeOperations.TryGetLiteralKey(literal, out var name) =>
+                IsNumericLiteralPropertyName(name),
+            UnionType union => union.Types.Count > 0 &&
+                union.Types.All(member => IsApplicableNumericIndexType(member, depth + 1)),
+            IntersectionType intersection => intersection.Types.Count > 0 &&
+                intersection.Types.All(member => IsApplicableNumericIndexType(member, depth + 1)),
+            TypeParameterType { ActualConstraint: { } actual } =>
+                IsApplicableNumericIndexType(actual, depth + 1),
+            TypeParameterType { Constraint: { } constraint } =>
+                IsApplicableNumericIndexType(constraint, depth + 1),
+            _ => false,
+        };
+    }
+
+    private static bool IsNumericLiteralPropertyName(string name)
+    {
+        if (name.Length == 0)
+        {
+            return false;
+        }
+
+        if (name is "Infinity" or "-Infinity" or "NaN")
+        {
+            return true;
+        }
+
+        if (!double.TryParse(
+                name,
+                NumberStyles.Float,
+                CultureInfo.InvariantCulture,
+                out var number) ||
+            double.IsNaN(number) ||
+            double.IsInfinity(number) ||
+            number == 0d && name != "0")
+        {
+            return false;
+        }
+
+        var roundTrip = number.ToString("R", CultureInfo.InvariantCulture);
+        return string.Equals(name, roundTrip, StringComparison.Ordinal) ||
+            string.Equals(name, roundTrip.Replace('E', 'e'), StringComparison.Ordinal);
     }
 
     private static bool IsComplexConstraintValidationDeferred(TsType? rawConstraint)
@@ -5401,36 +5457,69 @@ public sealed class TypeResolver
         }
     }
 
-    private NamespaceScope ResolveNamespaceAlias(NamespaceScope scope, int depth = 0)
-    {
-        for (var currentDepth = depth; scope.AliasTargetPath is { Count: > 0 } targetPath && currentDepth < 16; currentDepth++)
-        {
-            if (!_namespaces.TryGetValue(targetPath[0], out var target))
-            {
-                break;
-            }
+    private NamespaceScope ResolveNamespaceAlias(NamespaceScope scope, int depth = 0) =>
+        ResolveNamespaceAlias(
+            scope,
+            depth,
+            new HashSet<NamespaceScope>(ReferenceEqualityComparer.Instance));
 
-            target = ResolveNamespaceAlias(target, depth + 1);
-            for (var i = 1; i < targetPath.Count && target is not null; i++)
+    private NamespaceScope ResolveNamespaceAlias(
+        NamespaceScope scope,
+        int depth,
+        HashSet<NamespaceScope> active)
+    {
+        if (!active.Add(scope))
+        {
+            return scope;
+        }
+
+        var added = new List<NamespaceScope> { scope };
+        try
+        {
+            for (var currentDepth = depth;
+                 scope.AliasTargetPath is { Count: > 0 } targetPath && currentDepth < 16;
+                 currentDepth++)
             {
-                if (!target.Namespaces.TryGetValue(targetPath[i], out var nested))
+                if (!_namespaces.TryGetValue(targetPath[0], out var target))
                 {
-                    target = null;
                     break;
                 }
 
-                target = ResolveNamespaceAlias(nested, depth + 1);
+                target = ResolveNamespaceAlias(target, depth + 1, active);
+                for (var i = 1; i < targetPath.Count && target is not null; i++)
+                {
+                    if (!target.Namespaces.TryGetValue(targetPath[i], out var nested))
+                    {
+                        target = null;
+                        break;
+                    }
+
+                    target = ResolveNamespaceAlias(nested, depth + 1, active);
+                }
+
+                if (target is null || ReferenceEquals(target, scope) || active.Contains(target))
+                {
+                    break;
+                }
+
+                if (!active.Add(target))
+                {
+                    break;
+                }
+
+                added.Add(target);
+                scope = target;
             }
 
-            if (target is null)
-            {
-                break;
-            }
-
-            scope = target;
+            return scope;
         }
-
-        return scope;
+        finally
+        {
+            for (var i = 0; i < added.Count; i++)
+            {
+                active.Remove(added[i]);
+            }
+        }
     }
 
     internal NamespaceScope ResolveNamespaceAliasScope(NamespaceScope scope) =>

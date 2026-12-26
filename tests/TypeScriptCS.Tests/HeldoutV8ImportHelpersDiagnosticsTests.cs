@@ -139,9 +139,9 @@ public sealed class HeldoutV8ImportHelpersDiagnosticsTests
                     export default value;
                 }
                 declare module "tslib" {
-                    export declare function __exportStar(m: any, exports: any): void;
-                    export declare function __importStar(m: any): any;
-                    export declare function __importDefault(m: any): any;
+                    export function __exportStar(m: any, exports: any): void;
+                    export function __importStar(m: any): any;
+                    export function __importDefault(m: any): any;
                 }
                 """),
             ("index.ts",

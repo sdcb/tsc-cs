@@ -52,6 +52,8 @@ internal sealed partial class ModuleBinder
             return;
         }
 
+        ReportCircularNamespaceAliases(_namespaceAliasValidations);
+
         foreach (var validation in _namespaceAliasValidations)
         {
             SymbolFlags existingFlags;
@@ -77,8 +79,7 @@ internal sealed partial class ModuleBinder
 
             var targetFlags = ResolveNamespaceAliasTargetFlags(
                 validation.TargetPath,
-                validation.NamespacePath,
-                depth: 0);
+                validation.NamespacePath);
             if ((targetFlags & excludedMeanings) == 0)
             {
                 continue;
@@ -90,6 +91,85 @@ internal sealed partial class ModuleBinder
                 DiagnosticMessages.Format(2440, validation.AliasName));
         }
     }
+
+    private void ReportCircularNamespaceAliases(IReadOnlyList<NamespaceAliasValidation> validations)
+    {
+        var aliasesByKey = new Dictionary<string, NamespaceAliasValidation>(StringComparer.Ordinal);
+        foreach (var validation in validations)
+        {
+            aliasesByKey.TryAdd(GetNamespaceAliasKey(validation.NamespacePath, validation.AliasName), validation);
+        }
+
+        var reportedStarts = new HashSet<int>();
+        foreach (var validation in validations)
+        {
+            var startKey = GetNamespaceAliasKey(validation.NamespacePath, validation.AliasName);
+            var visited = new HashSet<string>(StringComparer.Ordinal) { startKey };
+            var current = validation;
+            while (TryGetNamespaceAliasTarget(current, aliasesByKey, out var target))
+            {
+                var targetKey = GetNamespaceAliasKey(target.NamespacePath, target.AliasName);
+                if (targetKey == startKey)
+                {
+                    if (reportedStarts.Add(validation.DeclarationSpan.Start))
+                    {
+                        Report(
+                            validation.DeclarationSpan,
+                            2303,
+                            DiagnosticMessages.Format(2303, validation.AliasName));
+                    }
+
+                    break;
+                }
+
+                if (!visited.Add(targetKey))
+                {
+                    break;
+                }
+
+                current = target;
+            }
+        }
+    }
+
+    private static bool TryGetNamespaceAliasTarget(
+        NamespaceAliasValidation validation,
+        IReadOnlyDictionary<string, NamespaceAliasValidation> aliasesByKey,
+        out NamespaceAliasValidation target)
+    {
+        if (validation.TargetPath.Count == 0)
+        {
+            target = default;
+            return false;
+        }
+
+        for (var prefixLength = validation.NamespacePath.Count; prefixLength >= 0; prefixLength--)
+        {
+            var candidateLength = prefixLength + validation.TargetPath.Count;
+            var candidateNamespace = new string[candidateLength - 1];
+            for (var i = 0; i < prefixLength; i++)
+            {
+                candidateNamespace[i] = validation.NamespacePath[i];
+            }
+
+            for (var i = 0; i < validation.TargetPath.Count - 1; i++)
+            {
+                candidateNamespace[prefixLength + i] = validation.TargetPath[i];
+            }
+
+            var candidateName = validation.TargetPath[^1];
+            if (aliasesByKey.TryGetValue(GetNamespaceAliasKey(candidateNamespace, candidateName), out target))
+            {
+                return true;
+            }
+        }
+
+        target = default;
+        return false;
+    }
+
+    private static string GetNamespaceAliasKey(IReadOnlyList<string> namespacePath, string aliasName) =>
+        string.Join('\u0001', namespacePath) + '\u0002' + aliasName;
 
     // Provenance: pinned typescript-go internal/checker/checker.go checkAliasSymbol.
     // The alias declaration merges with declarations in its target symbol table; a target
@@ -141,37 +221,56 @@ internal sealed partial class ModuleBinder
     private SymbolFlags ResolveNamespaceAliasTargetFlags(
         IReadOnlyList<string> targetPath,
         IReadOnlyList<string> fromNamespacePath,
-        int depth)
+        int depth = 0,
+        HashSet<string>? activeTargets = null)
     {
-        if (depth > 256 || targetPath.Count == 0)
+        if (depth > 4096 || targetPath.Count == 0)
         {
             return SymbolFlags.None;
         }
 
-        for (var prefixLength = fromNamespacePath.Count; prefixLength >= 0; prefixLength--)
+        activeTargets ??= new HashSet<string>(StringComparer.Ordinal);
+        var activeKey =
+            string.Join('\u0001', fromNamespacePath) + '\u0002' + string.Join('\u0001', targetPath);
+        if (!activeTargets.Add(activeKey))
         {
-            var candidate = new List<string>(prefixLength + targetPath.Count);
-            for (var i = 0; i < prefixLength; i++)
-            {
-                candidate.Add(fromNamespacePath[i]);
-            }
-
-            for (var i = 0; i < targetPath.Count; i++)
-            {
-                candidate.Add(targetPath[i]);
-            }
-
-            var candidateFlags = ResolveNamespaceTargetFlagsAtPath(candidate, depth);
-            if (candidateFlags != SymbolFlags.None)
-            {
-                return candidateFlags;
-            }
+            return SymbolFlags.None;
         }
 
-        return SymbolFlags.None;
+        try
+        {
+            for (var prefixLength = fromNamespacePath.Count; prefixLength >= 0; prefixLength--)
+            {
+                var candidate = new List<string>(prefixLength + targetPath.Count);
+                for (var i = 0; i < prefixLength; i++)
+                {
+                    candidate.Add(fromNamespacePath[i]);
+                }
+
+                for (var i = 0; i < targetPath.Count; i++)
+                {
+                    candidate.Add(targetPath[i]);
+                }
+
+                var candidateFlags = ResolveNamespaceTargetFlagsAtPath(candidate, depth, activeTargets);
+                if (candidateFlags != SymbolFlags.None)
+                {
+                    return candidateFlags;
+                }
+            }
+
+            return SymbolFlags.None;
+        }
+        finally
+        {
+            activeTargets.Remove(activeKey);
+        }
     }
 
-    private SymbolFlags ResolveNamespaceTargetFlagsAtPath(IReadOnlyList<string> path, int depth)
+    private SymbolFlags ResolveNamespaceTargetFlagsAtPath(
+        IReadOnlyList<string> path,
+        int depth,
+        HashSet<string> activeTargets)
     {
         if (path.Count == 1)
         {
@@ -179,7 +278,7 @@ internal sealed partial class ModuleBinder
             var scope = _resolver.FindNamespaceScope(path);
             if (scope?.AliasTargetPath is { Count: > 0 } aliasTarget)
             {
-                return ResolveNamespaceAliasTargetFlags(aliasTarget, [], depth + 1);
+                return ResolveNamespaceAliasTargetFlags(aliasTarget, [], depth + 1, activeTargets);
             }
 
             var rootFlags = SymbolFlags.None;
@@ -209,9 +308,12 @@ internal sealed partial class ModuleBinder
         }
 
         var prefixScope = _resolver.FindNamespaceScope(prefixPath);
-        if (prefixScope?.AliasTargetPath is { Count: > 0 })
+        if (prefixScope?.AliasTargetPath is { Count: > 0 } prefixAliasTarget)
         {
-            return SymbolFlags.None;
+            var resolvedPath = new List<string>(prefixAliasTarget.Count + 1);
+            resolvedPath.AddRange(prefixAliasTarget);
+            resolvedPath.Add(memberName);
+            return ResolveNamespaceAliasTargetFlags(resolvedPath, [], depth + 1, activeTargets);
         }
 
         if (prefixScope is null)
@@ -238,7 +340,11 @@ internal sealed partial class ModuleBinder
         {
             if (nested.AliasTargetPath is { Count: > 0 } nestedAliasTarget)
             {
-                flags |= ResolveNamespaceAliasTargetFlags(nestedAliasTarget, prefixPath, depth + 1);
+                flags |= ResolveNamespaceAliasTargetFlags(
+                    nestedAliasTarget,
+                    prefixPath,
+                    depth + 1,
+                    activeTargets);
             }
             else
             {

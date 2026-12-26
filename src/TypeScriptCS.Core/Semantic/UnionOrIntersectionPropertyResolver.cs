@@ -492,12 +492,70 @@ public sealed class UnionOrIntersectionPropertyResolver
 
         if (isUnion)
         {
-            var union = new UnionType(types);
+            // Provenance: pinned typescript-go internal/checker/checker.go
+            // getUnionOrIntersectionProperty calls getUnionType(propTypes), whose default
+            // UnionReductionLiteral removes literal constituents covered by a primitive while
+            // preserving unrelated mutable array/object constituents.
+            var reduced = ReduceLiteralUnionConstituents(types);
+            var union = UnionType.CreateFromResolvedTypes(reduced.ToArray());
             return union.Types.Count == 1 ? union.Types[0] : union;
         }
 
         var intersection = new IntersectionType(types);
         return intersection.Types.Count == 1 ? intersection.Types[0] : intersection;
+    }
+
+    private static List<TsType> ReduceLiteralUnionConstituents(IReadOnlyList<TsType> types)
+    {
+        var flattened = new List<TsType>(types.Count);
+        foreach (var type in types)
+        {
+            if (type is UnionType { AliasDisplayName: null } union)
+            {
+                flattened.AddRange(union.Types);
+            }
+            else
+            {
+                flattened.Add(type);
+            }
+        }
+
+        var includes = TypeFlags.None;
+        foreach (var type in flattened)
+        {
+            includes |= TypeFlagsClassifier.GetFlags(type);
+        }
+
+        var reduced = new List<TsType>(flattened.Count);
+        foreach (var type in flattened)
+        {
+            var flags = TypeFlagsClassifier.GetFlags(type);
+            var coveredByPrimitive =
+                ((flags & (TypeFlags.StringLiteral | TypeFlags.TemplateLiteral | TypeFlags.StringMapping)) != TypeFlags.None &&
+                    (includes & TypeFlags.String) != TypeFlags.None) ||
+                ((flags & TypeFlags.NumberLiteral) != TypeFlags.None &&
+                    (includes & TypeFlags.Number) != TypeFlags.None) ||
+                ((flags & TypeFlags.BigIntLiteral) != TypeFlags.None &&
+                    (includes & TypeFlags.BigInt) != TypeFlags.None) ||
+                ((flags & TypeFlags.UniqueESSymbol) != TypeFlags.None &&
+                    (includes & TypeFlags.ESSymbol) != TypeFlags.None);
+            if (coveredByPrimitive)
+            {
+                continue;
+            }
+
+            if (type is LiteralType { IsFresh: true } freshLiteral &&
+                flattened.Any(member =>
+                    ReferenceEquals(member, freshLiteral.BaseType) ||
+                    TypeRelations.AreIdentical(member, freshLiteral.BaseType)))
+            {
+                continue;
+            }
+
+            reduced.Add(type);
+        }
+
+        return reduced;
     }
 
     private static bool AreSameType(TsType left, TsType right)

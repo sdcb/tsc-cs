@@ -83,6 +83,65 @@ public sealed class NamespaceAliasTargetResolutionRegressionTests
         Assert.Empty(Compile(("main.ts", string.Join("\n", declarations) + "\n")));
     }
 
+    [Fact]
+    public void DeepImportedNamespaceRootAliasChainKeepsResolvingTargetFlags()
+    {
+        var declarations = new List<string>
+        {
+            "import * as G from \"./a\";",
+            "namespace N {",
+            "  export import A1 = G.Base;",
+        };
+        for (var level = 2; level <= 17; level++)
+        {
+            declarations.Add($"  export import A{level} = N.A{level - 1};");
+        }
+
+        declarations.Add("}");
+        declarations.Add("namespace M {");
+        declarations.Add("  var x = 1;");
+        declarations.Add("  import x = N.A17.v;");
+        declarations.Add("}");
+
+        var conflict = Compile(
+            ("a.ts", "export namespace Base { export var v = 1; }\n"),
+            ("b.ts", string.Join("\n", declarations) + "\n"));
+        Assert.Equal("b.ts", Assert.Single(conflict).File);
+        Assert.Equal(2440, conflict[0].Code);
+
+        declarations[^2] = "  import y = N.A17.v;";
+        Assert.Empty(Compile(
+            ("a.ts", "export namespace Base { export var v = 1; }\n"),
+            ("b.ts", string.Join("\n", declarations) + "\n")));
+    }
+
+    [Fact]
+    public void CircularNamespaceAliasesReportTs2303WithoutRecursionLoop()
+    {
+        var self = Compile(("main.ts", """
+            namespace N {
+              export import A = N.A;
+            }
+            """));
+        Assert.Equal(
+            ("main.ts", 2, 3, 2303, "Circular definition of import alias 'A'."),
+            Assert.Single(self));
+
+        var pair = Compile(("main.ts", """
+            namespace N {
+              export import A = N.B;
+              export import B = N.A;
+            }
+            """));
+        Assert.Equal(2, pair.Length);
+        Assert.Equal(
+            [
+                ("main.ts", 2, 3, 2303, "Circular definition of import alias 'A'."),
+                ("main.ts", 3, 3, 2303, "Circular definition of import alias 'B'."),
+            ],
+            pair);
+    }
+
     private static (string File, int Line, int Column, int Code, string Message)[] Compile(
         params (string Path, string Content)[] files)
     {

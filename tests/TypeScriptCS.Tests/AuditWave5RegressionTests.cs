@@ -149,6 +149,8 @@ public sealed class AuditWave5RegressionTests
         {
             ("type I<T> = T[\"a\"];", 13, "Type '\"a\"' cannot be used to index type 'T'."),
             ("type I<T extends { a: 1 }> = T[\"b\"];", 30, "Type '\"b\"' cannot be used to index type 'T'."),
+            ("type I<T extends { a: 1 }> = T[0];", 30, "Type '0' cannot be used to index type 'T'."),
+            ("type I<T extends { a: 1 }> = T[\"0\"];", 30, "Type '\"0\"' cannot be used to index type 'T'."),
             ("type I<T> = T[number];", 13, "Type 'number' cannot be used to index type 'T'."),
             ("type I<T, K extends string> = T[K];", 31, "Type 'K' cannot be used to index type 'T'."),
             ("type I<T extends { a: 1 }> = T[\"a\" | \"b\"];", 30, "Type '\"a\" | \"b\"' cannot be used to index type 'T'."),
@@ -166,6 +168,11 @@ public sealed class AuditWave5RegressionTests
             type E<T extends string> = T[number];
             type F<T extends any[]> = T[number];
             type G<T extends { a: 1 }, K extends "a"> = T[K];
+            type H<T extends Array<any> | ReadonlyArray<any>> = T[0];
+            type H2<T extends Array<any> | ReadonlyArray<any>> = T["0"];
+            type J<T extends { [key: number]: unknown }> = T["0"];
+            type K<T extends { [key: string]: unknown }> = T["0"];
+            type L<T extends Array<any>> = T["0"];
             """));
     }
 

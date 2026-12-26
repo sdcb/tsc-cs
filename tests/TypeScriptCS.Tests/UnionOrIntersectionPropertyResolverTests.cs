@@ -139,10 +139,10 @@ public sealed class UnionOrIntersectionPropertyResolverTests
 
         Assert.NotNull(mixed);
         Assert.False(mixed!.IsUnion);
-        var combined = Assert.IsType<IntersectionType>(mixed.Property.Type);
-        Assert.Equal(2, combined.Types.Count);
-        Assert.Contains(PrimitiveType.String, combined.Types);
-        Assert.Contains(PrimitiveType.Number, combined.Types);
+        Assert.Same(PrimitiveType.Never, mixed.Property.Type);
+        Assert.Equal(2, mixed.Constituents.Count);
+        Assert.Contains(PrimitiveType.String, mixed.Constituents);
+        Assert.Contains(PrimitiveType.Number, mixed.Constituents);
         Assert.False(mixed.Property.CheckFlags.IsReadonly());
         Assert.False(mixed.Property.IsReadonly);
         Assert.False(mixed.Property.IsOptional);
@@ -379,8 +379,8 @@ public sealed class UnionOrIntersectionPropertyResolverTests
         Assert.False(intersectionResult.IsUnion);
         var deferredIntersection = Assert.IsType<UnionOrIntersectionPropertyDeferredType>(intersectionResult.Property.Type);
         Assert.False(deferredIntersection.IsUnion);
-        var resolvedIntersection = Assert.IsType<IntersectionType>(intersectionResult.ResolveType());
-        Assert.Equal(3, resolvedIntersection.Types.Count);
+        Assert.Same(PrimitiveType.Never, intersectionResult.ResolveType());
+        Assert.Equal(3, intersectionResult.Constituents.Count);
 
         var repeatedUnion = Union(
             Object(Prop("x", PrimitiveType.String)),

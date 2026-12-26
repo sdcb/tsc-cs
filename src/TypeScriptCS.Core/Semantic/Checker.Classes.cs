@@ -8514,15 +8514,20 @@ public sealed partial class Checker
     {
         try
         {
+            if (IsDeclarationSourceFile)
+            {
+                CheckTopLevelRequiredDeclareModifierGrammar(statements);
+            }
+
             var inAmbientContext =
                 _module?.IsAmbientContext == true ||
-                _module?.IsDeclarationFile == true ||
-                _sourceFile.Source.FilePath.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase);
+                IsDeclarationSourceFile;
             CheckStatementsGrammar(
                 statements,
                 EmptyTypeEnvironment,
                 [],
-                inAmbientContext);
+                inAmbientContext,
+                ambientState: new AmbientStatementState());
         }
         catch (InsufficientExecutionStackException)
         {
@@ -8531,15 +8536,59 @@ public sealed partial class Checker
         }
     }
 
+    private sealed class AmbientStatementState
+    {
+        public bool HasReportedStatementError { get; set; }
+    }
+
+    private void CheckTopLevelRequiredDeclareModifierGrammar(IReadOnlyList<StatementSyntax> statements)
+    {
+        for (var i = 0; i < statements.Count; i++)
+        {
+            var statement = statements[i];
+            if (statement is not (
+                VariableStatementSyntax or
+                FunctionDeclarationSyntax or
+                ClassDeclarationSyntax or
+                EnumDeclarationSyntax or
+                ModuleDeclarationSyntax))
+            {
+                continue;
+            }
+
+            var modifiers = GetStatementModifiers(statement);
+            if ((modifiers & (SyntaxModifiers.Declare | SyntaxModifiers.Export | SyntaxModifiers.Default)) != 0)
+            {
+                continue;
+            }
+
+            // Provenance: pinned typescript-go internal/checker/grammarchecks.go
+            // checkGrammarTopLevelElementForRequiredDeclareModifier (TS1046).
+            Report(statement.Span, 1046, DiagnosticMessages.Format(1046));
+            return;
+        }
+    }
+
     private void CheckStatementsGrammar(
         IReadOnlyList<StatementSyntax> statements,
         IReadOnlyDictionary<string, TsType> environment,
         IReadOnlyList<string> namespacePath,
-        bool inAmbientContext = false)
+        bool inAmbientContext = false,
+        bool inAmbientModuleBlock = false,
+        AmbientStatementState? ambientState = null,
+        bool statementsAreDirectBlockChildren = true)
     {
+        ambientState ??= new AmbientStatementState();
         for (var i = 0; i < statements.Count; i++)
         {
-            CheckStatementGrammar(statements[i], environment, namespacePath, inAmbientContext);
+            CheckStatementGrammar(
+                statements[i],
+                environment,
+                namespacePath,
+                inAmbientContext,
+                inAmbientModuleBlock,
+                ambientState,
+                statementsAreDirectBlockChildren);
         }
     }
 
@@ -8547,12 +8596,22 @@ public sealed partial class Checker
         StatementSyntax statement,
         IReadOnlyDictionary<string, TsType> environment,
         IReadOnlyList<string> namespacePath,
-        bool inAmbientContext = false)
+        bool inAmbientContext = false,
+        bool inAmbientModuleBlock = false,
+        AmbientStatementState? ambientState = null,
+        bool isDirectBlockChild = true)
     {
         try
         {
             RuntimeHelpers.EnsureSufficientExecutionStack();
-            CheckStatementGrammarCore(statement, environment, namespacePath, inAmbientContext);
+            CheckStatementGrammarCore(
+                statement,
+                environment,
+                namespacePath,
+                inAmbientContext,
+                inAmbientModuleBlock,
+                ambientState,
+                isDirectBlockChild);
         }
         catch (InsufficientExecutionStackException)
         {
@@ -8565,16 +8624,23 @@ public sealed partial class Checker
         StatementSyntax statement,
         IReadOnlyDictionary<string, TsType> environment,
         IReadOnlyList<string> namespacePath,
-        bool inAmbientContext)
+        bool inAmbientContext,
+        bool inAmbientModuleBlock,
+        AmbientStatementState? ambientState,
+        bool isDirectBlockChild)
     {
-        if (inAmbientContext && !IsAmbientStatementAllowed(statement))
+        // Provenance: pinned typescript-go internal/checker/grammarchecks.go
+        // checkGrammarStatementInAmbientContext reports TS1036 once per containing block.
+        if (inAmbientContext &&
+            isDirectBlockChild &&
+            !IsAmbientDeclarationStatement(statement) &&
+            ambientState is { HasReportedStatementError: false })
         {
             Report(statement.Span, 1036, DiagnosticMessages.Format(1036));
-            return;
+            ambientState.HasReportedStatementError = true;
         }
 
-        if (inAmbientContext &&
-            !IsSourceFileAmbientContext &&
+        if (inAmbientModuleBlock &&
             (GetStatementModifiers(statement) & SyntaxModifiers.Declare) != 0)
         {
             Report(
@@ -8586,7 +8652,12 @@ public sealed partial class Checker
         switch (statement)
         {
             case BlockSyntax block:
-                CheckStatementsGrammar(block.Statements, environment, namespacePath, inAmbientContext);
+                CheckStatementsGrammar(
+                    block.Statements,
+                    environment,
+                    namespacePath,
+                    inAmbientContext,
+                    ambientState: new AmbientStatementState());
                 break;
             case VariableStatementSyntax variableStatement:
                 CheckDecoratorsGrammar(variableStatement.Decorators, environment, namespacePath);
@@ -8597,23 +8668,42 @@ public sealed partial class Checker
                     inAmbientContext || (variableStatement.Modifiers & SyntaxModifiers.Declare) != 0);
                 break;
             case ExpressionStatementSyntax expressionStatement:
-                CheckExpressionGrammar(expressionStatement.Expression, environment, namespacePath);
+                CheckExpressionGrammar(
+                    expressionStatement.Expression,
+                    environment,
+                    namespacePath,
+                    inAmbientContext);
                 break;
             case ReturnStatementSyntax { Expression: { } returnExpression }:
-                CheckExpressionGrammar(returnExpression, environment, namespacePath);
+                CheckExpressionGrammar(returnExpression, environment, namespacePath, inAmbientContext);
                 break;
             case IfStatementSyntax ifStatement:
-                CheckExpressionGrammar(ifStatement.Condition, environment, namespacePath);
-                CheckStatementGrammar(ifStatement.ThenStatement, environment, namespacePath, inAmbientContext);
+                CheckExpressionGrammar(ifStatement.Condition, environment, namespacePath, inAmbientContext);
+                CheckStatementGrammar(
+                    ifStatement.ThenStatement,
+                    environment,
+                    namespacePath,
+                    inAmbientContext,
+                    isDirectBlockChild: false);
                 if (ifStatement.ElseStatement is not null)
                 {
-                    CheckStatementGrammar(ifStatement.ElseStatement, environment, namespacePath, inAmbientContext);
+                    CheckStatementGrammar(
+                        ifStatement.ElseStatement,
+                        environment,
+                        namespacePath,
+                        inAmbientContext,
+                        isDirectBlockChild: false);
                 }
 
                 break;
             case WhileStatementSyntax whileStatement:
-                CheckExpressionGrammar(whileStatement.Condition, environment, namespacePath);
-                CheckStatementGrammar(whileStatement.Statement, environment, namespacePath, inAmbientContext);
+                CheckExpressionGrammar(whileStatement.Condition, environment, namespacePath, inAmbientContext);
+                CheckStatementGrammar(
+                    whileStatement.Statement,
+                    environment,
+                    namespacePath,
+                    inAmbientContext,
+                    isDirectBlockChild: false);
                 break;
             case ForStatementSyntax forStatement:
                 if (forStatement.InitializerDeclaration is not null)
@@ -8623,20 +8713,25 @@ public sealed partial class Checker
 
                 if (forStatement.InitializerExpression is not null)
                 {
-                    CheckExpressionGrammar(forStatement.InitializerExpression, environment, namespacePath);
+                    CheckExpressionGrammar(forStatement.InitializerExpression, environment, namespacePath, inAmbientContext);
                 }
 
                 if (forStatement.Condition is not null)
                 {
-                    CheckExpressionGrammar(forStatement.Condition, environment, namespacePath);
+                    CheckExpressionGrammar(forStatement.Condition, environment, namespacePath, inAmbientContext);
                 }
 
                 if (forStatement.Incrementor is not null)
                 {
-                    CheckExpressionGrammar(forStatement.Incrementor, environment, namespacePath);
+                    CheckExpressionGrammar(forStatement.Incrementor, environment, namespacePath, inAmbientContext);
                 }
 
-                CheckStatementGrammar(forStatement.Statement, environment, namespacePath, inAmbientContext);
+                CheckStatementGrammar(
+                    forStatement.Statement,
+                    environment,
+                    namespacePath,
+                    inAmbientContext,
+                    isDirectBlockChild: false);
                 break;
             case ForInStatementSyntax forInStatement:
                 if (forInStatement.InitializerDeclaration is not null)
@@ -8651,11 +8746,16 @@ public sealed partial class Checker
 
                 if (forInStatement.InitializerExpression is not null)
                 {
-                    CheckExpressionGrammar(forInStatement.InitializerExpression, environment, namespacePath);
+                    CheckExpressionGrammar(forInStatement.InitializerExpression, environment, namespacePath, inAmbientContext);
                 }
 
-                CheckExpressionGrammar(forInStatement.Expression, environment, namespacePath);
-                CheckStatementGrammar(forInStatement.Statement, environment, namespacePath, inAmbientContext);
+                CheckExpressionGrammar(forInStatement.Expression, environment, namespacePath, inAmbientContext);
+                CheckStatementGrammar(
+                    forInStatement.Statement,
+                    environment,
+                    namespacePath,
+                    inAmbientContext,
+                    isDirectBlockChild: false);
                 break;
             case ForOfStatementSyntax forOfStatement:
                 if (forOfStatement.InitializerDeclaration is not null)
@@ -8670,41 +8770,72 @@ public sealed partial class Checker
 
                 if (forOfStatement.InitializerExpression is not null)
                 {
-                    CheckExpressionGrammar(forOfStatement.InitializerExpression, environment, namespacePath);
+                    CheckExpressionGrammar(forOfStatement.InitializerExpression, environment, namespacePath, inAmbientContext);
                 }
 
-                CheckExpressionGrammar(forOfStatement.Expression, environment, namespacePath);
-                CheckStatementGrammar(forOfStatement.Statement, environment, namespacePath, inAmbientContext);
+                CheckExpressionGrammar(forOfStatement.Expression, environment, namespacePath, inAmbientContext);
+                CheckStatementGrammar(
+                    forOfStatement.Statement,
+                    environment,
+                    namespacePath,
+                    inAmbientContext,
+                    isDirectBlockChild: false);
                 break;
             case DoStatementSyntax doStatement:
-                CheckStatementGrammar(doStatement.Statement, environment, namespacePath, inAmbientContext);
-                CheckExpressionGrammar(doStatement.Condition, environment, namespacePath);
+                CheckStatementGrammar(
+                    doStatement.Statement,
+                    environment,
+                    namespacePath,
+                    inAmbientContext,
+                    isDirectBlockChild: false);
+                CheckExpressionGrammar(doStatement.Condition, environment, namespacePath, inAmbientContext);
                 break;
             case ThrowStatementSyntax throwStatement:
-                CheckExpressionGrammar(throwStatement.Expression, environment, namespacePath);
+                CheckExpressionGrammar(throwStatement.Expression, environment, namespacePath, inAmbientContext);
                 break;
             case LabeledStatementSyntax labeledStatement:
-                CheckStatementGrammar(labeledStatement.Statement, environment, namespacePath, inAmbientContext);
+                CheckStatementGrammar(
+                    labeledStatement.Statement,
+                    environment,
+                    namespacePath,
+                    inAmbientContext,
+                    isDirectBlockChild: false);
                 break;
             case WithStatementSyntax withStatement:
-                CheckExpressionGrammar(withStatement.Expression, environment, namespacePath);
-                CheckStatementGrammar(withStatement.Statement, environment, namespacePath, inAmbientContext);
+                CheckExpressionGrammar(withStatement.Expression, environment, namespacePath, inAmbientContext);
+                CheckStatementGrammar(
+                    withStatement.Statement,
+                    environment,
+                    namespacePath,
+                    inAmbientContext,
+                    isDirectBlockChild: false);
                 break;
             case SwitchStatementSyntax switchStatement:
-                CheckExpressionGrammar(switchStatement.Expression, environment, namespacePath);
+                CheckExpressionGrammar(switchStatement.Expression, environment, namespacePath, inAmbientContext);
                 foreach (var clause in switchStatement.Clauses)
                 {
                     if (clause is CaseClauseSyntax caseClause)
                     {
-                        CheckExpressionGrammar(caseClause.Expression, environment, namespacePath);
+                        CheckExpressionGrammar(caseClause.Expression, environment, namespacePath, inAmbientContext);
                     }
 
-                    CheckStatementsGrammar(clause.Statements, environment, namespacePath, inAmbientContext);
+                    CheckStatementsGrammar(
+                        clause.Statements,
+                        environment,
+                        namespacePath,
+                        inAmbientContext,
+                        ambientState: new AmbientStatementState(),
+                        statementsAreDirectBlockChildren: false);
                 }
 
                 break;
             case TryStatementSyntax tryStatement:
-                CheckStatementsGrammar(tryStatement.TryBlock.Statements, environment, namespacePath, inAmbientContext);
+                CheckStatementsGrammar(
+                    tryStatement.TryBlock.Statements,
+                    environment,
+                    namespacePath,
+                    inAmbientContext,
+                    ambientState: new AmbientStatementState());
                 if (tryStatement.CatchClause is { } catchClause)
                 {
                     if (catchClause.VariableDeclaration is { } catchDeclaration)
@@ -8717,12 +8848,22 @@ public sealed partial class Checker
                             allowMissingInitializer: true);
                     }
 
-                    CheckStatementsGrammar(catchClause.Block.Statements, environment, namespacePath, inAmbientContext);
+                    CheckStatementsGrammar(
+                        catchClause.Block.Statements,
+                        environment,
+                        namespacePath,
+                        inAmbientContext,
+                        ambientState: new AmbientStatementState());
                 }
 
                 if (tryStatement.FinallyBlock is not null)
                 {
-                    CheckStatementsGrammar(tryStatement.FinallyBlock.Statements, environment, namespacePath, inAmbientContext);
+                    CheckStatementsGrammar(
+                        tryStatement.FinallyBlock.Statements,
+                        environment,
+                        namespacePath,
+                        inAmbientContext,
+                        ambientState: new AmbientStatementState());
                 }
 
                 break;
@@ -8796,7 +8937,7 @@ public sealed partial class Checker
                 {
                     if (member.Initializer is not null)
                     {
-                        CheckExpressionGrammar(member.Initializer, environment, namespacePath);
+                        CheckExpressionGrammar(member.Initializer, environment, namespacePath, isAmbientEnum);
                     }
                 }
 
@@ -8835,7 +8976,9 @@ public sealed partial class Checker
                             moduleBlock.Statements,
                             environment,
                             nestedNamespacePath,
-                            nestedAmbientContext);
+                            nestedAmbientContext,
+                            inAmbientModuleBlock: nestedAmbientContext,
+                            ambientState: new AmbientStatementState());
                     }
                     else if (moduleDeclaration.Body is StatementSyntax nestedStatement)
                     {
@@ -8843,7 +8986,8 @@ public sealed partial class Checker
                             nestedStatement,
                             environment,
                             nestedNamespacePath,
-                            nestedAmbientContext);
+                            nestedAmbientContext,
+                            isDirectBlockChild: false);
                     }
                 }
                 finally
@@ -8864,7 +9008,11 @@ public sealed partial class Checker
 
                 if (importEquals.ModuleReference is ExternalModuleReferenceSyntax externalReference)
                 {
-                    CheckExpressionGrammar(externalReference.Expression, environment, namespacePath);
+                    CheckExpressionGrammar(
+                        externalReference.Expression,
+                        environment,
+                        namespacePath,
+                        inAmbientContext);
                 }
 
                 break;
@@ -8876,7 +9024,7 @@ public sealed partial class Checker
                     Report(exportAssignment.Span, 1294, DiagnosticMessages.Format(1294));
                 }
 
-                CheckExpressionGrammar(exportAssignment.Expression, environment, namespacePath);
+                CheckExpressionGrammar(exportAssignment.Expression, environment, namespacePath, inAmbientContext);
                 break;
         }
     }
@@ -8956,12 +9104,15 @@ public sealed partial class Checker
         return state;
     }
 
+    private bool IsDeclarationSourceFile =>
+        _module?.IsDeclarationFile == true ||
+        SourceModule.IsDeclarationPath(_sourceFile.Source.FilePath);
+
     private bool IsSourceFileAmbientContext =>
         _module?.IsAmbientContext == true ||
-        _module?.IsDeclarationFile == true ||
-        _sourceFile.Source.FilePath.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase);
+        IsDeclarationSourceFile;
 
-    private static bool IsAmbientStatementAllowed(StatementSyntax statement) => statement is
+    private static bool IsAmbientDeclarationStatement(StatementSyntax statement) => statement is
         VariableStatementSyntax or
         FunctionDeclarationSyntax or
         ClassDeclarationSyntax or
@@ -8973,8 +9124,7 @@ public sealed partial class Checker
         ImportEqualsDeclarationSyntax or
         NamespaceExportDeclarationSyntax or
         ExportDeclarationSyntax or
-        ExportAssignmentSyntax or
-        EmptyStatementSyntax;
+        ExportAssignmentSyntax;
 
     private static SyntaxModifiers GetStatementModifiers(StatementSyntax statement) => statement switch
     {
@@ -8988,6 +9138,28 @@ public sealed partial class Checker
         ImportEqualsDeclarationSyntax importEquals => importEquals.Modifiers,
         _ => SyntaxModifiers.None,
     };
+
+    // Provenance: pinned typescript-go internal/scanner/scanner.go GetErrorRangeForNode,
+    // internal/ast/utilities.go GetNameOfDeclaration and GetAssignedName. Function and
+    // class expression initializers use their declaration/assigned name for TS1039/TS1254.
+    private static TextSpan GetAmbientInitializerErrorSpan(
+        ExpressionSyntax initializer,
+        IdentifierNameSyntax? assignedVariableName = null)
+    {
+        switch (initializer)
+        {
+            case FunctionExpressionSyntax functionExpression
+                when !string.IsNullOrEmpty(functionExpression.Declaration.Name.Value):
+                return functionExpression.Declaration.Name.Span;
+            case FunctionExpressionSyntax when assignedVariableName is not null:
+                return assignedVariableName.Span;
+            case ClassExpressionSyntax { Name: { } className }
+                when !string.IsNullOrEmpty(className.Value):
+                return className.Span;
+            default:
+                return initializer.Span;
+        }
+    }
 
     private TextSpan FindKeywordSpan(TextSpan container, ReadOnlySpan<byte> keyword)
     {
@@ -9113,6 +9285,9 @@ public sealed partial class Checker
         CheckNameGrammar(declaration.Name, environment, namespacePath);
         if (inAmbientContext && declaration.Initializer is not null)
         {
+            var initializerErrorSpan = GetAmbientInitializerErrorSpan(
+                declaration.Initializer,
+                declaration.Name as IdentifierNameSyntax);
             // Provenance: pinned typescript-go internal/checker/grammarchecks.go
             // checkAmbientInitializer. Only an unannotated const may use the restricted
             // literal/enum-reference initializer form in an ambient context.
@@ -9120,12 +9295,12 @@ public sealed partial class Checker
             {
                 if (!IsValidAmbientConstInitializer(declaration.Initializer))
                 {
-                    Report(declaration.Initializer.Span, 1254, DiagnosticMessages.Format(1254));
+                    Report(initializerErrorSpan, 1254, DiagnosticMessages.Format(1254));
                 }
             }
             else
             {
-                Report(declaration.Initializer.Span, 1039, DiagnosticMessages.Format(1039));
+                Report(initializerErrorSpan, 1039, DiagnosticMessages.Format(1039));
             }
         }
 
@@ -9136,7 +9311,7 @@ public sealed partial class Checker
 
         if (declaration.Initializer is not null)
         {
-            CheckExpressionGrammar(declaration.Initializer, environment, namespacePath);
+            CheckExpressionGrammar(declaration.Initializer, environment, namespacePath, inAmbientContext);
         }
     }
 
@@ -9428,7 +9603,15 @@ public sealed partial class Checker
 
         if (declaration.Body is not null)
         {
-            CheckStatementsGrammar(declaration.Body.Statements, functionEnvironment, namespacePath);
+            CheckStatementsGrammar(
+                declaration.Body.Statements,
+                functionEnvironment,
+                namespacePath,
+                inAmbientContext: isAmbientFunction,
+                ambientState: new AmbientStatementState
+                {
+                    HasReportedStatementError = isAmbientFunction,
+                });
         }
     }
 
@@ -9561,7 +9744,13 @@ public sealed partial class Checker
 
             if (parameter.Initializer is not null)
             {
-                CheckExpressionGrammar(parameter.Initializer, environment, namespacePath);
+                // A bodyless signature reports TS2371 and does not visit nested
+                // implementations as ambient bodies; implementations inherit ambient context.
+                CheckExpressionGrammar(
+                    parameter.Initializer,
+                    environment,
+                    namespacePath,
+                    inAmbientContext: hasBody && isAmbient);
             }
         }
     }
@@ -9763,7 +9952,11 @@ public sealed partial class Checker
 
             foreach (var heritageType in heritageClause.Types)
             {
-                CheckExpressionGrammar(heritageType.Expression, classEnvironment, namespacePath);
+                CheckExpressionGrammar(
+                    heritageType.Expression,
+                    classEnvironment,
+                    namespacePath,
+                    inAmbientContext);
                 foreach (var typeArgument in heritageType.TypeArguments)
                 {
                     CheckTypeGrammar(typeArgument, classEnvironment, namespacePath, inAmbientContext);
@@ -9835,7 +10028,12 @@ public sealed partial class Checker
                     CheckStatementsGrammar(
                         constructorDeclaration.Body.Statements,
                         constructorEnvironment,
-                        namespacePath);
+                        namespacePath,
+                        inAmbientContext: inAmbientContext,
+                        ambientState: new AmbientStatementState
+                        {
+                            HasReportedStatementError = inAmbientContext,
+                        });
                 }
 
                 break;
@@ -9890,7 +10088,15 @@ public sealed partial class Checker
 
                 if (methodDeclaration.Body is not null)
                 {
-                    CheckStatementsGrammar(methodDeclaration.Body.Statements, methodEnvironment, namespacePath);
+                    CheckStatementsGrammar(
+                        methodDeclaration.Body.Statements,
+                        methodEnvironment,
+                        namespacePath,
+                        inAmbientContext: inAmbientContext,
+                        ambientState: new AmbientStatementState
+                        {
+                            HasReportedStatementError = inAmbientContext,
+                        });
                 }
 
                 break;
@@ -9927,7 +10133,15 @@ public sealed partial class Checker
 
                 if (getterDeclaration.Body is not null)
                 {
-                    CheckStatementsGrammar(getterDeclaration.Body.Statements, environment, namespacePath);
+                    CheckStatementsGrammar(
+                        getterDeclaration.Body.Statements,
+                        environment,
+                        namespacePath,
+                        inAmbientContext: inAmbientContext,
+                        ambientState: new AmbientStatementState
+                        {
+                            HasReportedStatementError = inAmbientContext,
+                        });
                 }
 
                 break;
@@ -9965,7 +10179,15 @@ public sealed partial class Checker
 
                 if (setterDeclaration.Body is not null)
                 {
-                    CheckStatementsGrammar(setterDeclaration.Body.Statements, environment, namespacePath);
+                    CheckStatementsGrammar(
+                        setterDeclaration.Body.Statements,
+                        environment,
+                        namespacePath,
+                        inAmbientContext: inAmbientContext,
+                        ambientState: new AmbientStatementState
+                        {
+                            HasReportedStatementError = inAmbientContext,
+                        });
                 }
 
                 break;
@@ -9991,21 +10213,26 @@ public sealed partial class Checker
                 {
                     if (inAmbientContext)
                     {
+                        var initializerErrorSpan = GetAmbientInitializerErrorSpan(propertyDeclaration.Initializer);
                         var isReadonly = (propertyDeclaration.Modifiers & SyntaxModifiers.Readonly) != 0;
                         if (isReadonly && propertyDeclaration.Type is null)
                         {
                             if (!IsValidAmbientConstInitializer(propertyDeclaration.Initializer))
                             {
-                                Report(propertyDeclaration.Initializer.Span, 1254, DiagnosticMessages.Format(1254));
+                                Report(initializerErrorSpan, 1254, DiagnosticMessages.Format(1254));
                             }
                         }
                         else
                         {
-                            Report(propertyDeclaration.Initializer.Span, 1039, DiagnosticMessages.Format(1039));
+                            Report(initializerErrorSpan, 1039, DiagnosticMessages.Format(1039));
                         }
                     }
 
-                    CheckExpressionGrammar(propertyDeclaration.Initializer, environment, namespacePath);
+                    CheckExpressionGrammar(
+                        propertyDeclaration.Initializer,
+                        environment,
+                        namespacePath,
+                        inAmbientContext);
                 }
 
                 // Provenance: pinned typescript-go internal/checker/checker.go
@@ -10022,12 +10249,15 @@ public sealed partial class Checker
                 break;
             case ClassStaticBlockDeclarationSyntax staticBlock:
                 CheckDecoratorsGrammar(staticBlock.Decorators, environment, namespacePath);
-                if (inAmbientContext)
-                {
-                    Report(staticBlock.Body.Span, 1183, DiagnosticMessages.Format(1183));
-                }
-
-                CheckStatementsGrammar(staticBlock.Body.Statements, environment, namespacePath);
+                // Provenance: pinned typescript-go internal/checker/checker.go
+                // checkClassStaticBlockDeclaration. Ambient static blocks do not report TS1183;
+                // their first statement reports TS1036 through checkGrammarStatementInAmbientContext.
+                CheckStatementsGrammar(
+                    staticBlock.Body.Statements,
+                    environment,
+                    namespacePath,
+                    inAmbientContext,
+                    ambientState: new AmbientStatementState());
                 break;
             case ClassIndexSignatureSyntax indexSignature:
                 // Provenance: pinned typescript-go internal/ast/utilities.go NodeCanBeDecorated
@@ -10067,7 +10297,11 @@ public sealed partial class Checker
                         propertySignature.Initializer.Span,
                         code,
                         DiagnosticMessages.Format(code));
-                    CheckExpressionGrammar(propertySignature.Initializer, environment, namespacePath);
+                    CheckExpressionGrammar(
+                        propertySignature.Initializer,
+                        environment,
+                        namespacePath,
+                        inAmbientContext);
                 }
 
                 break;
@@ -10143,7 +10377,11 @@ public sealed partial class Checker
         switch (type)
         {
             case LiteralTypeSyntax literalType:
-                CheckExpressionGrammar(literalType.Literal, environment, namespacePath);
+                CheckExpressionGrammar(
+                    literalType.Literal,
+                    environment,
+                    namespacePath,
+                    inAmbientContext);
                 break;
             case TypeReferenceSyntax typeReference:
                 CheckNameGrammar(typeReference.TypeName, environment, namespacePath);
@@ -10403,18 +10641,19 @@ public sealed partial class Checker
     private void CheckExpressionGrammar(
         ExpressionSyntax root,
         IReadOnlyDictionary<string, TsType> environment,
-        IReadOnlyList<string> namespacePath)
+        IReadOnlyList<string> namespacePath,
+        bool inAmbientContext = false)
     {
         if (IsTriviallyGrammarCheckedExpression(root, 0))
         {
             return;
         }
 
-        var stack = new Stack<(ExpressionSyntax Expression, IReadOnlyDictionary<string, TsType> Environment)>();
-        stack.Push((root, environment));
+        var stack = new Stack<(ExpressionSyntax Expression, IReadOnlyDictionary<string, TsType> Environment, bool InAmbientContext)>();
+        stack.Push((root, environment, inAmbientContext));
         while (stack.Count > 0)
         {
-            var (expression, currentEnvironment) = stack.Pop();
+            var (expression, currentEnvironment, currentAmbientContext) = stack.Pop();
             switch (expression)
             {
                 case IdentifierExpressionSyntax or LiteralExpressionSyntax or ThisExpressionSyntax or SuperExpressionSyntax or
@@ -10422,100 +10661,106 @@ public sealed partial class Checker
                     JsxOpeningFragmentSyntax or JsxClosingFragmentSyntax:
                     break;
                 case ComputedPropertyNameSyntax computedName:
-                    stack.Push((computedName.Expression, currentEnvironment));
+                    stack.Push((computedName.Expression, currentEnvironment, currentAmbientContext));
                     break;
                 case ParenthesizedExpressionSyntax parenthesizedExpression:
-                    stack.Push((parenthesizedExpression.Expression, currentEnvironment));
+                    stack.Push((parenthesizedExpression.Expression, currentEnvironment, currentAmbientContext));
                     break;
                 case PrefixUnaryExpressionSyntax prefixUnaryExpression:
-                    stack.Push((prefixUnaryExpression.Operand, currentEnvironment));
+                    stack.Push((prefixUnaryExpression.Operand, currentEnvironment, currentAmbientContext));
                     break;
                 case PostfixUnaryExpressionSyntax postfixUnaryExpression:
-                    stack.Push((postfixUnaryExpression.Operand, currentEnvironment));
+                    stack.Push((postfixUnaryExpression.Operand, currentEnvironment, currentAmbientContext));
                     break;
                 case BinaryExpressionSyntax binaryExpression:
-                    stack.Push((binaryExpression.Right, currentEnvironment));
-                    stack.Push((binaryExpression.Left, currentEnvironment));
+                    stack.Push((binaryExpression.Right, currentEnvironment, currentAmbientContext));
+                    stack.Push((binaryExpression.Left, currentEnvironment, currentAmbientContext));
                     break;
                 case AssignmentExpressionSyntax assignmentExpression:
-                    stack.Push((assignmentExpression.Right, currentEnvironment));
+                    stack.Push((assignmentExpression.Right, currentEnvironment, currentAmbientContext));
                     if (assignmentExpression.OperatorToken == SyntaxKind.EqualsToken &&
                         assignmentExpression.Left is ObjectLiteralExpressionSyntax or ArrayLiteralExpressionSyntax)
                     {
                         PushDestructuringPatternGrammar(
                             assignmentExpression.Left,
                             currentEnvironment,
+                            currentAmbientContext,
                             stack);
                     }
                     else
                     {
-                        stack.Push((assignmentExpression.Left, currentEnvironment));
+                        stack.Push((assignmentExpression.Left, currentEnvironment, currentAmbientContext));
                     }
 
                     break;
                 case ConditionalExpressionSyntax conditionalExpression:
-                    stack.Push((conditionalExpression.WhenFalse, currentEnvironment));
-                    stack.Push((conditionalExpression.WhenTrue, currentEnvironment));
-                    stack.Push((conditionalExpression.Condition, currentEnvironment));
+                    stack.Push((conditionalExpression.WhenFalse, currentEnvironment, currentAmbientContext));
+                    stack.Push((conditionalExpression.WhenTrue, currentEnvironment, currentAmbientContext));
+                    stack.Push((conditionalExpression.Condition, currentEnvironment, currentAmbientContext));
                     break;
                 case CallExpressionSyntax callExpression:
                     foreach (var typeArgument in callExpression.TypeArguments)
                     {
-                        CheckTypeGrammar(typeArgument, currentEnvironment, namespacePath);
+                        CheckTypeGrammar(typeArgument, currentEnvironment, namespacePath, currentAmbientContext);
                     }
 
                     for (var i = callExpression.Arguments.Count - 1; i >= 0; i--)
                     {
-                        stack.Push((callExpression.Arguments[i], currentEnvironment));
+                        stack.Push((callExpression.Arguments[i], currentEnvironment, currentAmbientContext));
                     }
 
-                    stack.Push((callExpression.Expression, currentEnvironment));
+                    stack.Push((callExpression.Expression, currentEnvironment, currentAmbientContext));
                     break;
                 case NewExpressionSyntax newExpression:
                     foreach (var typeArgument in newExpression.TypeArguments)
                     {
-                        CheckTypeGrammar(typeArgument, currentEnvironment, namespacePath);
+                        CheckTypeGrammar(typeArgument, currentEnvironment, namespacePath, currentAmbientContext);
                     }
 
                     for (var i = newExpression.Arguments.Count - 1; i >= 0; i--)
                     {
-                        stack.Push((newExpression.Arguments[i], currentEnvironment));
+                        stack.Push((newExpression.Arguments[i], currentEnvironment, currentAmbientContext));
                     }
 
-                    stack.Push((newExpression.Expression, currentEnvironment));
+                    stack.Push((newExpression.Expression, currentEnvironment, currentAmbientContext));
                     break;
                 case PropertyAccessExpressionSyntax propertyAccess:
-                    stack.Push((propertyAccess.Expression, currentEnvironment));
+                    stack.Push((propertyAccess.Expression, currentEnvironment, currentAmbientContext));
                     break;
                 case ElementAccessExpressionSyntax elementAccess:
-                    stack.Push((elementAccess.ArgumentExpression, currentEnvironment));
-                    stack.Push((elementAccess.Expression, currentEnvironment));
+                    stack.Push((elementAccess.ArgumentExpression, currentEnvironment, currentAmbientContext));
+                    stack.Push((elementAccess.Expression, currentEnvironment, currentAmbientContext));
                     break;
                 case ArrayLiteralExpressionSyntax arrayLiteral:
                     for (var i = arrayLiteral.Elements.Count - 1; i >= 0; i--)
                     {
-                        stack.Push((arrayLiteral.Elements[i], currentEnvironment));
+                        stack.Push((arrayLiteral.Elements[i], currentEnvironment, currentAmbientContext));
                     }
 
                     break;
                 case ObjectLiteralExpressionSyntax objectLiteral:
-                    CheckObjectLiteralGrammar(objectLiteral, currentEnvironment, namespacePath, stack);
+                    CheckObjectLiteralGrammar(
+                        objectLiteral,
+                        currentEnvironment,
+                        namespacePath,
+                        currentAmbientContext,
+                        stack);
                     break;
                 case TemplateExpressionSyntax templateExpression:
                     for (var i = templateExpression.Spans.Count - 1; i >= 0; i--)
                     {
-                        stack.Push((templateExpression.Spans[i].Expression, currentEnvironment));
+                        stack.Push((templateExpression.Spans[i].Expression, currentEnvironment, currentAmbientContext));
                     }
 
                     break;
                 case TaggedTemplateExpressionSyntax taggedTemplate:
                     foreach (var typeArgument in taggedTemplate.TypeArguments)
                     {
-                        CheckTypeGrammar(typeArgument, currentEnvironment, namespacePath);
+                        CheckTypeGrammar(typeArgument, currentEnvironment, namespacePath, currentAmbientContext);
                     }
 
-                    stack.Push((taggedTemplate.Template, currentEnvironment));
-                    stack.Push((taggedTemplate.Tag, currentEnvironment));
+                    stack.Push((taggedTemplate.Template, currentEnvironment, currentAmbientContext));
+                    stack.Push((taggedTemplate.Tag, currentEnvironment, currentAmbientContext));
                     break;
                 case ArrowFunctionSyntax arrowFunction:
                     var arrowFilePath = _sourceFile.Source.FilePath;
@@ -10535,33 +10780,56 @@ public sealed partial class Checker
                     var arrowEnvironment = CheckTypeParametersGrammar(
                         arrowFunction.TypeParameters,
                         currentEnvironment,
-                        namespacePath);
+                        namespacePath,
+                        currentAmbientContext);
                     CheckParametersGrammar(
                         arrowFunction.Parameters,
                         hasBody: true,
                         arrowEnvironment,
                         namespacePath,
-                        isArrow: true);
+                        isArrow: true,
+                        isAmbient: currentAmbientContext);
                     ReportUseStrictParameterListGrammar(
                         arrowFunction.Parameters,
                         arrowFunction.Body as BlockSyntax);
                     if (arrowFunction.ReturnType is not null)
                     {
-                        CheckTypeGrammar(arrowFunction.ReturnType, arrowEnvironment, namespacePath);
+                        CheckTypeGrammar(
+                            arrowFunction.ReturnType,
+                            arrowEnvironment,
+                            namespacePath,
+                            currentAmbientContext);
                     }
 
                     if (arrowFunction.Body is BlockSyntax arrowBlock)
                     {
-                        CheckStatementsGrammar(arrowBlock.Statements, arrowEnvironment, namespacePath);
+                        if (currentAmbientContext)
+                        {
+                            Report(arrowBlock.Span, 1183, DiagnosticMessages.Format(1183));
+                        }
+
+                        CheckStatementsGrammar(
+                            arrowBlock.Statements,
+                            arrowEnvironment,
+                            namespacePath,
+                            inAmbientContext: currentAmbientContext,
+                            ambientState: new AmbientStatementState
+                            {
+                                HasReportedStatementError = currentAmbientContext,
+                            });
                     }
                     else if (arrowFunction.Body is ExpressionSyntax arrowExpression)
                     {
-                        stack.Push((arrowExpression, arrowEnvironment));
+                        stack.Push((arrowExpression, arrowEnvironment, currentAmbientContext));
                     }
 
                     break;
                 case FunctionExpressionSyntax functionExpression:
-                    CheckFunctionDeclarationGrammar(functionExpression.Declaration, currentEnvironment, namespacePath);
+                    CheckFunctionDeclarationGrammar(
+                        functionExpression.Declaration,
+                        currentEnvironment,
+                        namespacePath,
+                        currentAmbientContext);
                     break;
                 case ClassExpressionSyntax classExpression:
                     CheckClassLikeGrammar(
@@ -10571,38 +10839,49 @@ public sealed partial class Checker
                         classExpression.Members,
                         classExpression.Decorators,
                         currentEnvironment,
-                        namespacePath);
+                        namespacePath,
+                        inAmbientContext: currentAmbientContext);
                     break;
                 case AsExpressionSyntax asExpression:
-                    CheckTypeGrammar(asExpression.Type, currentEnvironment, namespacePath);
-                    stack.Push((asExpression.Expression, currentEnvironment));
+                    CheckTypeGrammar(asExpression.Type, currentEnvironment, namespacePath, currentAmbientContext);
+                    stack.Push((asExpression.Expression, currentEnvironment, currentAmbientContext));
                     break;
                 case NonNullExpressionSyntax nonNullExpression:
-                    stack.Push((nonNullExpression.Expression, currentEnvironment));
+                    stack.Push((nonNullExpression.Expression, currentEnvironment, currentAmbientContext));
                     break;
                 case InstantiationExpressionSyntax instantiationExpression:
                     foreach (var typeArgument in instantiationExpression.TypeArguments)
                     {
-                        CheckTypeGrammar(typeArgument, currentEnvironment, namespacePath);
+                        CheckTypeGrammar(typeArgument, currentEnvironment, namespacePath, currentAmbientContext);
                     }
 
-                    stack.Push((instantiationExpression.Expression, currentEnvironment));
+                    stack.Push((instantiationExpression.Expression, currentEnvironment, currentAmbientContext));
                     break;
                 case TypeAssertionExpressionSyntax typeAssertion:
-                    CheckTypeGrammar(typeAssertion.Type, currentEnvironment, namespacePath);
-                    stack.Push((typeAssertion.Expression, currentEnvironment));
+                    CheckTypeGrammar(typeAssertion.Type, currentEnvironment, namespacePath, currentAmbientContext);
+                    stack.Push((typeAssertion.Expression, currentEnvironment, currentAmbientContext));
                     break;
                 case YieldExpressionSyntax { Expression: { } yieldExpression }:
-                    stack.Push((yieldExpression, currentEnvironment));
+                    stack.Push((yieldExpression, currentEnvironment, currentAmbientContext));
                     break;
                 case SpreadElementSyntax spreadElement:
-                    stack.Push((spreadElement.Expression, currentEnvironment));
+                    stack.Push((spreadElement.Expression, currentEnvironment, currentAmbientContext));
                     break;
                 case JsxAttributesSyntax jsxAttributes:
-                    CheckJsxAttributesGrammar(jsxAttributes, currentEnvironment, namespacePath, stack);
+                    CheckJsxAttributesGrammar(
+                        jsxAttributes,
+                        currentEnvironment,
+                        namespacePath,
+                        currentAmbientContext,
+                        stack);
                     break;
                 case JsxOpeningElementSyntax jsxOpeningElement:
-                    CheckJsxOpeningElementGrammar(jsxOpeningElement, currentEnvironment, namespacePath, stack);
+                    CheckJsxOpeningElementGrammar(
+                        jsxOpeningElement,
+                        currentEnvironment,
+                        namespacePath,
+                        currentAmbientContext,
+                        stack);
                     break;
                 case JsxSelfClosingElementSyntax jsxSelfClosingElement:
                     CheckJsxOpeningElementGrammar(
@@ -10611,32 +10890,38 @@ public sealed partial class Checker
                         jsxSelfClosingElement.Attributes,
                         currentEnvironment,
                         namespacePath,
+                        currentAmbientContext,
                         stack);
                     break;
                 case JsxClosingElementSyntax jsxClosingElement:
-                    stack.Push((jsxClosingElement.TagName, currentEnvironment));
+                    stack.Push((jsxClosingElement.TagName, currentEnvironment, currentAmbientContext));
                     break;
                 case JsxElementSyntax jsxElement:
-                    CheckJsxOpeningElementGrammar(jsxElement.OpeningElement, currentEnvironment, namespacePath, stack);
+                    CheckJsxOpeningElementGrammar(
+                        jsxElement.OpeningElement,
+                        currentEnvironment,
+                        namespacePath,
+                        currentAmbientContext,
+                        stack);
                     for (var i = jsxElement.Children.Count - 1; i >= 0; i--)
                     {
-                        stack.Push((jsxElement.Children[i], currentEnvironment));
+                        stack.Push((jsxElement.Children[i], currentEnvironment, currentAmbientContext));
                     }
 
-                    stack.Push((jsxElement.ClosingElement, currentEnvironment));
+                    stack.Push((jsxElement.ClosingElement, currentEnvironment, currentAmbientContext));
                     break;
                 case JsxFragmentSyntax jsxFragment:
                     for (var i = jsxFragment.Children.Count - 1; i >= 0; i--)
                     {
-                        stack.Push((jsxFragment.Children[i], currentEnvironment));
+                        stack.Push((jsxFragment.Children[i], currentEnvironment, currentAmbientContext));
                     }
 
                     break;
                 case JsxExpressionSyntax { Expression: { } jsxExpression }:
-                    stack.Push((jsxExpression, currentEnvironment));
+                    stack.Push((jsxExpression, currentEnvironment, currentAmbientContext));
                     break;
                 case QualifiedNameSyntax qualifiedName:
-                    stack.Push((qualifiedName.Left, currentEnvironment));
+                    stack.Push((qualifiedName.Left, currentEnvironment, currentAmbientContext));
                     break;
             }
         }
@@ -10930,7 +11215,8 @@ public sealed partial class Checker
         ObjectLiteralExpressionSyntax objectLiteral,
         IReadOnlyDictionary<string, TsType> environment,
         IReadOnlyList<string> namespacePath,
-        Stack<(ExpressionSyntax Expression, IReadOnlyDictionary<string, TsType> Environment)> stack)
+        bool inAmbientContext,
+        Stack<(ExpressionSyntax Expression, IReadOnlyDictionary<string, TsType> Environment, bool InAmbientContext)> stack)
     {
         foreach (var property in objectLiteral.Properties)
         {
@@ -10948,16 +11234,16 @@ public sealed partial class Checker
                 case PropertyAssignmentSyntax propertyAssignment:
                     CheckNameGrammar(propertyAssignment.Name, environment, namespacePath);
                     CheckComputedPropertyNameCommaGrammar(propertyAssignment.Name);
-                    stack.Push((propertyAssignment.Initializer, environment));
+                    stack.Push((propertyAssignment.Initializer, environment, inAmbientContext));
                     break;
                 case ShorthandPropertyAssignmentSyntax { Initializer: { } shorthandInitializer }:
-                    stack.Push((shorthandInitializer, environment));
+                    stack.Push((shorthandInitializer, environment, inAmbientContext));
                     break;
                 case SpreadAssignmentSyntax spreadAssignment:
-                    stack.Push((spreadAssignment.Expression, environment));
+                    stack.Push((spreadAssignment.Expression, environment, inAmbientContext));
                     break;
                 case ClassElementSyntax classElement:
-                    CheckClassElementGrammar(classElement, environment, namespacePath);
+                    CheckClassElementGrammar(classElement, environment, namespacePath, inAmbientContext);
                     break;
             }
         }
@@ -10966,7 +11252,8 @@ public sealed partial class Checker
     private static void PushDestructuringPatternGrammar(
         ExpressionSyntax pattern,
         IReadOnlyDictionary<string, TsType> environment,
-        Stack<(ExpressionSyntax Expression, IReadOnlyDictionary<string, TsType> Environment)> stack)
+        bool inAmbientContext,
+        Stack<(ExpressionSyntax Expression, IReadOnlyDictionary<string, TsType> Environment, bool InAmbientContext)> stack)
     {
         while (pattern is ParenthesizedExpressionSyntax parenthesized)
         {
@@ -10975,15 +11262,15 @@ public sealed partial class Checker
 
         if (pattern is BinaryExpressionSyntax { OperatorToken: SyntaxKind.EqualsToken } binaryDefault)
         {
-            PushDestructuringPatternGrammar(binaryDefault.Left, environment, stack);
-            stack.Push((binaryDefault.Right, environment));
+            PushDestructuringPatternGrammar(binaryDefault.Left, environment, inAmbientContext, stack);
+            stack.Push((binaryDefault.Right, environment, inAmbientContext));
             return;
         }
 
         if (pattern is AssignmentExpressionSyntax { OperatorToken: SyntaxKind.EqualsToken } assignmentDefault)
         {
-            PushDestructuringPatternGrammar(assignmentDefault.Left, environment, stack);
-            stack.Push((assignmentDefault.Right, environment));
+            PushDestructuringPatternGrammar(assignmentDefault.Left, environment, inAmbientContext, stack);
+            stack.Push((assignmentDefault.Right, environment, inAmbientContext));
             return;
         }
 
@@ -10996,16 +11283,24 @@ public sealed partial class Checker
                     case PropertyAssignmentSyntax assignment:
                         if (assignment.Name is ComputedPropertyNameSyntax computedName)
                         {
-                            stack.Push((computedName.Expression, environment));
+                            stack.Push((computedName.Expression, environment, inAmbientContext));
                         }
 
-                        PushDestructuringPatternGrammar(assignment.Initializer, environment, stack);
+                        PushDestructuringPatternGrammar(
+                            assignment.Initializer,
+                            environment,
+                            inAmbientContext,
+                            stack);
                         break;
                     case ShorthandPropertyAssignmentSyntax { Initializer: { } initializer }:
-                        stack.Push((initializer, environment));
+                        stack.Push((initializer, environment, inAmbientContext));
                         break;
                     case SpreadAssignmentSyntax spread:
-                        PushDestructuringPatternGrammar(spread.Expression, environment, stack);
+                        PushDestructuringPatternGrammar(
+                            spread.Expression,
+                            environment,
+                            inAmbientContext,
+                            stack);
                         break;
                 }
             }
@@ -11025,20 +11320,22 @@ public sealed partial class Checker
                 PushDestructuringPatternGrammar(
                     element is SpreadElementSyntax spread ? spread.Expression : element,
                     environment,
+                    inAmbientContext,
                     stack);
             }
 
             return;
         }
 
-        stack.Push((pattern, environment));
+        stack.Push((pattern, environment, inAmbientContext));
     }
 
     private void CheckJsxAttributesGrammar(
         JsxAttributesSyntax attributes,
         IReadOnlyDictionary<string, TsType> environment,
         IReadOnlyList<string> namespacePath,
-        Stack<(ExpressionSyntax Expression, IReadOnlyDictionary<string, TsType> Environment)> stack)
+        bool inAmbientContext,
+        Stack<(ExpressionSyntax Expression, IReadOnlyDictionary<string, TsType> Environment, bool InAmbientContext)> stack)
     {
         foreach (var property in attributes.Properties)
         {
@@ -11048,12 +11345,12 @@ public sealed partial class Checker
                     CheckNameGrammar(jsxAttribute.Name, environment, namespacePath);
                     if (jsxAttribute.Initializer is not null)
                     {
-                        stack.Push((jsxAttribute.Initializer, environment));
+                        stack.Push((jsxAttribute.Initializer, environment, inAmbientContext));
                     }
 
                     break;
                 case JsxSpreadAttributeSyntax jsxSpreadAttribute:
-                    stack.Push((jsxSpreadAttribute.Expression, environment));
+                    stack.Push((jsxSpreadAttribute.Expression, environment, inAmbientContext));
                     break;
             }
         }
@@ -11063,7 +11360,8 @@ public sealed partial class Checker
         JsxOpeningElementSyntax openingElement,
         IReadOnlyDictionary<string, TsType> environment,
         IReadOnlyList<string> namespacePath,
-        Stack<(ExpressionSyntax Expression, IReadOnlyDictionary<string, TsType> Environment)> stack)
+        bool inAmbientContext,
+        Stack<(ExpressionSyntax Expression, IReadOnlyDictionary<string, TsType> Environment, bool InAmbientContext)> stack)
     {
         CheckJsxOpeningElementGrammar(
             openingElement.TagName,
@@ -11071,6 +11369,7 @@ public sealed partial class Checker
             openingElement.Attributes,
             environment,
             namespacePath,
+            inAmbientContext,
             stack);
     }
 
@@ -11080,14 +11379,15 @@ public sealed partial class Checker
         JsxAttributesSyntax attributes,
         IReadOnlyDictionary<string, TsType> environment,
         IReadOnlyList<string> namespacePath,
-        Stack<(ExpressionSyntax Expression, IReadOnlyDictionary<string, TsType> Environment)> stack)
+        bool inAmbientContext,
+        Stack<(ExpressionSyntax Expression, IReadOnlyDictionary<string, TsType> Environment, bool InAmbientContext)> stack)
     {
-        stack.Push((tagName, environment));
+        stack.Push((tagName, environment, inAmbientContext));
         foreach (var typeArgument in typeArguments)
         {
-            CheckTypeGrammar(typeArgument, environment, namespacePath);
+            CheckTypeGrammar(typeArgument, environment, namespacePath, inAmbientContext);
         }
 
-        CheckJsxAttributesGrammar(attributes, environment, namespacePath, stack);
+        CheckJsxAttributesGrammar(attributes, environment, namespacePath, inAmbientContext, stack);
     }
 }

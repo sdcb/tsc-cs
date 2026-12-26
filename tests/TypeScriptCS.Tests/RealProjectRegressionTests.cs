@@ -55,4 +55,26 @@ public sealed class RealProjectRegressionTests
 
         Assert.Empty(TestCompiler.CompileDiagnostics(source, target: "es2022"));
     }
+
+    [Fact]
+    public void NewAnonymousClassExpressionReturnsConstructedInstanceType()
+    {
+        const string source = """
+            type Ctor<T> = new (...args: any[]) => T;
+            const container: { get<T>(x: Ctor<T> | Function): T } = new (class {
+              get<T>(x: Ctor<T>): T { throw 1; }
+            })();
+            const value = new (class {
+              field = 1;
+              method() { return "ok"; }
+            })();
+            const field: number = value.field;
+            const method: string = value.method();
+            const wrong: number = value.method();
+            """;
+
+        var diagnostic = Assert.Single(TestCompiler.CompileDiagnostics(source, target: "es2022"));
+        Assert.Equal(2322, diagnostic.Code);
+        Assert.Contains("Type 'string' is not assignable to type 'number'.", diagnostic.Message);
+    }
 }

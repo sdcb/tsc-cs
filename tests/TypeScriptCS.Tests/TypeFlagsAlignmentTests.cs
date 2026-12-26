@@ -222,8 +222,8 @@ public sealed class TypeFlagsAlignmentTests
         Assert.Equal(TypeFlags.Never, TypeFlagsClassifier.GetFlags(new IntersectionType(new[] { PrimitiveType.Never, PrimitiveType.String })));
 
         var multiIntersection = new IntersectionType(new[] { PrimitiveType.String, PrimitiveType.Number });
-        Assert.Equal(TypeFlags.Intersection, TypeFlagsClassifier.GetFlags(multiIntersection));
-        Assert.True(TypeFlagsClassifier.IsIntersection(multiIntersection));
+        Assert.Equal(TypeFlags.Never, TypeFlagsClassifier.GetFlags(multiIntersection));
+        Assert.False(TypeFlagsClassifier.IsIntersection(multiIntersection));
         Assert.False(TypeFlagsClassifier.IsObjectLike(multiIntersection));
         Assert.False(TypeFlagsClassifier.IsObjectLike(TypeFlags.Intersection));
 

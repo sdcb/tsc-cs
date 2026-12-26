@@ -18388,11 +18388,11 @@ public sealed partial class Checker
                 InferTypeArgumentsCore(parameterArray.ElementType, argumentArray.ElementType, state, depth + 1);
                 return;
             case ArrayType parameterArray when argumentType is TupleType argumentTuple:
-                if (argumentTuple.ElementTypes.Count > 0)
-                {
-                    InferTypeArgumentsCore(parameterArray.ElementType, new UnionType(argumentTuple.ElementTypes), state, depth + 1);
-                }
-
+                InferTypeArgumentsCore(
+                    parameterArray.ElementType,
+                    GetProjectedTupleElementUnionType(argumentTuple),
+                    state,
+                    depth + 1);
                 return;
             case TupleType parameterTuple when argumentType is TupleType argumentTuple && parameterTuple.ElementTypes.Count == argumentTuple.ElementTypes.Count:
                 for (var i = 0; i < parameterTuple.ElementTypes.Count; i++)
@@ -19727,25 +19727,89 @@ public sealed partial class Checker
         InferenceState state,
         int depth)
     {
-        if (TypeRelations.Materialize(parameterType) is ObjectType { Name: { } parameterName })
+        // Provenance: pinned typescript-go internal/checker/inference.go
+        // inferFromObjectTypes -> inferFromProperties/inferFromIndexTypes. An intersection
+        // source exposes one apparent property/index type per target member; every matching
+        // constituent contributes to that intersection rather than being filtered by name.
+        if (TypeRelations.Materialize(parameterType) is ObjectType parameterObject)
         {
-            var parameterBaseName = BaseGenericName(parameterName);
-            var matchingMembers = argumentType.Types
-                .Where(member => TypeRelations.Materialize(member) is ObjectType { Name: { } memberName } &&
-                    BaseGenericName(memberName) == parameterBaseName)
-                .ToArray();
-            if (matchingMembers.Length > 0)
+            foreach (var parameterProperty in parameterObject.Properties)
             {
-                foreach (var member in matchingMembers)
+                if (state.IsComplete || state.RemainingSteps <= 0)
                 {
-                    InferTypeArgumentsCore(parameterType, member, state, depth + 1);
-                    if (state.IsComplete || state.RemainingSteps <= 0)
+                    return;
+                }
+
+                if (!TypeRelations.MayContainUnmappedTypeParameter(
+                        parameterProperty.Type,
+                        state.TargetIdentities,
+                        state.ReachabilityMapping,
+                        state.ActiveChecks))
+                {
+                    continue;
+                }
+
+                var constituentPropertyTypes = new List<TsType>();
+                foreach (var constituent in argumentType.Types)
+                {
+                    if (TryGetInferencePropertyType(constituent, parameterProperty.Name, out var constituentPropertyType))
                     {
-                        return;
+                        constituentPropertyTypes.Add(constituentPropertyType);
                     }
                 }
 
-                return;
+                if (constituentPropertyTypes.Count > 0)
+                {
+                    var apparentPropertyType = UnionOrIntersectionPropertyResolver.CombineTypes(
+                        isUnion: false,
+                        constituentPropertyTypes);
+                    InferTypeArgumentsCore(
+                        parameterProperty.Type,
+                        apparentPropertyType,
+                        state,
+                        depth + 1);
+                }
+            }
+
+            foreach (var parameterIndex in parameterObject.IndexSignatures)
+            {
+                if (state.IsComplete || state.RemainingSteps <= 0)
+                {
+                    return;
+                }
+
+                if (!TypeRelations.MayContainUnmappedTypeParameter(
+                        parameterIndex.ValueType,
+                        state.TargetIdentities,
+                        state.ReachabilityMapping,
+                        state.ActiveChecks))
+                {
+                    continue;
+                }
+
+                var constituentIndexValueTypes = new List<TsType>();
+                foreach (var constituent in argumentType.Types)
+                {
+                    if (TryGetInferenceIndexValueType(
+                            constituent,
+                            parameterIndex.KeyType,
+                            out var constituentIndexValueType))
+                    {
+                        constituentIndexValueTypes.Add(constituentIndexValueType);
+                    }
+                }
+
+                if (constituentIndexValueTypes.Count > 0)
+                {
+                    var apparentIndexValueType = UnionOrIntersectionPropertyResolver.CombineTypes(
+                        isUnion: false,
+                        constituentIndexValueTypes);
+                    InferTypeArgumentsCore(
+                        parameterIndex.ValueType,
+                        apparentIndexValueType,
+                        state,
+                        depth + 1);
+                }
             }
         }
 
@@ -19757,6 +19821,104 @@ public sealed partial class Checker
                 break;
             }
         }
+    }
+
+    private static bool TryGetInferencePropertyType(
+        TsType rawType,
+        string propertyName,
+        out TsType propertyType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        switch (type)
+        {
+            case ObjectType objectType:
+                if (objectType.GetProperty(propertyName) is { } property)
+                {
+                    propertyType = property.Type;
+                    return true;
+                }
+
+                break;
+            case ArrayType or TupleType when propertyName == "length":
+                propertyType = PrimitiveType.Number;
+                return true;
+            case MappedType mappedType when
+                TypeOperations.TryResolveMappedProperty(mappedType, propertyName, out var mappedProperty):
+                propertyType = mappedProperty.Type;
+                return true;
+            case TypeParameterType { Constraint: { } constraint }:
+                return TryGetInferencePropertyType(constraint, propertyName, out propertyType);
+            case LiteralType literal:
+                return TryGetInferencePropertyType(literal.BaseType, propertyName, out propertyType);
+        }
+
+        propertyType = PrimitiveType.Any;
+        return false;
+    }
+
+    private static bool TryGetInferenceIndexValueType(
+        TsType rawType,
+        TsType keyType,
+        out TsType valueType)
+    {
+        var keyName = TypeRelations.Materialize(keyType) switch
+        {
+            PrimitiveType { DisplayName: "number" or "string" } primitive => primitive.DisplayName,
+            _ => null,
+        };
+        if (keyName is null)
+        {
+            valueType = PrimitiveType.Any;
+            return false;
+        }
+
+        var type = TypeRelations.Materialize(rawType);
+        switch (type)
+        {
+            case ArrayType arrayType:
+                valueType = arrayType.ElementType;
+                return true;
+            case TupleType tupleType:
+                valueType = GetProjectedTupleElementUnionType(tupleType);
+                return true;
+            case ObjectType objectType:
+                var directIndex = objectType.IndexSignatures.FirstOrDefault(signature =>
+                    TypeRelations.Materialize(signature.KeyType).DisplayName == keyName);
+                var indexValueType = directIndex?.ValueType ??
+                    objectType.GetIndexValueType(keyType) ??
+                    (keyName == "string" ? objectType.IndexValueType : null);
+                if (indexValueType is not null)
+                {
+                    valueType = indexValueType;
+                    return true;
+                }
+
+                break;
+            case TypeParameterType { Constraint: { } constraint }:
+                return TryGetInferenceIndexValueType(constraint, keyType, out valueType);
+            case IntersectionType nestedIntersection:
+                var nestedValues = new List<TsType>();
+                foreach (var member in nestedIntersection.Types)
+                {
+                    if (TryGetInferenceIndexValueType(member, keyType, out var memberValueType))
+                    {
+                        nestedValues.Add(memberValueType);
+                    }
+                }
+
+                if (nestedValues.Count > 0)
+                {
+                    valueType = UnionOrIntersectionPropertyResolver.CombineTypes(
+                        isUnion: false,
+                        nestedValues);
+                    return true;
+                }
+
+                break;
+        }
+
+        valueType = PrimitiveType.Any;
+        return false;
     }
 
     // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
@@ -20856,36 +21018,63 @@ public sealed partial class Checker
 
         void InferParameterTypes()
         {
-            var parameterHasRest = parameterFunction.Parameters.LastOrDefault()?.IsRest == true;
-            var parameterRestIndex = parameterHasRest ? parameterFunction.Parameters.Count - 1 : parameterFunction.Parameters.Count;
-            for (var i = 0; i < parameterRestIndex && i < instantiatedArgument.Parameters.Count; i++)
+            // Provenance: pinned typescript-go internal/checker/inference.go
+            // applyToParameterTypes / getTypeAtPosition / getRestTypeAtPosition. The source
+            // signature is projected to each target position; a source rest carrier array must
+            // never be inferred directly as a fixed target parameter.
+            var targetCount = GetSignatureParameterCount(parameterFunction);
+            var targetHasEffectiveRest = HasEffectiveRestParameter(parameterFunction);
+            var targetNonRestCount = targetHasEffectiveRest ? Math.Max(0, targetCount - 1) : targetCount;
+            var sourceCount = GetSignatureParameterCount(instantiatedArgument);
+            var sourceHasEffectiveRest = HasEffectiveRestParameter(instantiatedArgument);
+            var positionalCount = sourceHasEffectiveRest
+                ? targetNonRestCount
+                : Math.Min(sourceCount, targetNonRestCount);
+
+            for (var i = 0; i < positionalCount; i++)
             {
                 if (state.IsComplete || state.RemainingSteps <= 0)
                 {
                     return;
                 }
 
-                InferTypeArgumentsCore(parameterFunction.Parameters[i].Type, instantiatedArgument.Parameters[i].Type, state, depth + 1);
+                if (TryGetSignatureParameterTypeAtPosition(parameterFunction, i) is not { } targetParameterType ||
+                    TryGetSignatureParameterTypeAtPosition(instantiatedArgument, i) is not { } sourceParameterType)
+                {
+                    continue;
+                }
+
+                InferTypeArgumentsCore(targetParameterType, sourceParameterType, state, depth + 1);
             }
 
-            if (!parameterHasRest || state.IsComplete || state.RemainingSteps <= 0)
+            if (!targetHasEffectiveRest || state.IsComplete || state.RemainingSteps <= 0)
             {
                 return;
             }
 
-            var restParameter = parameterFunction.Parameters[parameterRestIndex];
-            var remainingArguments = instantiatedArgument.Parameters.Skip(parameterRestIndex).ToArray();
-            if (remainingArguments.Length == 1 && remainingArguments[0].IsRest)
+            var restParameter = parameterFunction.Parameters[^1];
+            if (sourceHasEffectiveRest)
             {
-                InferTypeArgumentsCore(restParameter.Type, remainingArguments[0].Type, state, depth + 1);
+                var targetRestType = GetInferenceRestTypeAtPosition(parameterFunction, targetNonRestCount);
+                var sourceRestType = GetInferenceRestTypeAtPosition(instantiatedArgument, targetNonRestCount);
+                InferTypeArgumentsCore(targetRestType, sourceRestType, state, depth + 1);
                 return;
             }
 
-            if (remainingArguments.Length == 1 &&
-                !remainingArguments[0].IsRest &&
+            var remainingArguments = new List<ParameterType>();
+            for (var i = positionalCount; i < sourceCount; i++)
+            {
+                if (TryGetSignatureParameterTypeAtPosition(instantiatedArgument, i) is { } remainingType)
+                {
+                    remainingArguments.Add(new ParameterType(string.Empty, remainingType, isOptional: false, isRest: false));
+                }
+            }
+
+            if (remainingArguments.Count == 1 &&
+                remainingArguments[0].Type is { } singleRemainingType &&
                 restParameter.Type is TypeParameterType)
             {
-                InferTypeArgumentsCore(restParameter.Type, remainingArguments[0].Type, state, depth + 1);
+                InferTypeArgumentsCore(restParameter.Type, singleRemainingType, state, depth + 1);
                 return;
             }
 
@@ -20904,23 +21093,9 @@ public sealed partial class Checker
                 return;
             }
 
-            var tupleElements = new List<TsType>(remainingArguments.Length);
-            for (var i = 0; i < remainingArguments.Length; i++)
-            {
-                var remainingArgument = remainingArguments[i];
-                if (remainingArgument.IsRest && remainingArgument.Type is TupleType argumentRestTuple)
-                {
-                    tupleElements.AddRange(argumentRestTuple.ElementTypes);
-                }
-                else if (remainingArgument.IsRest && remainingArgument.Type is ArrayType argumentRestArray)
-                {
-                    tupleElements.Add(new ArrayType(argumentRestArray.ElementType, argumentRestArray.IsReadonly));
-                }
-                else
-                {
-                    tupleElements.Add(remainingArgument.Type);
-                }
-            }
+            var tupleElements = remainingArguments
+                .Select(static remainingArgument => remainingArgument.Type)
+                .ToList();
 
             InferTypeArgumentsCore(restParameter.Type, new TupleType(tupleElements), state, depth + 1);
         }
@@ -20945,6 +21120,20 @@ public sealed partial class Checker
                 state,
                 depth + 1);
         }
+    }
+
+    private static TsType GetInferenceRestTypeAtPosition(FunctionType signature, int position)
+    {
+        var restParameter = signature.Parameters[^1];
+        var restType = GetContextualRestTypeAtPosition(signature, position, restParameter);
+        if (restType is TupleType { ElementTypes.Count: 1 } tuple &&
+            tuple.IsRestElement(0) &&
+            tuple.ElementTypes[0] is ArrayType variadicRest)
+        {
+            return variadicRest;
+        }
+
+        return restType;
     }
 
     private static FunctionType EraseInferenceSignatureTypeParameters(
@@ -21415,11 +21604,7 @@ public sealed partial class Checker
                 indexValueType = array.ElementType;
                 break;
             case TupleType tuple:
-                indexValueType = tuple.ElementTypes.Count == 0
-                    ? PrimitiveType.Never
-                    : tuple.ElementTypes.Count == 1
-                        ? tuple.ElementTypes[0]
-                        : new UnionType(tuple.ElementTypes);
+                indexValueType = GetProjectedTupleElementUnionType(tuple);
                 break;
             default:
                 return;
@@ -21455,6 +21640,34 @@ public sealed partial class Checker
                 InferTypeArgumentsCore(indexSignature.ValueType, indexValueType, state, depth + 1);
             }
         }
+    }
+
+    private static TsType GetProjectedTupleElementUnionType(TupleType tuple, int depth = 0)
+    {
+        if (tuple.ElementTypes.Count == 0)
+        {
+            return PrimitiveType.Never;
+        }
+
+        var projectedElements = new List<TsType>(tuple.ElementTypes.Count);
+        for (var i = 0; i < tuple.ElementTypes.Count; i++)
+        {
+            var elementType = tuple.ElementTypes[i];
+            if (depth <= MaxIterableElementTypeDepth &&
+                tuple.IsRestElement(i) &&
+                TryGetIterableElementTypeCore(elementType, out var projectedRestType, depth + 1))
+            {
+                projectedElements.Add(projectedRestType);
+            }
+            else
+            {
+                projectedElements.Add(elementType);
+            }
+        }
+
+        return projectedElements.Count == 1
+            ? projectedElements[0]
+            : UnionType.CreateFromResolvedTypes(projectedElements.ToArray());
     }
 
     private const int MaxIterableElementTypeDepth = 16;
@@ -21537,23 +21750,7 @@ public sealed partial class Checker
                 elementType = array.ElementType;
                 return true;
             case TupleType tuple when tuple.ElementTypes.Count > 0:
-                var tupleElements = new List<TsType>(tuple.ElementTypes.Count);
-                for (var i = 0; i < tuple.ElementTypes.Count; i++)
-                {
-                    var tupleElement = tuple.ElementTypes[i];
-                    if (tuple.RestElements is not null &&
-                        tuple.IsRestElement(i) &&
-                        TryGetIterableElementTypeCore(tupleElement, out var restElement, depth + 1))
-                    {
-                        tupleElements.Add(restElement);
-                    }
-                    else
-                    {
-                        tupleElements.Add(tupleElement);
-                    }
-                }
-
-                elementType = tupleElements.Count == 1 ? tupleElements[0] : new UnionType(tupleElements);
+                elementType = GetProjectedTupleElementUnionType(tuple, depth + 1);
                 return true;
             case ObjectType objectType:
                 return TryGetObjectIterableElementType(objectType, out elementType, depth);
@@ -24079,26 +24276,7 @@ public sealed partial class Checker
                     return true;
                 }
 
-                var tupleElements = new List<TsType>(tupleType.ElementTypes.Count);
-                for (var i = 0; i < tupleType.ElementTypes.Count; i++)
-                {
-                    var tupleElement = tupleType.ElementTypes[i];
-                    if (tupleType.IsRestElement(i) &&
-                        TryGetIterableElementType(tupleElement, out var projectedRestElement))
-                    {
-                        tupleElements.Add(projectedRestElement);
-                    }
-                    else
-                    {
-                        tupleElements.Add(tupleElement);
-                    }
-                }
-
-                var tupleElementType = tupleElements.Count == 0
-                    ? PrimitiveType.Never
-                    : tupleElements.Count == 1
-                        ? tupleElements[0]
-                        : new UnionType(tupleElements);
+                var tupleElementType = GetProjectedTupleElementUnionType(tupleType);
                 if (TryGetArrayLikePropertyType(tupleElementType, tupleType.IsReadonly, tupleType, propertyName, out propertyType))
                 {
                     return true;
@@ -26445,9 +26623,16 @@ public sealed partial class Checker
                 return ReportAbstractNewExpression(expression);
             }
 
-            var instanceType = checkedClassExpression is ConstructorType checkedConstructor
-                ? checkedConstructor.InstanceType
-                : checkedClassExpression;
+            // CheckExpression on a class expression yields its constructor value object
+            // (with construct signatures and static members). The result of `new` is the
+            // constructed instance type, never that constructor value object itself.
+            var instanceType = checkedClassExpression switch
+            {
+                ConstructorType checkedConstructor => checkedConstructor.InstanceType,
+                ObjectType { ConstructSignatures.Count: > 0 } constructable =>
+                    constructable.ConstructSignatures[0].InstanceType,
+                _ => checkedClassExpression,
+            };
             var declaration = new ClassDeclarationSyntax(
                 classExpression.Source,
                 classExpression.Span,

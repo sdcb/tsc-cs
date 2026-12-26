@@ -2840,7 +2840,7 @@ public sealed partial class Checker
             return Expand(WithContextualObjectParameters(applicable[0]));
         }
 
-        if (!Strict)
+        if (!NoImplicitAny)
         {
             return null;
         }
@@ -2891,7 +2891,7 @@ public sealed partial class Checker
             {
                 memberSignature = WithContextualObjectParameters(applicable[0]);
             }
-            else if (Strict)
+            else if (NoImplicitAny)
             {
                 foreach (var candidate in applicable)
                 {

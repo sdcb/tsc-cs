@@ -1185,6 +1185,26 @@ public sealed class IntersectionType : TsType
             }
         }
 
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // getIntersectionTypeEx observable empty-set checks. Disjoint primitive/non-primitive
+        // domains (for example string & number or string & object) normalize to never.
+        var disjointDomains = includes & TypeFlags.DisjointDomains;
+        if ((disjointDomains & TypeFlags.NonPrimitive) != TypeFlags.None &&
+                (disjointDomains & (TypeFlags.DisjointDomains & ~TypeFlags.NonPrimitive)) != TypeFlags.None ||
+            (disjointDomains & TypeFlags.StringLike) != TypeFlags.None &&
+                (disjointDomains & (TypeFlags.DisjointDomains & ~TypeFlags.StringLike)) != TypeFlags.None ||
+            (disjointDomains & TypeFlags.NumberLike) != TypeFlags.None &&
+                (disjointDomains & (TypeFlags.DisjointDomains & ~TypeFlags.NumberLike)) != TypeFlags.None ||
+            (disjointDomains & TypeFlags.BigIntLike) != TypeFlags.None &&
+                (disjointDomains & (TypeFlags.DisjointDomains & ~TypeFlags.BigIntLike)) != TypeFlags.None ||
+            (disjointDomains & TypeFlags.ESSymbolLike) != TypeFlags.None &&
+                (disjointDomains & (TypeFlags.DisjointDomains & ~TypeFlags.ESSymbolLike)) != TypeFlags.None ||
+            (disjointDomains & TypeFlags.VoidLike) != TypeFlags.None &&
+                (disjointDomains & (TypeFlags.DisjointDomains & ~TypeFlags.VoidLike)) != TypeFlags.None)
+        {
+            return PrimitiveType.Never;
+        }
+
         if (distinctUnitCount > 1)
         {
             // Distinct unit types cannot overlap (for example `"a" & "b"` or `null & undefined`).

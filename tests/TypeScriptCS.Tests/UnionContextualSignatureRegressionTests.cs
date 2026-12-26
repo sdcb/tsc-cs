@@ -44,6 +44,37 @@ public sealed class UnionContextualSignatureRegressionTests
             """, strict: false, noImplicitAny: false));
     }
 
+    [Fact]
+    public void OverloadedUnionMemberCombinationHonorsEffectiveNoImplicitAny()
+    {
+        const string source = """
+            interface Double {
+              (x: number): number;
+              (x: number): string;
+            }
+            declare function take(cb: Double | ((x: string) => string)): void;
+            take(x => x * 2);
+            """;
+
+        var strictWithoutNoImplicitAny = Compile(source, strict: true, noImplicitAny: false);
+        Assert.Equal(
+            [(6, 6, 2345), (6, 11, 2362)],
+            strictWithoutNoImplicitAny.Select(static diagnostic =>
+                (diagnostic.Line, diagnostic.Column, diagnostic.Code)).ToArray());
+
+        var noImplicitAnyWithoutStrict = Compile(source, strict: false, noImplicitAny: true);
+        Assert.Contains(
+            noImplicitAnyWithoutStrict,
+            static diagnostic => diagnostic.Line == 6 &&
+                diagnostic.Column == 6 &&
+                diagnostic.Code == 7006);
+        // The wrong string context would emit TS2362 here. The remaining missing TS2345 is
+        // an adjacent overloaded-target relation residual, tracked separately from this gate.
+        Assert.DoesNotContain(
+            noImplicitAnyWithoutStrict,
+            static diagnostic => diagnostic.Code == 2362);
+    }
+
     private static (int Line, int Column, int Code, string Message)[] Compile(
         string source,
         bool strict,

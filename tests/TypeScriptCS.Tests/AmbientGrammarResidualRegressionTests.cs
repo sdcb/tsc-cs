@@ -1,0 +1,241 @@
+using System.Text.Json;
+using TypeScriptCS.Compilation;
+using TypeScriptCS.Project;
+
+namespace TypeScriptCS.Tests;
+
+public sealed class AmbientGrammarResidualRegressionTests
+{
+    private const string AmbientInitializer = "Initializers are not allowed in ambient contexts.";
+    private const string AmbientImplementation = "An implementation cannot be declared in ambient contexts.";
+    private const string AmbientStatement = "Statements are not allowed in ambient contexts.";
+    private const string AmbientConstInitializer =
+        "A 'const' initializer in an ambient context must be a string or numeric literal or literal enum reference.";
+    private const string ParameterInitializer =
+        "A parameter initializer is only allowed in a function or constructor implementation.";
+    private const string RedundantDeclare = "A 'declare' modifier cannot be used in an already ambient context.";
+    private const string MissingTopLevelDeclare =
+        "Top-level declarations in .d.ts files must start with either a 'declare' or 'export' modifier.";
+    private const string RestTrailingComma =
+        "A rest parameter or binding pattern may not have a trailing comma.";
+
+    [Fact]
+    public void AmbientInitializersSuppressOuterRestCommaAndReportNestedImplementation()
+    {
+        Assert.Equal(
+            [
+                (1, 15, 1039, AmbientInitializer),
+                (1, 50, 1183, AmbientImplementation),
+            ],
+            Compile(
+                "a1.ts",
+                "declare const x: any = function(...a: number[],) {};"));
+        Assert.Equal(
+            [
+                (1, 23, 1039, AmbientInitializer),
+                (1, 49, 1183, AmbientImplementation),
+            ],
+            Compile(
+                "a2.ts",
+                "declare class C { p = function(...a: number[],) {}; }"));
+        Assert.Equal(
+            [
+                (1, 24, 1039, AmbientInitializer),
+                (1, 45, 1183, AmbientImplementation),
+            ],
+            Compile(
+                "a3.ts",
+                "declare const x: any = (...a: number[],) => {};"));
+        Assert.Equal(
+            [
+                (1, 32, 1039, AmbientInitializer),
+                (1, 35, 1183, AmbientImplementation),
+            ],
+            Compile("a4.ts", "declare const x:any = function f(){};"));
+        Assert.Equal(
+            [(1, 29, 1039, AmbientInitializer)],
+            Compile("a5.ts", "declare const x:any = class C {};"));
+    }
+
+    [Fact]
+    public void AmbientStaticBlocksReportFirstStatementWithoutTs1183()
+    {
+        Assert.Empty(
+            Compile(
+                "b1.ts",
+                "declare class C { static {} m(...a: number[],): void; }"));
+        Assert.Equal(
+            [(1, 28, 1036, AmbientStatement)],
+            Compile(
+                "b2.ts",
+                "declare class C { static { 0; } m(...a: number[],): void; }"));
+        Assert.Equal(
+            [
+                (1, 28, 1036, AmbientStatement),
+                (1, 30, 1036, AmbientStatement),
+            ],
+            Compile("b3.ts", "declare class C { static { { 0; 1; } } }"));
+        Assert.Equal(
+            [(1, 23, 1036, AmbientStatement)],
+            Compile("b5.ts", "declare namespace N { 0; 1; }"));
+    }
+
+    [Fact]
+    public void AmbientBodiesStillCheckNestedDeclarationsAndInitializers()
+    {
+        Assert.Equal(
+            [
+                (1, 15, 1039, AmbientInitializer),
+                (1, 35, 1183, AmbientImplementation),
+                (1, 39, 1036, AmbientStatement),
+            ],
+            Compile("b4.ts", "declare const x: any = function() { { 0; 1; } };"));
+        Assert.Equal(
+            [
+                (1, 15, 1039, AmbientInitializer),
+                (1, 34, 1183, AmbientImplementation),
+                (1, 42, 1254, AmbientConstInitializer),
+                (1, 56, 1183, AmbientImplementation),
+            ],
+            Compile(
+                "c1.ts",
+                "declare const x:any = function() { const y = function(){}; };"));
+        Assert.Equal(
+            [
+                (1, 24, 1039, AmbientInitializer),
+                (1, 39, 1183, AmbientImplementation),
+                (1, 46, 1183, AmbientImplementation),
+            ],
+            Compile("c3.ts", "declare const x: any = (a = function(){}) => {};"));
+        Assert.Equal(
+            [(1, 20, 2371, ParameterInitializer)],
+            Compile("c2.ts", "declare function f(x = function(){}): void;"));
+    }
+
+    [Fact]
+    public void DeclarationFilesRequireTopLevelDeclareOrExportModifier()
+    {
+        foreach (var (fileName, source) in new[]
+                 {
+                     ("d1.d.ts", "let x: number;"),
+                     ("d2.d.ts", "const x = 1;"),
+                     ("d3.d.ts", "enum E { A }"),
+                     ("d4.d.ts", "namespace N { interface I {} }"),
+                     ("d9.d.ts", "class C { x: number; }"),
+                     ("d10.d.ts", "function f(): void;"),
+                 })
+        {
+            Assert.Equal(
+                [(1, 1, 1046, MissingTopLevelDeclare)],
+                Compile(fileName, source));
+        }
+
+        Assert.Empty(Compile("d5.d.ts", "interface I {}"));
+        Assert.Empty(Compile("d6.d.ts", "type T = number;"));
+        Assert.Empty(Compile("d7.d.ts", "export declare class C {}"));
+        Assert.Empty(Compile("d8.d.ts", "export default function f(): void;"));
+        Assert.Equal(
+            [(1, 1, 1046, MissingTopLevelDeclare)],
+            Compile("d11.d.ts", "class C {} class D {}"));
+    }
+
+    [Fact]
+    public void RedundantDeclareInAmbientNamespacesReportsTs1038()
+    {
+        Assert.Equal(
+            [(1, 23, 1038, RedundantDeclare)],
+            Compile(
+                "e1.d.ts",
+                "declare namespace N { declare interface I { m(...a: number[],): void; } }"));
+        Assert.Equal(
+            [(1, 22, 1038, RedundantDeclare)],
+            Compile("e2.d.ts", """declare module "p" { declare const x: number; }"""));
+        Assert.Equal(
+            [(1, 22, 1038, RedundantDeclare)],
+            Compile("e3.ts", """declare module "p" { declare const x: number; }"""));
+        Assert.Equal(
+            [(1, 29, 1038, RedundantDeclare)],
+            Compile(
+                "e5.d.ts",
+                """declare module "p" { export declare function f(): void; }"""));
+        Assert.Empty(
+            Compile(
+                "e4.ts",
+                "namespace N { declare interface I { m(...a: number[],): void; } }"));
+    }
+
+    [Fact]
+    public void NonAmbientRestCommaControlsRemainUntouched()
+    {
+        Assert.Equal(
+            [(1, 26, 1013, RestTrailingComma)],
+            Compile("f1.ts", "const f = (...a: number[],) => {};"));
+        Assert.Equal(
+            [(1, 26, 1013, RestTrailingComma)],
+            Compile("f2.ts", "function f(...a: number[],) {}"));
+        Assert.Equal(
+            [(1, 25, 1013, RestTrailingComma)],
+            Compile("f3.ts", "declare function f([...a,]: number[]): void;"));
+        Assert.Empty(
+            Compile(
+                "f4.ts",
+                "declare namespace N { interface I { m(...a: number[],): void; } }"));
+    }
+
+    private static (int Line, int Column, int Code, string Message)[] Compile(
+        string fileName,
+        string source)
+    {
+        var config = JsonSerializer.Serialize(new Dictionary<string, object?>
+        {
+            ["compilerOptions"] = new Dictionary<string, object?>
+            {
+                ["target"] = "es2022",
+                ["strict"] = true,
+                ["noEmit"] = true,
+                ["noErrorTruncation"] = true,
+                ["skipDefaultLibCheck"] = true,
+            },
+            ["files"] = new[] { fileName },
+        });
+        using var project = TemporaryProject.Create(config, (fileName, source));
+        var result = Compiler.CompileProject(ProjectLoader.Load(project.Directory), emit: false);
+        return result.Diagnostics
+            .Where(diagnostic => Path.GetFileName(diagnostic.FilePath) == fileName)
+            .OrderBy(static diagnostic => diagnostic.Span.Start)
+            .ThenBy(static diagnostic => diagnostic.Code)
+            .Select(diagnostic =>
+            {
+                var file = result.Files.First(candidate => candidate.Source.FilePath == diagnostic.FilePath);
+                var position = file.Source.GetLinePosition(diagnostic.Span.Start);
+                return (position.Line + 1, position.Character + 1, diagnostic.Code, diagnostic.Message);
+            })
+            .ToArray();
+    }
+
+    private sealed class TemporaryProject(string directory) : IDisposable
+    {
+        public string Directory { get; } = directory;
+
+        public static TemporaryProject Create(string config, params (string Path, string Content)[] files)
+        {
+            var directory = Path.Combine(
+                Path.GetTempPath(),
+                "typescriptcs-ambient-grammar-residual",
+                Guid.NewGuid().ToString("N"));
+            System.IO.Directory.CreateDirectory(directory);
+            File.WriteAllText(Path.Combine(directory, "tsconfig.json"), config);
+            foreach (var (relativePath, content) in files)
+            {
+                var fullPath = Path.Combine(directory, relativePath);
+                System.IO.Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
+                File.WriteAllText(fullPath, content);
+            }
+
+            return new TemporaryProject(directory);
+        }
+
+        public void Dispose() => System.IO.Directory.Delete(Directory, recursive: true);
+    }
+}
+
