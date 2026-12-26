@@ -123,15 +123,20 @@ remain unavailable, not counted as passes.
   `TemplateLiteralType.cs` (1–1458), TypeResolver tail (16500–16971), 15 Harness/held-out/
   `eng` files (7,916 lines), five Conformance core files (5,029 lines), current `Scanner.cs`
   (2,468), `ModuleResolver.cs` (1,920), `StandardDecorators.cs` (5,062), `Using.cs` (407),
-  `ClassFeatures.cs` (4,048), `Modules.cs` (2,361) and `OptionalChains.cs` (2,265). `Parser.cs`
-  has explicit partial ranges (2,384/8,311 lines); remaining slots continue on ObjectRest,
-  Checker delta and independent verification of new findings.
+  `ClassFeatures.cs` (4,048), `Modules.cs` (2,361), `OptionalChains.cs` (2,265) and the
+  three ObjectRest files (3,761). `Parser.cs` has explicit partial ranges (2,384/8,311); the
+  Checker delta review covered 501 net hunks (+4,915/−651) without claiming full-file
+  coverage. Remaining slots verify new findings and JSX coverage.
 - Independent verifiers confirmed core2 8/8 (2 High), harness/eng 12/12, Conformance 6/6,
-  text/string 5/5 (2 High), standard decorators 6/6 (5 High), and ClassFeatures 3 new High
-  plus one overlap with standard-decorator parameter-list scanning. Pending new reports
-  include ModuleResolver (8 findings) and Modules/OptionalChains (5 findings); the live
-  ledger at 13:05 has 71 entries (18 fixed-pending, 15 confirmed should-fix, 34 pending
-  independent verification, 0 confirmed-blocker).
+  text/string 5/5 (2 High), standard decorators 6/6 (5 High), ClassFeatures 3 new High
+  plus one overlap, ModuleResolver 8/8, Modules/OptionalChains 5/5, emit 13/13,
+  private/static 7/7, checker delta 8/8, residual semantics 5/5, semantic2 11/11 and
+  ObjectRest 7/7; compilation-residual and JSX audits were added as 13:20 work continued
+  (`Jsx.Helpers` 1–751 full, `LogicalAssignments` 1–785 combined full, 2 High findings pending).
+  The live ledger at 13:24 has 75 entries (18 fixed-pending, 26 confirmed should-fix,
+  26 pending independent verification, 1 confirmed-blocker). A separate verifier
+  checked all 10 frozen-AOT conformance summaries and 16 robustness reports: candidate hash,
+  counts, logs and post-AOT timestamps are consistent.
 - Final ledger and matrix counts are in `docs/research/feature-audit-status.md` and
   `artifacts/review-audit/ledger.jsonl`. Coverage remains partial and is not a 100% line-by-line
   claim. Recommendation remains **hold `0.4.0`**; no tag, release, version bump or frozen-input

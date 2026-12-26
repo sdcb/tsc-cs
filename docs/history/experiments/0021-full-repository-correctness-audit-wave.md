@@ -113,17 +113,27 @@ emit and tooling domains, including full current-file reviews of `Checker.Helper
 (13,025 lines), `Symbols.cs` (1,820), `TemplateLiteralType.cs` (1,458), 15 Harness/held-out/
 `eng` files (7,916 lines), five Conformance core files (5,029 lines), current `Scanner.cs`
 (2,468), `ModuleResolver.cs` (1,920), `StandardDecorators.cs` (5,062), `Using.cs` (407),
-`ClassFeatures.cs` (4,048), `Modules.cs` (2,361) and `OptionalChains.cs` (2,265). `Parser.cs`
-has 2,384/8,311 lines explicitly covered (partial). Independent verifiers upgraded the
-new core2 (8/8), harness/eng (12/12), Conformance (6/6), text/string (5/5),
-StandardDecorators (6/6) and ClassFeatures (3 new High plus one cross-report overlap) audits;
-new ModuleResolver and Modules/OptionalChains findings remained pending verification at this
-checkpoint. New report coverage, confirmed residuals and ledger counts are kept live in
+`ClassFeatures.cs` (4,048), `Modules.cs` (2,361), `OptionalChains.cs` (2,265), and the three
+ObjectRest files (3,761). `Parser.cs` has 2,384/8,311 lines explicitly covered (partial);
+the `Checker.cs` delta audit covered all 501 net hunks (+4,915/−651) without claiming the
+whole 29,760-line file. Independent verifiers confirmed the core2 (8/8), harness/eng (12/12),
+Conformance (6/6), text/string (5/5), StandardDecorators (6/6), ClassFeatures (3 new High
+plus one overlap), ModuleResolver (8/8), Modules/OptionalChains (5/5), emit (13/13),
+private/static (7/7), checker delta (8/8, with dedup corrections), residual semantics (5/5),
+semantic2 (11/11), ObjectRest (7/7) and compilation-residual audits. The JSX pass reviewed
+`Jsx.Helpers.cs` 1–751 in full and completed combined current coverage of
+`LogicalAssignments.cs` 1–785, recording two pending High findings. The independent final-AOT artifact check
+verified all 10 conformance summaries and 16 robustness reports bind the frozen AOT. New
+report coverage, confirmed residuals and ledger counts are kept live in
 `docs/research/feature-audit-status.md` and
 `artifacts/review-audit/ledger.jsonl`; the completed legacy repudiation of stale
 confirmed-blocker entries (including AUD-0007/AUD-48) is recorded there rather than claimed
 without a separate verifier. Residual variance soundness gaps V-01–V-09, two contextual
-false positives, the r6 exploratory failures, open should-fix items and incomplete
+false positives, the r6 exploratory failures (0/4 including stack exhaustion and a 90 s
+timeout), one confirmed blocker (AUD-0087), open should-fix items and incomplete
 line-by-line union all remain. **Recommendation: hold `0.4.0` and release/tag activity.**
 No further source edit was made after the frozen AOT and A/B evidence were captured.
+At the 13:24 checkpoint the ledger has 75 unique entries: 18 fixed-pending, 26 confirmed
+should-fix, one confirmed blocker (AUD-0087), 26 pending independent verification, and the
+wave-meta/rejected/accepted bookkeeping rows.
 
