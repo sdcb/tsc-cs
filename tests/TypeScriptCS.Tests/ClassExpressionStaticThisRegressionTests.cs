@@ -104,5 +104,14 @@ public sealed class ClassExpressionStaticThisRegressionTests
             const bad: number = C.label;
             """));
         Assert.Equal(2322, templateDiagnostic.Code);
+
+        var incompatiblePair = TestCompiler.CompileDiagnostics("""
+            const C = class {
+              static get value() { return 1; }
+              static set value(v: string) {}
+            };
+            C.value = 1;
+            """);
+        Assert.Contains(incompatiblePair, static diagnostic => diagnostic.Code == 2540);
     }
 }

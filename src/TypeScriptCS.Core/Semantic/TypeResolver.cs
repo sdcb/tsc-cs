@@ -7981,15 +7981,31 @@ public sealed class TypeResolver
                         : getter.Body is not null
                             ? InferGetterReturnType(getter, environment, properties, [])
                             : PrimitiveType.Any;
-                    var hasStaticSetter = expression.Members
-                        .OfType<SetAccessorDeclarationSyntax>()
-                        .Any(setter => (setter.Modifiers & SyntaxModifiers.Static) != 0 &&
-                                       ResolvePropertyName(setter.Name) == getterName);
+                    var hasCompatibleStaticSetter = false;
+                    foreach (var setter in expression.Members.OfType<SetAccessorDeclarationSyntax>())
+                    {
+                        if ((setter.Modifiers & SyntaxModifiers.Static) == 0 ||
+                            ResolvePropertyName(setter.Name) != getterName ||
+                            setter.Parameters.Count == 0 ||
+                            setter.Parameters[^1].Type is not { } setterTypeSyntax)
+                        {
+                            continue;
+                        }
+
+                        var setterType = ResolveType(setterTypeSyntax, environment);
+                        if (TypeRelations.IsAssignableTo(getterType, setterType) &&
+                            TypeRelations.IsAssignableTo(setterType, getterType))
+                        {
+                            hasCompatibleStaticSetter = true;
+                            break;
+                        }
+                    }
+
                     SetClassExpressionStaticProperty(properties, new TsProperty(
                         getterName,
                         getterType,
                         false,
-                        !hasStaticSetter,
+                        !hasCompatibleStaticSetter,
                         NameSpan: getter.Name.Span,
                         TypeSpan: getter.ReturnType?.Span,
                         Declaration: getter));
