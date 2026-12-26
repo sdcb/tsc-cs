@@ -11,6 +11,30 @@ public sealed partial class Checker
         FlowPath? Path,
         TsType Type);
 
+    private FlowState? _destructuringDefaultFlowSnapshot;
+
+    private TsType CheckDestructuringDefaultExpression(ExpressionSyntax expression)
+    {
+        if (_destructuringDefaultFlowSnapshot is null)
+        {
+            return CheckExpression(expression);
+        }
+
+        // Provenance: pinned typescript-go internal/checker/flow.go getTypeWithDefault.
+        // Default expressions are part of the destructuring RHS and observe the flow state
+        // from before this pattern's target assignments, including earlier targets.
+        var currentFlow = _flow;
+        _flow = _destructuringDefaultFlowSnapshot.Clone();
+        try
+        {
+            return CheckExpression(expression);
+        }
+        finally
+        {
+            _flow = currentFlow;
+        }
+    }
+
     private void ApplyDestructuringAssignmentFlowUpdate(
         FlowState state,
         DestructuringAssignmentFlowUpdate update)
@@ -59,7 +83,17 @@ public sealed partial class Checker
         var rightType = contextualType is null
             ? CheckExpression(assignment.Right)
             : CheckExpressionWithContextPropagated(assignment.Right, contextualType).Type;
-        CheckDestructuringAssignmentPattern(assignment.Left, rightType, assignment.Right);
+        var previousDefaultFlow = _destructuringDefaultFlowSnapshot;
+        _destructuringDefaultFlowSnapshot ??= _flow.Clone();
+        try
+        {
+            CheckDestructuringAssignmentPattern(assignment.Left, rightType, assignment.Right);
+        }
+        finally
+        {
+            _destructuringDefaultFlowSnapshot = previousDefaultFlow;
+        }
+
         return rightType;
     }
 
@@ -179,7 +213,7 @@ public sealed partial class Checker
         List<DestructuringAssignmentFlowUpdate>? flowUpdates,
         bool isObjectRestTarget)
     {
-        var defaultValueType = CheckExpression(right);
+        var defaultValueType = CheckDestructuringDefaultExpression(right);
         var isNestedDefault = patternDepth > 1;
         CheckDestructuringAssignmentPattern(
             left,
@@ -526,7 +560,7 @@ public sealed partial class Checker
                     IReadOnlyList<TsType>? shorthandRelationBranches = null;
                     if (shorthand.Initializer is { } initializer)
                     {
-                        var defaultType = CheckExpression(initializer);
+                        var defaultType = CheckDestructuringDefaultExpression(initializer);
                         var sourceBranchType = RemoveUndefinedFromDestructuringType(shorthandType);
                         shorthandType = CombineDestructuringTypes(
                             sourceBranchType,

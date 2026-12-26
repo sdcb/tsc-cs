@@ -6524,11 +6524,21 @@ public sealed partial class Checker
                 if (forOfTarget is ArrayLiteralExpressionSyntax or ObjectLiteralExpressionSyntax)
                 {
                     var destructuringFlowUpdates = new List<DestructuringAssignmentFlowUpdate>();
-                    CheckDestructuringAssignmentPattern(
-                        forOfTarget,
-                        elementType,
-                        forOfStatement.Expression,
-                        flowUpdates: destructuringFlowUpdates);
+                    var previousDefaultFlow = _destructuringDefaultFlowSnapshot;
+                    _destructuringDefaultFlowSnapshot ??= _flow.Clone();
+                    try
+                    {
+                        CheckDestructuringAssignmentPattern(
+                            forOfTarget,
+                            elementType,
+                            forOfStatement.Expression,
+                            flowUpdates: destructuringFlowUpdates);
+                    }
+                    finally
+                    {
+                        _destructuringDefaultFlowSnapshot = previousDefaultFlow;
+                    }
+
                     if (destructuringFlowUpdates.Count > 0)
                     {
                         resetIterationTarget = state =>

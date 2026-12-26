@@ -334,6 +334,58 @@ public sealed class ForLoopFlowRegressionTests
             StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void DefaultExpressionReferencesEarlierDestructuringTargetUsePrePatternFlow()
+    {
+        var objectLoop = Assert.Single(CompileCheck("""
+            declare let a: number | string;
+            declare let b: number | string;
+            declare const rows: { x?: number; y?: number }[];
+            for ({ x: a = 1, y: b = a } of rows) {
+              a.toFixed();
+              b.toFixed();
+              b = "s";
+            }
+            """));
+        Assert.Equal((6, 5, 2339), (objectLoop.Line, objectLoop.Column, objectLoop.Code));
+        Assert.Contains(
+            "Property 'toFixed' does not exist on type 'string | number'.",
+            objectLoop.Message,
+            StringComparison.Ordinal);
+
+        var arrayLoop = Assert.Single(CompileCheck("""
+            declare let a: number | string;
+            declare let b: number | string;
+            declare const rows: (number | undefined)[][];
+            for ([a = 1, b = a] of rows) {
+              a.toFixed();
+              b.toFixed();
+            }
+            """));
+        Assert.Equal((6, 5, 2339), (arrayLoop.Line, arrayLoop.Column, arrayLoop.Code));
+
+        var oneTime = Assert.Single(CompileCheck("""
+            declare let a: number | string;
+            declare let b: number | string;
+            declare const row: { x?: number; y?: number };
+            ({ x: a = 1, y: b = a } = row);
+            a.toFixed();
+            b.toFixed();
+            """));
+        Assert.Equal((6, 3, 2339), (oneTime.Line, oneTime.Column, oneTime.Code));
+
+        Assert.Empty(CompileCheck("""
+            declare let a: number | string;
+            declare let b: number | string;
+            declare const rows: { x?: number; y?: number }[];
+            for ({ x: a = 1, y: b = 2 } of rows) {
+              a.toFixed();
+              b.toFixed();
+              b = "s";
+            }
+            """));
+    }
+
     private static (int Line, int Column, int Code, string Message)[] CompileCheck(string source) =>
         TestCompiler.CompileDiagnosticsWithPositions(source, sortByFile: false);
 }
