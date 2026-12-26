@@ -265,7 +265,7 @@ public sealed partial class Checker
 
         var staticType = ResolveClassStaticThisType(
             classDeclaration,
-            _resolver.CreateTypeArgumentMap(classDeclaration.TypeParameters));
+            _resolver.CreateTypeArgumentMap(classDeclaration.TypeParameters, CurrentTypeEnvironment));
 
         var previousActiveClassBodyDepth = _activeClassBodyDepth;
         var previousClassBodyCount = _enclosingClassBodies.Count;
@@ -884,12 +884,20 @@ public sealed partial class Checker
                 ScanPrivateIdentifierAssignmentsInStatement(forStatement.Statement, namespacePath, localNames);
                 return;
             case ForInStatementSyntax forInStatement:
-                ScanPrivateIdentifierAssignmentsInExpression(forInStatement.InitializerExpression, localNames);
+                if (forInStatement.InitializerExpression is { } forInTarget)
+                {
+                    ScanPrivateIdentifierAssignmentTarget(forInTarget, localNames);
+                }
+
                 ScanPrivateIdentifierAssignmentsInExpression(forInStatement.Expression, localNames);
                 ScanPrivateIdentifierAssignmentsInStatement(forInStatement.Statement, namespacePath, localNames);
                 return;
             case ForOfStatementSyntax forOfStatement:
-                ScanPrivateIdentifierAssignmentsInExpression(forOfStatement.InitializerExpression, localNames);
+                if (forOfStatement.InitializerExpression is { } forOfTarget)
+                {
+                    ScanPrivateIdentifierAssignmentTarget(forOfTarget, localNames);
+                }
+
                 ScanPrivateIdentifierAssignmentsInExpression(forOfStatement.Expression, localNames);
                 ScanPrivateIdentifierAssignmentsInStatement(forOfStatement.Statement, namespacePath, localNames);
                 return;
@@ -1034,7 +1042,15 @@ public sealed partial class Checker
                     for (var i = objectLiteral.Properties.Count - 1; i >= 0; i--)
                     {
                         var element = objectLiteral.Properties[i];
-                        if (element is PropertyAssignmentSyntax { Name: ComputedPropertyNameSyntax computed })
+                        NameSyntax? memberName = element switch
+                        {
+                            PropertyAssignmentSyntax propertyAssignment => propertyAssignment.Name,
+                            MethodDeclarationSyntax methodDeclaration => methodDeclaration.Name,
+                            GetAccessorDeclarationSyntax getter => getter.Name,
+                            SetAccessorDeclarationSyntax setter => setter.Name,
+                            _ => null,
+                        };
+                        if (memberName is ComputedPropertyNameSyntax computed)
                         {
                             stack.Push((computed.Expression, currentLocalNames));
                         }
@@ -1049,6 +1065,27 @@ public sealed partial class Checker
                                 break;
                             case SpreadAssignmentSyntax spreadAssignment:
                                 stack.Push((spreadAssignment.Expression, currentLocalNames));
+                                break;
+                            case MethodDeclarationSyntax methodDeclaration:
+                                ScanPrivateAccessorOrMethodBody(
+                                    methodDeclaration.Parameters,
+                                    methodDeclaration.Body,
+                                    currentLocalNames,
+                                    stack);
+                                break;
+                            case GetAccessorDeclarationSyntax getter:
+                                ScanPrivateAccessorOrMethodBody(
+                                    getter.Parameters,
+                                    getter.Body,
+                                    currentLocalNames,
+                                    stack);
+                                break;
+                            case SetAccessorDeclarationSyntax setter:
+                                ScanPrivateAccessorOrMethodBody(
+                                    setter.Parameters,
+                                    setter.Body,
+                                    currentLocalNames,
+                                    stack);
                                 break;
                         }
                     }
@@ -1144,6 +1181,32 @@ public sealed partial class Checker
 
                     break;
             }
+        }
+    }
+
+    private void ScanPrivateAccessorOrMethodBody(
+        IReadOnlyList<ParameterSyntax> parameters,
+        BlockSyntax? body,
+        IReadOnlySet<string>? enclosingLocals,
+        Stack<(ExpressionSyntax? Expression, IReadOnlySet<string>? LocalNames)> pending)
+    {
+        var methodLocals = CreatePrivateAccessLocalNames(enclosingLocals, parameters, body);
+        foreach (var parameter in parameters)
+        {
+            if (parameter.Initializer is { } initializer)
+            {
+                pending.Push((initializer, methodLocals));
+            }
+        }
+
+        if (body is null)
+        {
+            return;
+        }
+
+        foreach (var child in body.Statements)
+        {
+            ScanPrivateIdentifierAssignmentsInStatement(child, [], methodLocals);
         }
     }
 
@@ -3297,7 +3360,7 @@ public sealed partial class Checker
                     : null);
             var implementingEnvironment = implementingInstanceType is ObjectType { TypeArguments: { } implementationEnvironment }
                 ? implementationEnvironment
-                : _resolver.CreateTypeArgumentMap(declaration.TypeParameters);
+                : _resolver.CreateTypeArgumentMap(declaration.TypeParameters, CurrentTypeEnvironment);
             CheckClassImplementsInterfaces(declaration, classSymbol, implementingInstanceType, implementingEnvironment);
         }
 
@@ -3313,7 +3376,7 @@ public sealed partial class Checker
 
         CheckStaticFieldInitializerJsx(declaration);
         CheckStaticFieldInitializerPropertyAccesses(declaration);
-        var typeEnvironment = _resolver.CreateTypeArgumentMap(declaration.TypeParameters);
+        var typeEnvironment = _resolver.CreateTypeArgumentMap(declaration.TypeParameters, CurrentTypeEnvironment);
         CheckInstanceFieldInitializerScoping(declaration);
         CheckInstanceFieldInitializerPropertyAccesses(declaration);
 
@@ -3984,7 +4047,7 @@ public sealed partial class Checker
             return;
         }
 
-        var typeEnvironment = _resolver.CreateTypeArgumentMap(declaration.TypeParameters);
+        var typeEnvironment = _resolver.CreateTypeArgumentMap(declaration.TypeParameters, CurrentTypeEnvironment);
         var namespacePath = _classDeclarationNamespacePaths.TryGetValue(declaration, out var recordedPath)
             ? recordedPath
             : [];
@@ -4625,7 +4688,7 @@ public sealed partial class Checker
 
         RegisterClassForUnusedPrivateMemberCheck(expression, inAmbientContext: false);
 
-        var typeEnvironment = _resolver.CreateTypeArgumentMap(expression.TypeParameters);
+        var typeEnvironment = _resolver.CreateTypeArgumentMap(expression.TypeParameters, CurrentTypeEnvironment);
         foreach (var member in expression.Members)
         {
             _classBodiesByMember[member] = expression;
@@ -5278,7 +5341,7 @@ public sealed partial class Checker
         // checkPropertyNotUsedBeforeDeclaration. Static field initializers run in source
         // order during class initialization, so direct `this.member` and `ClassName.member`
         // reads of static fields declared later (or initialized later) are errors.
-        var typeEnvironment = _resolver.CreateTypeArgumentMap(declaration.TypeParameters);
+        var typeEnvironment = _resolver.CreateTypeArgumentMap(declaration.TypeParameters, CurrentTypeEnvironment);
         var namespacePath = _classDeclarationNamespacePaths.TryGetValue(declaration, out var recordedPath)
             ? recordedPath
             : [];
