@@ -13,6 +13,9 @@ public sealed partial class Checker
         new(ReferenceEqualityComparer.Instance);
     private int _deferredDecoratorIdentifierUseDepth;
     private int _nonIifeFunctionDepth;
+    private bool _requiresTypedPropertyDescriptor;
+
+    internal bool RequiresTypedPropertyDescriptor => _requiresTypedPropertyDescriptor;
 
     private enum DecoratorUseContext
     {
@@ -2324,6 +2327,15 @@ public sealed partial class Checker
     {
         if (!TryLookupTypeIncludingGlobals(name, out var symbol))
         {
+            if (string.Equals(name, "TypedPropertyDescriptor", StringComparison.Ordinal))
+            {
+                // Provenance: pinned typescript-go internal/checker/checker.go
+                // newTypedPropertyDescriptorType -> getGlobalTypedPropertyDescriptorType.
+                // Record the lazy global resolution only when a checked legacy member
+                // decorator actually requests the descriptor type.
+                _requiresTypedPropertyDescriptor = true;
+            }
+
             return null;
         }
 

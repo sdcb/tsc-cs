@@ -236,9 +236,10 @@ public sealed partial class Compiler
 
         phaseStarted = Stopwatch.GetTimestamp();
         var hasMissingCoreGlobals = false;
+        HashSet<string>? declaredGlobalTypes = null;
         if (!hasOptionErrors && options.NoLib)
         {
-            var declaredGlobalTypes = graph.Modules
+            declaredGlobalTypes = graph.Modules
                 .Where(static module => !module.Syntax.IsExternalModule)
                 .SelectMany(static module => module.Types.Keys)
                 .ToHashSet(StringComparer.Ordinal);
@@ -263,25 +264,12 @@ public sealed partial class Compiler
                 requiredGlobalTypes.Add("NewableFunction");
             }
 
-            if (options.EffectiveExperimentalDecorators &&
-                HasLegacyDecoratorDescriptorMember(graph.Modules))
-            {
-                // Provenance: pinned checker.go initializeGlobalTypes and
-                // newTypedPropertyDescriptorType resolve TypedPropertyDescriptor for legacy
-                // method/accessor decorators.
-                requiredGlobalTypes.Add("TypedPropertyDescriptor");
-            }
-
             requiredGlobalTypes.Sort(StringComparer.Ordinal);
             foreach (var globalType in requiredGlobalTypes)
             {
                 if (!declaredGlobalTypes.Contains(globalType))
                 {
-                    if (!string.Equals(globalType, "TypedPropertyDescriptor", StringComparison.Ordinal))
-                    {
-                        hasMissingCoreGlobals = true;
-                    }
-
+                    hasMissingCoreGlobals = true;
                     allProjectDiagnostics.Add(new Diagnostic(
                         string.Empty,
                         default,
@@ -307,6 +295,7 @@ public sealed partial class Compiler
             syntaxErrorModules,
             allProjectDiagnostics.Count,
             deferredParseGrammarDiagnostics.Count > 0);
+        var requiresTypedPropertyDescriptor = false;
         foreach (var module in graph.Modules)
         {
             deferredParseGrammarDiagnostics.TryGetValue(module, out var deferredGrammarDiagnostics);
@@ -338,6 +327,8 @@ public sealed partial class Compiler
 
                 completedParallelModule.Diagnostics.SortAndDeduplicate();
 
+                requiresTypedPropertyDescriptor |=
+                    checkerRunsForModule && module.Checker.RequiresTypedPropertyDescriptor;
                 checkedModules.Add(completedParallelModule);
                 continue;
             }
@@ -425,13 +416,15 @@ public sealed partial class Compiler
             }
             else
             {
-                checkedModules.Add(CheckNormalModule(
+                var normalModule = CheckNormalModule(
                     module,
                     project,
                     graph,
                     moduleResolver,
                     externalHelperModuleCache,
-                    checkerRunsForModule ? deferredGrammarDiagnostics : null));
+                    checkerRunsForModule ? deferredGrammarDiagnostics : null);
+                requiresTypedPropertyDescriptor |= module.Checker.RequiresTypedPropertyDescriptor;
+                checkedModules.Add(normalModule);
                 continue;
             }
             if (checkerRunsForModule && deferredGrammarDiagnostics is not null)
@@ -446,6 +439,27 @@ public sealed partial class Compiler
                 reportUnused: false);
             checkedModules.Add((module, semantics, module.Diagnostics));
         }
+
+        if (!hasOptionErrors &&
+            options.NoLib &&
+            options.EffectiveExperimentalDecorators &&
+            !hasMissingCoreGlobals &&
+            requiresTypedPropertyDescriptor &&
+            declaredGlobalTypes is not null &&
+            !declaredGlobalTypes.Contains("TypedPropertyDescriptor"))
+        {
+            // Provenance: pinned typescript-go internal/checker/checker.go
+            // initializeGlobalTypes resolves core globals first, then
+            // newTypedPropertyDescriptorType lazily resolves TypedPropertyDescriptor only
+            // when checking actually reaches a legacy method/accessor decorator.
+            allProjectDiagnostics.Add(new Diagnostic(
+                string.Empty,
+                default,
+                DiagnosticSeverity.Error,
+                2318,
+                DiagnosticMessages.Format(2318, "TypedPropertyDescriptor")));
+        }
+
         var checkModulesElapsed = Stopwatch.GetElapsedTime(phaseStarted);
 
         phaseStarted = Stopwatch.GetTimestamp();
@@ -1091,92 +1105,6 @@ public sealed partial class Compiler
         valueStart = start;
         valueLength = end - start;
         return true;
-    }
-
-    private static bool HasLegacyDecoratorDescriptorMember(IReadOnlyList<SourceModule> modules)
-    {
-        foreach (var module in modules)
-        {
-            if (StatementsContainLegacyDecoratorDescriptorMember(module.Syntax.Statements))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private static bool StatementsContainLegacyDecoratorDescriptorMember(IReadOnlyList<StatementSyntax> statements)
-    {
-        foreach (var statement in statements)
-        {
-            switch (statement)
-            {
-                case ClassDeclarationSyntax declaration:
-                    if (ClassContainsLegacyDecoratorDescriptorMember(declaration))
-                    {
-                        return true;
-                    }
-
-                    break;
-                case ModuleDeclarationSyntax { ModuleBlock: { } block }:
-                    if (StatementsContainLegacyDecoratorDescriptorMember(block.Statements))
-                    {
-                        return true;
-                    }
-
-                    break;
-                case BlockSyntax block:
-                    if (StatementsContainLegacyDecoratorDescriptorMember(block.Statements))
-                    {
-                        return true;
-                    }
-
-                    break;
-                case FunctionDeclarationSyntax { Body: { } body }:
-                    if (StatementsContainLegacyDecoratorDescriptorMember(body.Statements))
-                    {
-                        return true;
-                    }
-
-                    break;
-            }
-        }
-
-        return false;
-    }
-
-    private static bool ClassContainsLegacyDecoratorDescriptorMember(ClassDeclarationSyntax declaration)
-    {
-        foreach (var member in declaration.Members)
-        {
-            if (member.HasDecorators &&
-                member is MethodDeclarationSyntax or GetAccessorDeclarationSyntax or SetAccessorDeclarationSyntax)
-            {
-                return true;
-            }
-
-            switch (member)
-            {
-                case MethodDeclarationSyntax { Body: { } body } when
-                    StatementsContainLegacyDecoratorDescriptorMember(body.Statements):
-                    return true;
-                case ConstructorDeclarationSyntax { Body: { } body } when
-                    StatementsContainLegacyDecoratorDescriptorMember(body.Statements):
-                    return true;
-                case GetAccessorDeclarationSyntax { Body: { } body } when
-                    StatementsContainLegacyDecoratorDescriptorMember(body.Statements):
-                    return true;
-                case SetAccessorDeclarationSyntax { Body: { } body } when
-                    StatementsContainLegacyDecoratorDescriptorMember(body.Statements):
-                    return true;
-                case ClassStaticBlockDeclarationSyntax { Body: { } body } when
-                    StatementsContainLegacyDecoratorDescriptorMember(body.Statements):
-                    return true;
-            }
-        }
-
-        return false;
     }
 
     private static (
