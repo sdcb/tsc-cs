@@ -37,6 +37,9 @@ archives, executables and the .NET tool command to `tscs` while keeping the pack
 unchanged.
 The public `v0.3.1` release packages the wave 0018 performance snapshot (`73f5ca6`) and keeps
 the `tscs` naming and package IDs unchanged.
+The public `v0.4.0` pre-release milestone packages the audit wave snapshot (`a7508c5`), adds
+the six P0 LINQPad samples and package checks, and explicitly records the remaining blockers,
+partial audit coverage and declarations/huge-file performance hold in its release notes.
 
 ## Experiment records (chronological)
 
@@ -62,7 +65,7 @@ the `tscs` naming and package IDs unchanged.
 | 0018 | [Experiment 0018: tscs structural performance sprint](experiments/0018-tscs-structural-performance-sprint.md) | 2026-12-25 | Historical | 2,122 tests; frozen gates unchanged and passing; quiet 3800X A/B `0.669× / 0.610× / 0.577×` vs `v0.3.0` (medium/declarations/huge-file); final vs Go `0.936× / 0.749× / 0.643× / 0.344×`; four-tool run PASS, 252 samples |
 | 0019 | [Experiment 0019: tscs correctness-first wave](experiments/0019-tscs-correctness-wave.md) | 2026-12-25 | Historical | 63 commits after `v0.3.1`; 2,413 tests; curated 179/27/3 PASS; held-out v1–v8 0 candidate mismatches; robustness 432/432; VSCode subset 5/5; core real-project checks green; r6 Vue/Hono residual recorded |
 | 0020 | [Experiment 0020: incremental, watch, and LSP bootstrap design](experiments/0020-tscs-incremental-watch-lsp.md) | 2026-12-25 | Design only | Syntax-tree reuse boundary, invalidation model, LSP diagnostics loop, differential validation, and kill criteria; no incremental/LSP code merged |
-| 0021 | [Experiment 0021: full-repository correctness audit wave](experiments/0021-full-repository-correctness-audit-wave.md) | 2026-12-25/26 | **Latest** — final freeze verified; release held | Final AOT `a7508c5` (SHA-256 `9C771191…943B`): xUnit 2,902/2,902, curated 179/27/3 PASS, held-out v1–v9 574/39/127 with 0 candidate mismatches, robustness 432/432, VSCode 5/5, real projects 4/4; 3800X declarations 1.049×/1.039×, huge-file 1.041×/1.049×; 167-entry ledger, open blockers and partial coverage keep `0.4.0` held |
+| 0021 | [Experiment 0021: full-repository correctness audit wave](experiments/0021-full-repository-correctness-audit-wave.md) | 2026-12-25/26 | **Latest** — final freeze verified; `v0.4.0` published as a preview milestone | Final AOT `a7508c5` (SHA-256 `9C771191…943B`): xUnit 2,902/2,902, curated 179/27/3 PASS, held-out v1–v9 574/39/127 with 0 candidate mismatches, robustness 432/432, VSCode 5/5, real projects 4/4; 3800X declarations 1.049×/1.039×, huge-file 1.041×/1.049×; 167-entry ledger, open blockers, partial coverage and performance hold documented in `v0.4.0` preview notes |
 
 ## Wave logs
 

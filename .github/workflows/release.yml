@@ -332,7 +332,8 @@ jobs:
           EOF
           fi
           extra=()
-          if [[ "$TAG" == *-* ]]; then extra+=(--prerelease); fi
+          # 0.x is the preview channel: keep the SemVer tag (for example v0.4.0) but mark it pre-release on GitHub.
+          if [[ "$TAG" == *-* || "$VERSION" == 0.* ]]; then extra+=(--prerelease); fi
           gh release create "$TAG" release-assets/* \
             --repo "$GH_REPO" \
             --title "tscs $TAG" \

@@ -1,10 +1,10 @@
 # Project state
 
-Updated: 2026-12-25
+Updated: 2026-12-26
 
 ## Phase
 
-Open-source preview (`v0.3.1`) of tsc# (`tscs`), an independent C#/.NET implementation of the
+Open-source preview (`v0.4.0`) of tsc# (`tscs`), an independent C#/.NET implementation of the
 TypeScript compiler. The project compares behavior against one pinned Go oracle and explores the
 practical .NET Native AOT performance frontier. No numeric parity target and no upstream-tracking
 commitment.
@@ -31,7 +31,9 @@ commitment.
   and V3 source-map emit
 - `tscs` CLI (renamed from historical `tsc-cs` in v0.3.0), Native AOT publish,
   and `Sdcb.TypeScriptCS.Core` / `Sdcb.TypeScriptCS.Cli`
-  packages attached to tag-driven GitHub Releases
+  packages attached to tag-driven GitHub Releases and mirrored to the internal ProGet test feed
+- six runnable LINQPad 9 program queries packed under `linqpad-samples/` in Core with the
+  `linqpad-samples` NuGet tag and verified against a .NET 11 query host
 - Native AOT performance sprint: contextual object-literal certificate reuse, parallel
   checking of eligible isolated modules, certified literal object declaration fast paths,
   a bounded pure inline-object type shape cache, parser/scanner and JavaScript emit hot
@@ -47,30 +49,26 @@ commitment.
 - deterministic robustness harness covering malformed UTF-8, deep nesting, long tokens,
   diagnostic storms, large inputs, module graphs and seed-driven token soup
 
-## Clean acceptance snapshot (`v0.3.1`, 2026-12-25)
+## Frozen evidence snapshot (`v0.4.0` preview, 2026-12-26)
 
-- compiler snapshot: `73f5ca6` (packaged with version metadata `0.3.1`); clean detached checkout
-  at `73f5ca6` rebuilt and passed the full test suite, curated gate and held-out reproduction
-- xUnit tests at `v0.3.1` release prep: **2,122 passed / 0 failed / 0 skipped**
-- curated gate (209 configurations): 179 passed / 27 retained oracle-baseline failed / 3 skipped;
-  0 candidate-vs-oracle failures, 0 regressions, 0 new skips
-- frozen held-out samples v1-v8 (635 configurations): 522 executed configurations — 484 passed /
-  38 retained oracle-baseline failed / 113 skipped; 0 candidate-vs-oracle failures (also verified
-  from a clean-built AOT binary)
-- frozen real projects: 16/16 projects pass check with zero missing/extra diagnostics; 1,242
-  emitted files are byte-identical across 15 applicable projects (type-fest is declaration-only)
-- robustness full corpus: 432/432 cases across 16 seeds; 864/864 normal exits, 0 timeouts, 0
-  abnormal exits
-- Native AOT `win-x64` release-prep binary: 14,706,688 bytes (14.03 MiB) vs Go oracle 29,468,672
-  bytes (28.10 MiB); `--version` reports `Version 0.3.1`
-- output-gated benchmark on quiet 3800X (Ryzen 9 5950X, 7 warmups + 21 samples): `version`
-  0.936×, `medium` 0.749×, `declarations` 0.643×, `huge-file` 0.344× vs Go; lower peak RSS on
-  all four workloads
-- against `v0.3.0` on the same 3800X host (15-sample swapped A/B): `medium` 0.669× / 0.673×,
-  `declarations` 0.610× / 0.590×, `huge-file` 0.577× / 0.588×; RSS down on all workloads
-- four-tool benchmark gate (tsgo, tsc-rs 0.9.0, tsrs 7.1.0): PASS, 252 measured samples, 12
-  capability probes, 3 explicit N/A modes, 0 output-gate failures; `tsc-rs --fast` still leads
-  medium/declarations and `tsc-rs` leads `huge-file`, while tscs leads Go on all four workloads
+- compiler source freeze: `a7508c5`; release preparation adds version metadata `0.4.0`, docs,
+  LINQPad samples and packaging checks; GitHub marks the `v0.4.0` release as a pre-release
+- xUnit tests at the frozen anchor: **2,902 passed / 0 failed / 0 skipped**
+- curated gate (209 configurations): 179 passed / 27 retained oracle-baseline discrepancies /
+  3 skipped; 0 candidate-vs-oracle failures, 0 regressions
+- frozen held-out v1-v9: 574 passed / 39 retained oracle-baseline discrepancies / 127 skipped;
+  0 candidate-vs-oracle mismatches
+- VSCode subset: 5/5 raw exact; real projects `20261223`: 4/4 PASS (raw exact 1/4,
+  CRLF-only differences otherwise; LF-normalized 4/4 exact); zod: 8.34-8.96 s, 590.54-590.89 MiB,
+  exact two `TS2339` diagnostics
+- robustness: 432/432 cases across 16 seeds; 864/864 normal exits, 0 timeouts or abnormal exits
+- frozen Native AOT `win-x64` binary: 16,638,976 bytes, SHA-256
+  `9C771191DFE37E6338AB08090D725FD25D936755FC35C8BBF69CEADEC854943B`
+- detached 3800X bidirectional A/B vs `74cf97b`: forward/folded ratios `version` 1.004x/1.011x,
+  `medium` 1.013x/0.990x, `declarations` 1.049x/1.039x, `huge-file` 1.041x/1.049x; output
+  fingerprints matched and the declarations/huge-file performance hold remains
+- formal frozen-AOT reruns for real-project batches r3-r6 remain outstanding; r6 exploratory is
+  0/4; audit ledger has 3 confirmed blockers, 114 confirmed should-fix entries and partial coverage
 
 Correctness, real-project coverage, performance and robustness work continues on `main` after this
 snapshot. See [`docs/history/index.md`](docs/history/index.md) for the chronological history and
@@ -80,11 +78,9 @@ document map, and `docs/` for architecture notes and experiment records.
 
 Still an early preview rather than a complete `tsc` replacement: no watch/incremental/build mode,
 no language-service/LSP features, no full compiler-API compatibility, and the public NuGet API is
-unstable. Frozen curated, held-out v1-v8 and real-project gates are candidate-clean, but an
-unfrozen exploratory held-out re-sample still found 25 candidate diagnostic mismatches in 91
-executed configurations; the full 12,444-case official corpus is not exhausted. On the synthetic
-output-gated snapshot, tscs leads Go on all four workloads and is in Rust's default performance
-tier on `medium`/`declarations`, but `tsc-rs --fast` still leads `medium`/`declarations` and
-`tsc-rs` leads `huge-file`. These are not full-compiler claims. See
-[`docs/research/remaining-gaps-20261225.md`](docs/research/remaining-gaps-20261225.md) for the
-next-wave backlog.
+unstable. Audit coverage is partial, the 167-entry ledger has 3 confirmed blockers and 114
+confirmed should-fix entries, formal r3-r6 real-project reruns remain outstanding, and the r6
+exploratory batch is 0/4. The `declarations` and `huge-file` workloads remain about 4-5% slower
+than `74cf97b`, so the performance hold stays open and `v0.4.0` is a preview milestone rather
+than a parity claim. See [`docs/research/feature-audit-status.md`](docs/research/feature-audit-status.md)
+for the current audit state and next-wave backlog.

@@ -1,6 +1,6 @@
 <img src="https://raw.githubusercontent.com/sdcb/tscs/main/assets/icon-512.png" width="64" align="right" alt="tsc# icon">
 
-# tsc# [![CI](https://github.com/sdcb/tscs/actions/workflows/ci.yml/badge.svg)](https://github.com/sdcb/tscs/actions/workflows/ci.yml) [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE) [![.NET 11](https://img.shields.io/badge/.NET-11-512BD4.svg)](global.json) [![Status: v0.3.1 preview](https://img.shields.io/badge/status-v0.3.1%20preview-orange.svg)](https://github.com/sdcb/tscs/releases)
+# tsc# [![CI](https://github.com/sdcb/tscs/actions/workflows/ci.yml/badge.svg)](https://github.com/sdcb/tscs/actions/workflows/ci.yml) [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE) [![.NET 11](https://img.shields.io/badge/.NET-11-512BD4.svg)](global.json) [![Status: v0.4.0 preview](https://img.shields.io/badge/status-v0.4.0%20preview-orange.svg)](https://github.com/sdcb/tscs/releases)
 
 An independent TypeScript compiler written in C# on .NET, published as Native AOT executables.
 
@@ -10,7 +10,7 @@ tsc# (`tscs`) is a from-scratch C# implementation of the TypeScript compiler tar
 .NET 11. It aims to behave like the pinned `microsoft/typescript-go` compiler while exploring how
 close a .NET Native AOT implementation can get to the practical compiler performance frontier.
 
-The project is **early-stage (v0.3.1 preview)**. It is useful today for experimenting with a
+The project is **early-stage (v0.4.0 preview)**. It is useful today for experimenting with a
 native .NET TypeScript compiler, running its parser/checker/emitter, and reproducing its
 differential verification workflow. It is not yet a drop-in replacement for `tsc`.
 
@@ -42,59 +42,49 @@ Correctness is measured against a **pinned oracle**, not against evolving upstre
 - TypeScript submodule commit `5848bc5157b22ff7f4e3369f4645a514a433b15f`
 - Frozen manifests, baselines and expected outputs are never relaxed to make a change pass.
 
-Snapshot from the clean acceptance run at compiler commit [`73f5ca6`](https://github.com/sdcb/tscs/commit/73f5ca6),
-packaged as `v0.3.1` (2026-12-25). The test suite and coverage continue to grow on `main`;
-run the commands below for the current state.
+Snapshot from the final frozen evidence run at compiler source anchor
+[`a7508c5`](https://github.com/sdcb/tscs/commit/a7508c5), packaged as `v0.4.0` preview
+(2026-12-26). Release preparation after that anchor changes version metadata, documentation,
+LINQPad samples and packaging checks; it does not claim a new compiler-parity level.
 
 | Gate | Result |
 | --- | --- |
-| Unit tests (`dotnet test TypeScriptCS.slnx -c Release`) | **2,122 passed / 0 failed / 0 skipped** |
+| Unit tests at frozen anchor (`dotnet test TypeScriptCS.slnx -c Release`) | **2,902 passed / 0 failed / 0 skipped** |
 | Curated conformance gate (209 configurations) | 179 passed / 27 retained oracle-baseline failures / 3 skipped; **0 candidate-vs-oracle failures**, 0 new skips, 0 regressions |
-| Frozen held-out samples v1–v8 (635 configurations) | 522 executed configurations: 484 passed / 38 retained oracle-baseline failures / 113 skipped; **all 522 executed configurations candidate-clean** |
-| Real project checks | **16/16** frozen projects match the oracle with zero missing/extra diagnostics |
-| Real project emit parity | **1,242** byte-identical artifacts across 15 applicable frozen project batches (type-fest is declaration-only) |
+| Frozen held-out samples v1–v9 | 574 passed / 39 retained oracle-baseline failures / 127 skipped; **0 candidate-vs-oracle mismatches** |
+| VSCode subset | **5/5 raw exact** |
+| Real project checks (`20261223`) | **4/4 PASS**; raw exact 1/4, remaining differences CRLF-only (LF-normalized 4/4 exact) |
 | Robustness full corpus | **432/432** cases across 16 seeds; 864/864 normal exits, 0 timeouts, 0 abnormal exits |
-| Native AOT binary | **14,706,688 bytes (14.03 MiB)** vs Go oracle 29,468,672 bytes (28.10 MiB) |
+| Frozen Native AOT binary | **16,638,976 bytes** vs Go oracle 29,468,672 bytes (28.10 MiB) |
 
-The Native AOT binary passed the final differential gates; the framework-dependent CLI is also
-exercised by the paired benchmark output gate and release package smoke tests. The 27 curated
-failures and 38 held-out failures are retained historical baseline differences in the oracle's
-fixture data, not candidate regressions; they remain visible instead of being silenced.
+Formal frozen-AOT reruns for real-project batches r3-r6 remain outstanding; the r6 exploratory
+batch is 0/4. The 167-entry audit ledger records 3 `confirmed-blocker` and 114
+`confirmed-should-fix` entries with **partial** audit coverage, so `v0.4.0` is a preview
+milestone rather than a complete-parity claim. The 27 curated and 39 held-out failures are
+retained oracle-baseline differences, not candidate regressions.
 
 ## Performance snapshot
 
-Measured at compiler commit [`73f5ca6`](https://github.com/sdcb/tscs/commit/73f5ca6) on a quiet
-Windows Server 2025 x64 host (3800X; actual AMD Ryzen 9 5950X, 16C/32T, fixed 3401 MHz), comparing
-the Native AOT `win-x64` build with the pinned Go `tsgo` executable. Seven warmups + twenty-one
-samples; every sample is gated on byte-identical output and work metrics.
+The `v0.3.1` absolute Go comparison is retained as historical data in
+[Experiment 0018](docs/history/experiments/0018-tscs-structural-performance-sprint.md). On the
+quiet 3800X host, the frozen `v0.4.0` candidate was checked with a detached bidirectional A/B
+against `74cf97b` (7 warmups / 15 samples per direction; all four output fingerprints matched):
 
-| Workload | Go `tsgo` | tsc# (Native AOT) | Ratio (C# / Go) |
+| Workload | Forward ratio | Reverse-folded ratio | Bidirectional geometric mean |
 | --- | ---: | ---: | ---: |
-| `version` | 15.08 ms | 14.12 ms | 0.94× (faster) |
-| `medium` | 86.49 ms | 64.77 ms | 0.75× (faster) |
-| `declarations` | 69.50 ms | 44.67 ms | 0.64× (faster) |
-| `huge-file` | 452.20 ms | 155.55 ms | 0.34× (faster) |
+| `version` | 1.004× | 1.011× | 1.007× |
+| `medium` | 1.013× | 0.990× | 1.001× |
+| `declarations` | 1.049× | 1.039× | 1.044× (+4.38%) |
+| `huge-file` | 1.041× | 1.049× | 1.045× (+4.48%) |
 
-Medium paired noise-control p95 was 10.1% (median 4.2%). Peak RSS was lower than the Go oracle on
-all four workloads: `version` 7.8 vs 11.0 MiB, `medium` 26.6 vs 60.1 MiB, `declarations` 24.5 vs
-55.1 MiB, and `huge-file` 72.8 vs 161.6 MiB. Against `v0.3.0` on the same 3800X host, swapped-order
-A/B measured the final snapshot at **0.669× / 0.610× / 0.577×** wall time for `medium` /
-`declarations` / `huge-file` (roughly 33% / 39–41% / 41–42% lower), with RSS also down.
-
-A reproducible four-tool benchmark (tsgo, tsc-rs 0.9.0 and tsrs 7.1.0) passed 252 measured samples
-with all supported output gates passing (quiet-control noise p95: 6.98% / 1.83% / 2.47% on
-medium / declarations / huge-file). tscs leads Go on all four gated workloads and is competitive
-with Rust default modes on `medium` and `declarations`; `tsc-rs --fast` still leads medium and
-declarations (about 23% and 8%), and `tsc-rs` leads `huge-file` by about 27–32%. These are
-synthetic, output-gated workloads — not a general claim about compiler performance. Full mode
-tables and rejected experiments are in
-[Experiment 0018](docs/history/experiments/0018-tscs-structural-performance-sprint.md).
+`declarations` and `huge-file` remain visibly slower relative to that baseline, so the
+performance hold stays in place and this preview makes no speedup claim.
 
 ## Branding and legacy names
 
 The project brand is **tsc#** (repository and technical slug: **tscs**). Starting with `v0.3.0`,
 release archives, executables and the `.NET tool` command use `tscs` (`tscs.exe` on Windows,
-`tscs` elsewhere; archive prefix `tscs-`). The `v0.3.1` release keeps the same names and package
+`tscs` elsewhere; archive prefix `tscs-`). The `v0.4.0` preview release keeps the same names and package
 IDs: `Sdcb.TypeScriptCS.Core` and `Sdcb.TypeScriptCS.Cli`. The historical `v0.2.0` release retains
 the `tsc-cs` names.
 
@@ -106,9 +96,9 @@ Download the archive for your platform from [Releases](https://github.com/sdcb/t
 
 | Platform | Asset |
 | --- | --- |
-| Windows x64 / x86 / Arm64 | `tscs-0.3.1-win-x64.zip`, `tscs-0.3.1-win-x86.zip`, `tscs-0.3.1-win-arm64.zip` |
-| Linux x64 / Arm64 | `tscs-0.3.1-linux-x64.zip`, `tscs-0.3.1-linux-arm64.zip` |
-| macOS x64 / Apple silicon | `tscs-0.3.1-osx-x64.zip`, `tscs-0.3.1-osx-arm64.zip` |
+| Windows x64 / x86 / Arm64 | `tscs-0.4.0-win-x64.zip`, `tscs-0.4.0-win-x86.zip`, `tscs-0.4.0-win-arm64.zip` |
+| Linux x64 / Arm64 | `tscs-0.4.0-linux-x64.zip`, `tscs-0.4.0-linux-arm64.zip` |
+| macOS x64 / Apple silicon | `tscs-0.4.0-osx-x64.zip`, `tscs-0.4.0-osx-arm64.zip` |
 
 Each archive extracts to a versioned folder containing the executable (`tscs.exe` on Windows,
 `tscs` elsewhere), `LICENSE`, `THIRD_PARTY_NOTICES.md`, and a short `README.txt`. Verify downloads
@@ -130,11 +120,11 @@ folder and use it as a package source:
 
 ```bash
 # CLI as a local .NET tool
-dotnet tool install --tool-path ./tools --add-source ./packages Sdcb.TypeScriptCS.Cli --version 0.3.1
+dotnet tool install --tool-path ./tools --add-source ./packages Sdcb.TypeScriptCS.Cli --version 0.4.0
 ./tools/tscs --version
 
 # Compiler core library (parser/AST, checker, emitters)
-dotnet add package Sdcb.TypeScriptCS.Core --source ./packages --version 0.3.1
+dotnet add package Sdcb.TypeScriptCS.Core --source ./packages --version 0.4.0
 ```
 
 The `.NET tool` package and `Sdcb.TypeScriptCS.Core` target `net11.0` and require the .NET 11
@@ -145,10 +135,11 @@ runtime. The NuGet API surface is a preview and may change between releases.
 `Sdcb.TypeScriptCS.Core` ships runnable LINQPad 9 C# program queries in the package root under
 `linqpad-samples/` (source: [`src/TypeScriptCS.Core/linqpad-samples`](src/TypeScriptCS.Core/linqpad-samples)).
 The package carries the `linqpad-samples` NuGet tag, so free LINQPad editions can list them in the
-NuGet package's Samples tree when the package is available from a configured NuGet source. Until
-the package is published to nuget.org, add the folder containing the downloaded `.nupkg` as a local
-NuGet source in LINQPad, and run it under a .NET 11 runtime (for example, `lprun9 -fx=11.0`). The
-queries set `Prerelease="true"` so they resolve preview packages as well as later stable releases.
+NuGet package's Samples tree when the package is available from a configured NuGet source. If it
+is not already available from your configured sources, add the folder containing the downloaded
+`.nupkg` as a local NuGet source in LINQPad, and run it under a .NET 11 runtime (for example,
+`lprun9 -fx=11.0`). The queries set `Prerelease="true"` so they resolve preview packages as well
+as later stable releases.
 
 - `quick-start.linq` — create, load, check and emit a minimal two-file TypeScript project.
 - `parse-and-diagnostics.linq` — inspect a syntax tree and parser diagnostic ranges in memory.
@@ -214,19 +205,17 @@ upstream.lock.json           Pinned upstream and oracle versions
 
 - This is an early preview, not a complete replacement for `tsc`: watch mode, incremental/build
   mode, language-service/LSP features and full compiler-API compatibility are not implemented.
-- Conformance coverage is still expanding. The frozen curated set, pre-registered held-out
-  v1-v8 and 16 real projects are candidate-clean at `v0.3.1`, but an unfrozen exploratory
-  re-sample still found 25 candidate diagnostic mismatches in 91 executed configurations, and
-  the full official 12,444-case corpus is not exhausted. See
-  [`remaining-gaps-20261225.md`](docs/research/remaining-gaps-20261225.md).
+- Audit coverage is partial: the 167-entry ledger has 3 confirmed blockers and 114 confirmed
+  should-fix entries, the full official 12,444-case corpus is not exhausted, formal r3-r6
+  real-project reruns are still required, and the r6 exploratory batch is 0/4. See
+  [`feature-audit-status.md`](docs/research/feature-audit-status.md).
 - Emit is tested on frozen real projects, but broad ecosystem compatibility is not yet proven.
-- On the synthetic benchmark snapshot, tscs leads the Go oracle on all four gated workloads and is
-  competitive with Rust default modes on `medium` and `declarations`; `tsc-rs --fast` still leads
-  medium/declarations, and `tsc-rs` leads `huge-file` by about 27–32%. These output-gated workloads
-  are not a general compiler claim.
+- The `v0.4.0` frozen candidate remains about 4-5% slower than `74cf97b` on `declarations` and
+  `huge-file`; the performance hold remains open, and synthetic workload results are not general
+  compiler claims.
 - The compiler tracks its pinned upstream snapshot, not the latest TypeScript nightly features.
-- NuGet packages are preview releases distributed as GitHub Release assets; their public API is
-  not yet stable.
+- NuGet packages are preview releases distributed as GitHub Release assets and mirrored to the
+  project's internal ProGet test feed, not nuget.org; their public API is not yet stable.
 
 ## Contributing and security
 

@@ -318,3 +318,12 @@ Dalton completed full `DeferredTypes.cs` (1–4024) and `TypeMapper.cs` (1–770
 declarations/huge-file performance gap keep **0.4.0 held** with no release, tag, version,
 frozen-input, workflow or public-release-asset change.
 
+### Post-audit release disposition — 2026-12-26
+
+The maintainer selected `v0.4.0` as an explicit **pre-release milestone on the 0.x preview line**
+(GitHub `--prerelease`, tag and version remain `0.4.0`). The release notes record the 3 confirmed
+blockers, 114 confirmed should-fix entries, partial audit coverage, outstanding r3-r6 formal
+reruns, r6 exploratory 0/4 results and the declarations/huge-file 4-5% performance hold. The
+release adds version metadata, the six P0 LINQPad samples, packaging checks and documentation;
+it does not claim that the audit gap or performance hold has been closed.
+

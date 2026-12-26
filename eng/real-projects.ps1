@@ -27,7 +27,7 @@ $frozenRoot = Join-Path $repoRoot "benchmarks\real-projects\$Batch"
 $manifestPath = Join-Path $frozenRoot 'manifest.json'
 $projectArtifactsRoot = Join-Path $repoRoot 'artifacts\real-projects'
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-$expectedCandidateVersion = 'Version 0.3.1'
+$expectedCandidateVersion = 'Version 0.4.0'
 
 function Get-FileSha256([string]$Path) {
     return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToUpperInvariant()
