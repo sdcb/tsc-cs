@@ -270,8 +270,11 @@ remain unavailable, not counted as passes.
   on 236 fixtures / 554 frozen-tool calls + 82 Node checks (165/236 diagnostics exact; 24/41
   emit exact; 71 diagnostic and 17 emit differences, including 15 rest-parameter outer-comma
   TS1013 misses, recovery TS1180/1181 vs TS1003 cascades, and array elision false TS2451), so
-  full binding/rest/recovery/emit parity is **not** claimed; a parent-diff triage verifier is
-  running to separate pre-existing residuals from any a7508c5 regression. Parfit independently confirmed the two automatic
+  full binding/rest/recovery/emit parity is **not** claimed. McClintock's three-way parent diff
+  (`bdae2db`) found 114 diagnostic and 5 emit improvements with **0 strict regressions**, all
+  71 diagnostic and 17 emit gaps pre-existing; 4 missing-colon nested-name cases add recovery
+  cascades over parent but were already oracle mismatches, so `a7508c5` is retained. Parfit
+  independently confirmed the two automatic
   `types` exports defects plus the adjacent explicit-`null` sentinel defect. Laplace's PRS-03
   constructor-recovery prototype remains unmerged in its detached worktree (targeted matrix
   12/13, 33/33 boundaries, fork xUnit 2901) and is retained for the next wave.
@@ -281,8 +284,8 @@ remain unavailable, not counted as passes.
   after downgrading MID-1346-09 to Medium to avoid double-counting MID-1346-01); Mencius
   completed `Checker.Helpers.cs` (7 executable candidates, 4 High/3 Medium), and Halley
   independently confirmed all 7 (54 fixtures / 60 inputs / 218 calls, 0 overlap/timeout/hash
-  drift). Dalton completed full `DeferredTypes.cs` (1–4024) and `TypeMapper.cs` (1–770) audit with 5 executable High candidates pending Pasteur's independent replay. Ledger: **132 entries** — 2 `confirmed-blocker`, 67
-  `confirmed-should-fix`, 25 `pending-independent-verification`, 31 `rejected-resolved`,
+  drift). Dalton completed full `DeferredTypes.cs` (1–4024) and `TypeMapper.cs` (1–770) audit with 5 executable High candidates pending Pasteur's independent replay; Bohr completed `Checker.Flow.cs:1–5000` with 8 executable candidates (4 High/4 Medium) pending Peirce and left `5001–10056` explicit as unfinished; Beauvoir completed full `ModuleBinder.StrictMode.cs` / `ModuleBinder.Diagnostics.cs` with 6 candidates (4 Medium/2 Low) pending Huygens; Kirk localized AUD-0138 residuals without a new owner. Ledger: **146 entries** — 2 `confirmed-blocker`, 67
+  `confirmed-should-fix`, 44 `pending-independent-verification`, 31 `rejected-resolved`,
   1 `active`, 1 `accepted-gap`.
   Coverage remains **partial**; no complete line-by-line claim is made. **Recommendation:
   hold `0.4.0`**, with no release, tag, version bump, frozen-input, workflow, public-release

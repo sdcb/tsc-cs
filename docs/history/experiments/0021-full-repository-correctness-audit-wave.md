@@ -297,8 +297,10 @@ fixtures, 554 frozen-tool calls + 82 Node checks; 165/236 diagnostics exact, 24/
 71 diagnostic and 17 emit differences, including 15 non-ambient rest-parameter outer-comma
 TS1013 misses and 14 invalid sources flipped from Node-rejected to candidate Node-accepted).
 This does not contradict Boyle's scoped approval of the 16 core CR2-06 fixtures, but it rules
-out a full-parity claim; a parent-diff triage verifier is separating pre-existing gaps from
-any regression. Parfit independently confirmed two
+out a full-parity claim. McClintock's three-way parent diff (`bdae2db`) found 114 diagnostic
+and 5 emit improvements with **0 strict regressions**; all 71 diagnostic and 17 emit gaps are
+pre-existing, while 4 missing-colon nested-name cases add recovery cascades over parent but
+were already oracle mismatches. `a7508c5` is retained. Parfit independently confirmed two
 automatic-`types` exports defects (prefix keys, extensionless exports targets) plus an adjacent
 explicit-`null` sentinel defect. Laplace's PRS-03 constructor-recovery prototype was not merged
 into the final freeze. Socrates (`Checker.Classes.cs:1000-8500`, 9 candidates) was independently
@@ -307,8 +309,8 @@ confirmed 9/9 by Arendt (27 fixtures / 54 serial calls, 0 overlap/timeout/hash d
 MID-1346-01); Mencius (`Checker.Helpers.cs`, 7 candidates) was independently confirmed 7/7 by
 Halley (54 fixtures / 60 inputs / 218 calls, 0 overlap/timeout/hash drift; 4 High, 3 Medium).
 
-Dalton completed full `DeferredTypes.cs` (1–4024) and `TypeMapper.cs` (1–770) audit with 5 High candidates pending Pasteur. Ledger at this checkpoint: **132 entries** — 2 `confirmed-blocker`, 67
-`confirmed-should-fix`, 25 `pending-independent-verification`, 31 `rejected-resolved`, 1
+Dalton completed full `DeferredTypes.cs` (1–4024) and `TypeMapper.cs` (1–770) audit with 5 High candidates pending Pasteur; Bohr completed `Checker.Flow.cs:1–5000` with 8 candidates (4 High/4 Medium) pending Peirce and left `5001–10056` unfinished; Beauvoir completed full `ModuleBinder.StrictMode.cs` / `Diagnostics.cs` with 6 candidates (4 Medium/2 Low) pending Huygens; Kirk localized AUD-0138 residuals with no new owner. Ledger at this checkpoint: **146 entries** — 2 `confirmed-blocker`, 67
+`confirmed-should-fix`, 44 `pending-independent-verification`, 31 `rejected-resolved`, 1
 `active`, 1 `accepted-gap`. Coverage remains partial; open correctness residuals plus the
 declarations/huge-file performance gap keep **0.4.0 held** with no release, tag, version,
 frozen-input, workflow or public-release-asset change.
