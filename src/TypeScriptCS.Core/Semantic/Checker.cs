@@ -5738,7 +5738,10 @@ public sealed partial class Checker
         return probeEntry;
     }
 
-    private FlowState ComputeBodyLoopEntry(FlowState entryState, StatementSyntax body)
+    private FlowState ComputeBodyLoopEntry(
+        FlowState entryState,
+        StatementSyntax body,
+        Action<FlowState>? resetIterationTarget = null)
     {
         var probeEntry = entryState.Clone();
         var savedFlow = _flow;
@@ -5750,6 +5753,7 @@ public sealed partial class Checker
             for (var iteration = 0; iteration < 8; iteration++)
             {
                 _flow = probeEntry.Clone();
+                resetIterationTarget?.Invoke(_flow);
                 var bodyResult = CheckStatement(body);
                 var backStates = bodyResult.Normals
                     .Concat(bodyResult.Continues.Where(IsContinueConsumedByCurrentIteration))
@@ -5758,6 +5762,16 @@ public sealed partial class Checker
                 if (backStates.Length == 0)
                 {
                     break;
+                }
+
+                if (resetIterationTarget is not null)
+                {
+                    for (var backStateIndex = 0; backStateIndex < backStates.Length; backStateIndex++)
+                    {
+                        var resetBackState = backStates[backStateIndex].Clone();
+                        resetIterationTarget(resetBackState);
+                        backStates[backStateIndex] = resetBackState;
+                    }
                 }
 
                 var nextEntry = JoinLoopFlowStates(probeEntry, backStates);
@@ -6202,6 +6216,7 @@ public sealed partial class Checker
                     truthy: true);
             }
 
+            Action<FlowState>? resetIterationTarget = null;
             if (forInStatement.InitializerDeclaration is { } declarationList)
             {
                 foreach (var declaration in declarationList.Declarations)
@@ -6229,6 +6244,11 @@ public sealed partial class Checker
                     DeclareLocal(symbol);
                     _flow.Assigned[symbol] = true;
                     _flow.Narrowed[symbol] = type;
+                    resetIterationTarget = state =>
+                    {
+                        state.Assigned[symbol] = true;
+                        state.Narrowed[symbol] = type;
+                    };
                 }
             }
             else if (forInStatement.InitializerExpression is { } forInTarget)
@@ -6252,16 +6272,25 @@ public sealed partial class Checker
                         {
                             _flow.Assigned[targetSymbol] = true;
                             SetFlowType(_flow, targetSymbol, PrimitiveType.String);
+                            resetIterationTarget = state =>
+                            {
+                                state.Assigned[targetSymbol] = true;
+                                SetFlowType(state, targetSymbol, PrimitiveType.String);
+                            };
                         }
                         else if (resolvedTarget.Path is { Root: not null } targetPath)
                         {
                             _flow.Paths[targetPath] = PrimitiveType.String;
+                            resetIterationTarget = state => state.Paths[targetPath] = PrimitiveType.String;
                         }
                     }
                 }
             }
 
-            var forInLoopEntry = ComputeBodyLoopEntry(_flow.Clone(), forInStatement.Statement);
+            var forInLoopEntry = ComputeBodyLoopEntry(
+                _flow.Clone(),
+                forInStatement.Statement,
+                resetIterationTarget);
             _flow = forInLoopEntry.Clone();
             var bodyResult = CheckStatement(forInStatement.Statement);
             var result = new FlowResult();
@@ -6369,6 +6398,7 @@ public sealed partial class Checker
             // bindForInOrForOfStatement adds the post-RHS pre-loop state as an antecedent
             // of the post-loop label before binding the iterator target or body.
             var preLoopState = _flow.Clone();
+            Action<FlowState>? resetIterationTarget = null;
 
             if (forOfStatement.InitializerDeclaration is { } declarationList)
             {
@@ -6406,7 +6436,16 @@ public sealed partial class Checker
                     };
                     DeclareLocal(symbol);
                     _flow.Assigned[symbol] = true;
-                    SetFlowType(_flow, symbol, WidenForAssignmentPreservingUniqueSymbols(elementType, declaredType, reduceToDeclared: true));
+                    var iteratedType = WidenForAssignmentPreservingUniqueSymbols(
+                        elementType,
+                        declaredType,
+                        reduceToDeclared: true);
+                    SetFlowType(_flow, symbol, iteratedType);
+                    resetIterationTarget = state =>
+                    {
+                        state.Assigned[symbol] = true;
+                        SetFlowType(state, symbol, iteratedType);
+                    };
                 }
             }
             else if (forOfStatement.InitializerExpression is { } forOfTarget)
@@ -6433,27 +6472,35 @@ public sealed partial class Checker
                     }
                     else if (resolvedTarget.Symbol is { } targetSymbol)
                     {
+                        var iteratedType = WidenForAssignmentPreservingUniqueSymbols(
+                            elementType,
+                            targetSymbol.Type,
+                            reduceToDeclared: true);
                         _flow.Assigned[targetSymbol] = true;
-                        SetFlowType(
-                            _flow,
-                            targetSymbol,
-                            WidenForAssignmentPreservingUniqueSymbols(
-                                elementType,
-                                targetSymbol.Type,
-                                reduceToDeclared: true));
+                        SetFlowType(_flow, targetSymbol, iteratedType);
+                        resetIterationTarget = state =>
+                        {
+                            state.Assigned[targetSymbol] = true;
+                            SetFlowType(state, targetSymbol, iteratedType);
+                        };
                     }
                     else if (resolvedTarget.Path is { Root: not null } targetPath &&
                              resolvedTarget.Type is not null)
                     {
-                        _flow.Paths[targetPath] = WidenForAssignmentPreservingUniqueSymbols(
+                        var iteratedType = WidenForAssignmentPreservingUniqueSymbols(
                             elementType,
                             resolvedTarget.Type,
                             reduceToDeclared: true);
+                        _flow.Paths[targetPath] = iteratedType;
+                        resetIterationTarget = state => state.Paths[targetPath] = iteratedType;
                     }
                 }
             }
 
-            var forOfLoopEntry = ComputeBodyLoopEntry(_flow.Clone(), forOfStatement.Statement);
+            var forOfLoopEntry = ComputeBodyLoopEntry(
+                _flow.Clone(),
+                forOfStatement.Statement,
+                resetIterationTarget);
             _flow = forOfLoopEntry.Clone();
             var bodyResult = CheckStatement(forOfStatement.Statement);
             var result = new FlowResult();

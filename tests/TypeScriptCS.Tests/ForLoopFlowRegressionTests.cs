@@ -48,6 +48,45 @@ public sealed class ForLoopFlowRegressionTests
         Assert.Contains("Type 'Rect | null' is not assignable to type 'string'.", diagnostic.Message, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void ForInOfAndForAwaitReplayIteratedTargetAtLoopHeader()
+    {
+        Assert.Empty(CompileCheck("""
+            let x: number | string;
+            for (x of [1] as number[]) {
+              x.toFixed();
+              x = "s";
+            }
+            """));
+
+        Assert.Empty(CompileCheck("""
+            let x: string | number;
+            for (x in { a: 1 }) {
+              x.toUpperCase();
+              x = 1;
+            }
+            """));
+
+        Assert.Empty(CompileCheck("""
+            interface Both extends AsyncIterable<number>, Iterable<number> {}
+            async function f(src: Both) {
+              let x: number | string;
+              for await (x of src) {
+                x.toFixed();
+                x = "s";
+              }
+            }
+            """));
+
+        Assert.Empty(CompileCheck("""
+            declare let holder: { x: number | string };
+            for (holder.x of [1] as number[]) {
+              holder.x.toFixed();
+              holder.x = "s";
+            }
+            """));
+    }
+
     private static (int Line, int Column, int Code, string Message)[] CompileCheck(string source) =>
         TestCompiler.CompileDiagnosticsWithPositions(source, sortByFile: false);
 }
