@@ -678,10 +678,27 @@ public sealed partial class Checker
                 hasSetter |= candidate.AccessorKind == AccessorKind.Set;
             }
 
-            if (matchCount < 2 ||
-                allMethods ||
-                (matchCount == 2 && allAccessors && hasGetter && hasSetter))
+            if (matchCount < 2 || allMethods)
             {
+                continue;
+            }
+
+            if (allAccessors)
+            {
+                if (!(matchCount == 2 && hasGetter && hasSetter))
+                {
+                    var accessorGroup = new List<DuplicateMemberDeclaration>(matchCount);
+                    for (var matchIndex = firstIndex; matchIndex < memberCount; matchIndex++)
+                    {
+                        if (IsSameMemberGroup(first, members[matchIndex]))
+                        {
+                            accessorGroup.Add(members[matchIndex]);
+                        }
+                    }
+
+                    ReportAccessorConflicts(source, diagnostics, accessorGroup);
+                }
+
                 continue;
             }
 
@@ -746,6 +763,12 @@ public sealed partial class Checker
         {
             var key = duplicateKeys[keyIndex];
             var group = groupsByKey[(key.IsStatic, key.Name)].Members!;
+            if (group.All(static member => member.Kind == DuplicateMemberKind.Accessor))
+            {
+                ReportAccessorConflicts(source, diagnostics, group);
+                continue;
+            }
+
             if (IsCompatibleMemberGroup(group))
             {
                 continue;
@@ -785,6 +808,66 @@ public sealed partial class Checker
 
         return allMethods ||
                (group.Count == 2 && allAccessors && hasGetter && hasSetter);
+    }
+
+    private static void ReportAccessorConflicts(
+        SourceText source,
+        DiagnosticBag diagnostics,
+        IReadOnlyList<DuplicateMemberDeclaration> accessors)
+    {
+        if (accessors.Count < 2 ||
+            accessors.Any(static accessor => accessor.AccessorKind is not (AccessorKind.Get or AccessorKind.Set)))
+        {
+            return;
+        }
+
+        if (accessors.Count == 2 &&
+            accessors[0].AccessorKind != accessors[1].AccessorKind)
+        {
+            return;
+        }
+
+        var declarationName = accessors[0].NameSpan.Length > 0
+            ? source.ToString(accessors[0].NameSpan)
+            : accessors[0].Name;
+        var message = DiagnosticMessages.Format(2300, declarationName);
+        var activeDeclarations = new List<int> { 0 };
+        var activeHasGetter = accessors[0].AccessorKind == AccessorKind.Get;
+        var activeHasSetter = accessors[0].AccessorKind == AccessorKind.Set;
+        var reported = new HashSet<int>();
+        void ReportIndex(int index)
+        {
+            if (reported.Add(index))
+            {
+                diagnostics.ReportError(source, accessors[index].NameSpan, 2300, message);
+            }
+        }
+
+        for (var i = 1; i < accessors.Count; i++)
+        {
+            var isGetter = accessors[i].AccessorKind == AccessorKind.Get;
+            var isSetter = accessors[i].AccessorKind == AccessorKind.Set;
+            var conflicts = isGetter ? activeHasGetter : activeHasSetter;
+            if (conflicts)
+            {
+                for (var j = 0; j < activeDeclarations.Count; j++)
+                {
+                    ReportIndex(activeDeclarations[j]);
+                }
+
+                ReportIndex(i);
+                activeDeclarations.Clear();
+                activeDeclarations.Add(i);
+                activeHasGetter = isGetter;
+                activeHasSetter = isSetter;
+            }
+            else
+            {
+                activeDeclarations.Add(i);
+                activeHasGetter |= isGetter;
+                activeHasSetter |= isSetter;
+            }
+        }
     }
 
     private void CheckClassMemberDuplicates(
