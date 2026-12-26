@@ -193,7 +193,7 @@ public sealed partial class Compiler
                 // checking, so it must not discard read-only index signature write checks.
                 // TS1024/1172/1175 are parser-emitted grammar diagnostics that pinned
                 // typescript-go reports from the checker while continuing semantic checks.
-                diagnostic.Code is not (1024 or 1028 or 1071 or 1090 or 1172 or 1175 or 1235 or 1243 or 1244 or 1253 or 1274 or 1319 or 2404 or 2483)))
+                diagnostic.Code is not (1024 or 1028 or 1031 or 1071 or 1090 or 1172 or 1175 or 1235 or 1243 or 1244 or 1253 or 1274 or 1319 or 18010 or 2404 or 2483)))
             .ToHashSet();
         // Provenance: pinned typescript-go internal/compiler/fileloader.go and
         // internal/compiler/program.go. Triple-slash reference-path failures are include
@@ -865,7 +865,7 @@ public sealed partial class Compiler
             ? SourceText.FromString("export {};\n", normalizedPath)
             : SourceText.FromFile(normalizedPath);
         var diagnostics = new DiagnosticBag();
-        var syntax = ParseSourceFileRobust(source, diagnostics);
+        var syntax = ParseSourceFileRobust(source, diagnostics, experimentalDecorators: options.EffectiveExperimentalDecorators);
         var module = new SourceModule(normalizedPath, source, syntax, diagnostics)
         {
             ImpliedNodeFormat = resolver.GetFileModuleFormat(normalizedPath),
@@ -1236,14 +1236,23 @@ public sealed partial class Compiler
         return result!;
     }
 
-    internal static SourceFileSyntax ParseSourceFileRobust(SourceText source, DiagnosticBag diagnostics)
+    internal static SourceFileSyntax ParseSourceFileRobust(
+        SourceText source,
+        DiagnosticBag diagnostics,
+        bool experimentalDecorators = false)
     {
         if (HasDeepDelimiterNesting(source))
         {
-            return RunOnLargeStack(() => Parser.ParseSourceFile(source, diagnostics));
+            return RunOnLargeStack(() => Parser.ParseSourceFile(
+                source,
+                diagnostics,
+                experimentalDecorators: experimentalDecorators));
         }
 
-        return Parser.ParseSourceFile(source, diagnostics);
+        return Parser.ParseSourceFile(
+            source,
+            diagnostics,
+            experimentalDecorators: experimentalDecorators);
     }
 
     private static bool HasDeepDelimiterNesting(SourceText source)

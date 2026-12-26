@@ -30,6 +30,7 @@ public sealed class Parser
     private Token _bufferedNext;
     private ScannerState _bufferedNextState;
     private readonly bool _isNoCheck;
+    private readonly bool _experimentalDecorators;
     private List<ImportTypeSyntax>? _importTypes;
 
     private readonly record struct PendingReservedAwaitIdentifier(TextSpan Span, bool IsTopLevelModuleCandidate);
@@ -43,11 +44,11 @@ public sealed class Parser
     }
 
     public Parser(SourceText source, DiagnosticBag diagnostics)
-        : this(source, diagnostics, IsJsxFilePath(source.FilePath))
+        : this(source, diagnostics, IsJsxFilePath(source.FilePath), experimentalDecorators: false)
     {
     }
 
-    public Parser(SourceText source, DiagnosticBag diagnostics, bool isJsx)
+    public Parser(SourceText source, DiagnosticBag diagnostics, bool isJsx, bool experimentalDecorators = false)
     {
         _source = source;
         _diagnosticCountAtStart = diagnostics.Count;
@@ -55,14 +56,23 @@ public sealed class Parser
         _diagnostics = new DiagnosticSink(diagnostics);
         _isJsx = isJsx;
         _isNoCheck = HasLeadingNoCheckPragma(source);
+        _experimentalDecorators = experimentalDecorators;
         _scanner = new Scanner(source, diagnostics, isJsx: isJsx);
         _scanner.SetErrorReporter((code, span, message) => _diagnostics.ReportError(source, span, code, message));
         _scanner.NextToken();
         _current = _scanner.Token;
     }
 
-    public static SourceFileSyntax ParseSourceFile(SourceText source, DiagnosticBag diagnostics, bool? isJsx = null) =>
-        new Parser(source, diagnostics, isJsx ?? IsJsxFilePath(source.FilePath)).ParseSourceFileCore();
+    public static SourceFileSyntax ParseSourceFile(
+        SourceText source,
+        DiagnosticBag diagnostics,
+        bool? isJsx = null,
+        bool experimentalDecorators = false) =>
+        new Parser(
+            source,
+            diagnostics,
+            isJsx ?? IsJsxFilePath(source.FilePath),
+            experimentalDecorators).ParseSourceFileCore();
 
     private static bool IsJsxFilePath(string filePath) =>
         filePath.EndsWith(".tsx", StringComparison.OrdinalIgnoreCase) ||
@@ -1785,7 +1795,10 @@ public sealed class Parser
         }
     }
 
-    private IReadOnlyList<ParameterSyntax> ParseParameters(bool isGenerator = false, bool isAsync = false)
+    private IReadOnlyList<ParameterSyntax> ParseParameters(
+        bool isGenerator = false,
+        bool isAsync = false,
+        bool allowLegacyParameterDecorators = false)
     {
         var result = new SyntaxListBuilder<ParameterSyntax>();
         Expect(SyntaxKind.OpenParenToken, 1005, "'(' expected.");
@@ -1814,7 +1827,7 @@ public sealed class Parser
                 }
 
                 var before = _current.Start;
-                result.Add(ParseParameter());
+                result.Add(ParseParameter(allowLegacyParameterDecorators));
                 if (!Take(SyntaxKind.CommaToken))
                 {
                     if (At(SyntaxKind.CloseParenToken) || At(SyntaxKind.EndOfFileToken))
@@ -1840,12 +1853,13 @@ public sealed class Parser
         return result.ToList();
     }
 
-    private ParameterSyntax ParseParameter()
+    private ParameterSyntax ParseParameter(bool allowLegacyParameterDecorators = false)
     {
         var start = _current.Start;
         var parsedModifiers = ParseParameterModifiers(out var modifierNodes);
         var modifiers = parsedModifiers.Modifiers;
-        if (!At(SyntaxKind.ThisKeyword))
+        if (!At(SyntaxKind.ThisKeyword) &&
+            (parsedModifiers.Decorators.Count == 0 || allowLegacyParameterDecorators))
         {
             ValidateModifierGrammar(
                 SyntaxKind.Parameter,
@@ -2293,7 +2307,7 @@ public sealed class Parser
             var accessorKind = _current.Kind;
             NextToken();
             var name = ParsePropertyName();
-            var parameters = ParseParameters();
+            var parameters = ParseParameters(allowLegacyParameterDecorators: _experimentalDecorators);
             TypeSyntax? returnType = null;
             if (Take(SyntaxKind.ColonToken))
             {
@@ -2318,7 +2332,7 @@ public sealed class Parser
         {
             NextToken();
             var typeParameters = ParseTypeParameters(TypeParameterOwnerKind.ConstOnly);
-            var parameters = ParseParameters();
+            var parameters = ParseParameters(allowLegacyParameterDecorators: _experimentalDecorators);
             TypeSyntax? returnType = null;
             if (Take(SyntaxKind.ColonToken))
             {
@@ -2367,7 +2381,7 @@ public sealed class Parser
         {
             var isAsync = (modifiers & SyntaxModifiers.Async) != 0;
             var typeParameters = ParseTypeParameters(TypeParameterOwnerKind.ConstOnly);
-            var parameters = ParseParameters(isGenerator, isAsync);
+            var parameters = ParseParameters(isGenerator, isAsync, _experimentalDecorators);
             TypeSyntax? returnType = null;
             if (Take(SyntaxKind.ColonToken))
             {
@@ -2514,7 +2528,8 @@ public sealed class Parser
         bool isPrivateIdentifierMember,
         bool isAbstractClass)
     {
-        if (modifierNodes.Count == 0)
+        if (modifierNodes.Count == 0 ||
+            nodeKind == SyntaxKind.Constructor && parsedModifiers.Decorators.Count != 0)
         {
             return false;
         }

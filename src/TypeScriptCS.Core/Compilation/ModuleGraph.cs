@@ -49,6 +49,7 @@ internal sealed class ModuleGraph
         var queued = new HashSet<string>(expectedModuleCount, comparer);
         var queue = new Queue<string>(project.SourceFiles.Count);
         var noResolve = project.Options.NoResolve;
+        var experimentalDecorators = project.Options.EffectiveExperimentalDecorators;
         DiagnosticBag? referencePathDiagnostics = null;
 
         var initialPaths = new List<string>(project.SourceFiles.Count);
@@ -78,7 +79,8 @@ internal sealed class ModuleGraph
                         initialModules[index] = ParseModule(
                             initialPaths[index],
                             resolver,
-                            project.TypeDirectiveFiles.Contains(initialPaths[index]));
+                            project.TypeDirectiveFiles.Contains(initialPaths[index]),
+                            experimentalDecorators);
                     }
                     catch (Exception exception)
                     {
@@ -100,7 +102,8 @@ internal sealed class ModuleGraph
                 initialModules[index] = ParseModule(
                     initialPaths[index],
                     resolver,
-                    project.TypeDirectiveFiles.Contains(initialPaths[index]));
+                    project.TypeDirectiveFiles.Contains(initialPaths[index]),
+                    experimentalDecorators);
             }
         }
 
@@ -120,7 +123,7 @@ internal sealed class ModuleGraph
                 continue;
             }
 
-            var module = ParseModule(filePath, resolver);
+            var module = ParseModule(filePath, resolver, experimentalDecorators: experimentalDecorators);
             modules[filePath] = module;
             orderedModules.Add(module);
             ProcessModule(module, queue, queued, resolver, project.Options, noResolve, project.Options.NoCheck, ref referencePathDiagnostics);
@@ -157,7 +160,8 @@ internal sealed class ModuleGraph
     private static SourceModule ParseModule(
         string filePath,
         ModuleResolver resolver,
-        bool isTypeDirectiveFile = false)
+        bool isTypeDirectiveFile = false,
+        bool experimentalDecorators = false)
     {
         var isJson = filePath.EndsWith(".json", StringComparison.OrdinalIgnoreCase);
         var diagnostics = new DiagnosticBag();
@@ -173,7 +177,7 @@ internal sealed class ModuleGraph
         else
         {
             source = SourceText.FromFile(filePath, filePath);
-            syntax = Compiler.ParseSourceFileRobust(source, diagnostics);
+            syntax = Compiler.ParseSourceFileRobust(source, diagnostics, experimentalDecorators);
         }
 
         return new SourceModule(filePath, source, syntax, diagnostics)

@@ -59,6 +59,46 @@ public sealed class ParserDecoratorAndClassExpressionRecoveryTests
     }
 
     [Fact]
+    public void InvalidParameterDecoratorShortCircuitsModifierGrammarUnlessLegacyAllowsIt()
+    {
+        Assert.Equal(
+            [(2, 23, 1206)],
+            Compile("""
+                declare const dec: any;
+                class C { constructor(@dec public private x: number) {} }
+                """));
+        Assert.Equal(
+            [(2, 35, 1028)],
+            Compile("""
+                declare const dec: any;
+                class C { constructor(@dec public private x: number) {} }
+                """,
+                experimentalDecorators: true));
+        Assert.Equal(
+            [(2, 12, 1206), (2, 12, 2369)],
+            Compile("""
+                declare const dec: any;
+                function f(@dec public private x: number) {}
+                """));
+    }
+
+    [Fact]
+    public void DecoratedMemberModifierErrorsDoNotBlockLaterSemanticDiagnostics()
+    {
+        var exportDiagnostics = Compile("""
+            declare const dec: any;
+            class C { @dec export x = 1; m(): number { return "bad"; } }
+            """);
+        Assert.Equal([1031, 2322], exportDiagnostics.Select(static item => item.Code).ToArray());
+
+        var privateHashDiagnostics = Compile("""
+            declare const dec: any;
+            class C { @dec private #x = 1; m(): number { return "bad"; } }
+            """);
+        Assert.Equal([18010, 2322], privateHashDiagnostics.Select(static item => item.Code).ToArray());
+    }
+
+    [Fact]
     public void AnonymousClassExpressionReportsMissingBodyInsteadOfMissingName()
     {
         Assert.Equal(
@@ -76,8 +116,14 @@ public sealed class ParserDecoratorAndClassExpressionRecoveryTests
         Assert.Empty(Compile("export default class {}"));
     }
 
-    private static (int Line, int Column, int Code)[] Compile(string source) =>
-        TestCompiler.CompileDiagnosticsWithPositions(source, target: "esnext", module: "esnext")
+    private static (int Line, int Column, int Code)[] Compile(
+        string source,
+        bool experimentalDecorators = false) =>
+        TestCompiler.CompileDiagnosticsWithPositions(
+                source,
+                target: "esnext",
+                module: "esnext",
+                experimentalDecorators: experimentalDecorators)
             .Select(static diagnostic => (diagnostic.Line, diagnostic.Column, diagnostic.Code))
             .ToArray();
 }

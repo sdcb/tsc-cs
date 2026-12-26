@@ -83,7 +83,7 @@ public sealed class DiagnosticBag
         for (var index = _diagnostics.Count - 1; index >= 0; index--)
         {
             if (_diagnostics[index].Code is
-                1009 or 1028 or 1029 or 1030 or 1044 or 1070 or 1071 or 1090 or 1184 or 1231 or 1232 or 1233 or 1234 or 1235 or 1242 or 1243 or 1244 or 1253 or 1258 or 1274 or 1275 or 1276 or 1319 or 2404 or 2483)
+                1009 or 1028 or 1029 or 1030 or 1031 or 1044 or 1070 or 1071 or 1090 or 1184 or 1231 or 1232 or 1233 or 1234 or 1235 or 1242 or 1243 or 1244 or 1253 or 1258 or 1274 or 1275 or 1276 or 1319 or 18010 or 2404 or 2483)
             {
                 extracted.Add(_diagnostics[index]);
                 _diagnostics.RemoveAt(index);
