@@ -4861,8 +4861,19 @@ public sealed class TypeResolver
         TsType objectType,
         TsType indexType)
     {
-        if (!ContainsTypeParameterOrInstantiable(objectType) ||
-            !TypeOperations.TryGetLiteralKey(TypeRelations.Materialize(indexType), out var propertyName) ||
+        var materializedObjectType = TypeRelations.Materialize(objectType);
+        if (materializedObjectType is not (TypeParameterType or UnionType or IntersectionType))
+        {
+            return;
+        }
+
+        if (materializedObjectType is UnionType or IntersectionType &&
+            !ContainsTypeParameterOrInstantiable(materializedObjectType))
+        {
+            return;
+        }
+
+        if (!TypeOperations.TryGetLiteralKey(TypeRelations.Materialize(indexType), out var propertyName) ||
             !HasNonPublicConstituentProperty(objectType, propertyName))
         {
             return;
@@ -5149,15 +5160,18 @@ public sealed class TypeResolver
         return scope;
     }
 
-    internal NamespaceScope? FindNamespaceScope(IReadOnlyList<string> path)
+    internal NamespaceScope? FindNamespaceScope(IReadOnlyList<string> path) =>
+        FindNamespaceScope(path, path.Count);
+
+    internal NamespaceScope? FindNamespaceScope(IReadOnlyList<string> path, int count)
     {
-        if (path.Count == 0 || !_namespaces.TryGetValue(path[0], out var scope))
+        if (count <= 0 || !_namespaces.TryGetValue(path[0], out var scope))
         {
             return null;
         }
 
         scope = ResolveNamespaceAlias(scope);
-        for (var i = 1; i < path.Count; i++)
+        for (var i = 1; i < count; i++)
         {
             if (!scope.Namespaces.TryGetValue(path[i], out var nested))
             {
@@ -5422,24 +5436,27 @@ public sealed class TypeResolver
     internal NamespaceScope ResolveNamespaceAliasScope(NamespaceScope scope) =>
         ResolveNamespaceAlias(scope);
 
-    internal NamespaceScope? FindGlobalNamespaceScope(IReadOnlyList<string> path)
+    internal NamespaceScope? FindGlobalNamespaceScope(IReadOnlyList<string> path) =>
+        FindGlobalNamespaceScope(path, path.Count);
+
+    internal NamespaceScope? FindGlobalNamespaceScope(IReadOnlyList<string> path, int count)
     {
-        var local = FindNamespaceScope(path);
-        if (local is not null || path.Count == 0)
+        var local = FindNamespaceScope(path, count);
+        if (local is not null || count <= 0)
         {
             return local;
         }
 
-        var cacheKey = path.Count == 1 ? path[0] : string.Join('\0', path);
+        var cacheKey = BuildNamespacePathKey(path, count);
         if (_globalNamespaceScopes.TryGetValue(cacheKey, out var cached))
         {
             return cached;
         }
 
         NamespaceScope? resolved = null;
-        if (path.Count > 1)
+        if (count > 1)
         {
-            resolved = ResolveGlobalNamespacePath(path);
+            resolved = ResolveGlobalNamespacePath(path, count);
         }
         else if (_libraries?.GetNamespaceScope(path[0]) is { } libraryNamespace)
         {
@@ -5475,7 +5492,7 @@ public sealed class TypeResolver
             return null;
         }
 
-        var cacheKey = path.Count == 1 ? path[0] : string.Join('\0', path);
+        var cacheKey = BuildNamespacePathKey(path, path.Count);
         if (_globalNamespaceScopes.TryGetValue(cacheKey, out var cached))
         {
             return cached;
@@ -5510,8 +5527,46 @@ public sealed class TypeResolver
         return resolved;
     }
 
-    private NamespaceScope? ResolveGlobalNamespacePath(IReadOnlyList<string> path)
+    private static string BuildNamespacePathKey(IReadOnlyList<string> path, int count)
     {
+        if (count == 1)
+        {
+            return path[0];
+        }
+
+        var length = count - 1;
+        for (var i = 0; i < count; i++)
+        {
+            length += path[i].Length;
+        }
+
+        return string.Create(length, (path, count), static (span, state) =>
+        {
+            var offset = 0;
+            for (var i = 0; i < state.count; i++)
+            {
+                if (i > 0)
+                {
+                    span[offset++] = '\0';
+                }
+
+                var segment = state.path[i];
+                segment.AsSpan().CopyTo(span[offset..]);
+                offset += segment.Length;
+            }
+        });
+    }
+
+    private NamespaceScope? ResolveGlobalNamespacePath(IReadOnlyList<string> path) =>
+        ResolveGlobalNamespacePath(path, path.Count);
+
+    private NamespaceScope? ResolveGlobalNamespacePath(IReadOnlyList<string> path, int count)
+    {
+        if (count <= 0)
+        {
+            return null;
+        }
+
         NamespaceScope? scope = null;
         if (_libraries?.GetNamespaceScope(path[0]) is { } libraryNamespace)
         {
@@ -5524,7 +5579,7 @@ public sealed class TypeResolver
 
         if (scope is not null)
         {
-            for (var i = 1; i < path.Count; i++)
+            for (var i = 1; i < count; i++)
             {
                 if (!scope.Namespaces.TryGetValue(path[i], out var nested))
                 {
@@ -5551,7 +5606,7 @@ public sealed class TypeResolver
             return null;
         }
 
-        if (path.Count > 1 &&
+        if (count > 1 &&
             moduleNamespace.Target.Module.IsDeclarationFile &&
             moduleNamespace.Target.GetNestedNamespaceBinder(path[0]) is { } namedNestedBinder)
         {
@@ -5561,7 +5616,7 @@ public sealed class TypeResolver
                 moduleNamespace.IsCjsModuleExports);
         }
 
-        for (var i = 1; i < path.Count; i++)
+        for (var i = 1; i < count; i++)
         {
             var segment = path[i];
             var lookup = moduleNamespace.Target.Context.LookupExport(moduleNamespace.Target, segment);
@@ -5592,7 +5647,7 @@ public sealed class TypeResolver
             return null;
         }
 
-        return moduleNamespace.Target.CreateExportedNamespaceScope(path[^1]);
+        return moduleNamespace.Target.CreateExportedNamespaceScope(path[count - 1]);
     }
 
     internal int PushNamespaceScopes(IReadOnlyList<string> path)
@@ -5600,7 +5655,7 @@ public sealed class TypeResolver
         var scopes = new List<NamespaceScope>();
         for (var length = 1; length <= path.Count; length++)
         {
-            if (FindNamespaceScope(path.Take(length).ToArray()) is { } scope)
+            if (FindNamespaceScope(path, length) is { } scope)
             {
                 scopes.Add(scope);
             }
@@ -12165,7 +12220,7 @@ public sealed class TypeResolver
         }
 
         if (segments.Count >= 2 &&
-            FindGlobalNamespaceScope(segments.Take(segments.Count - 1).ToArray()) is { } namespacePrefix)
+            FindGlobalNamespaceScope(segments, segments.Count - 1) is { } namespacePrefix)
         {
             if (namespacePrefix.ExportedTypes.TryGetValue(segments[^1], out var prefixedType))
             {

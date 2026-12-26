@@ -2196,14 +2196,14 @@ public sealed partial class Checker
 
         if (targetPath.Count >= 2)
         {
-            var prefix = targetPath.Take(targetPath.Count - 1).ToArray();
-            if (_resolver.FindNamespaceScope(prefix) is { } prefixScope &&
+            var prefixCount = targetPath.Count - 1;
+            if (_resolver.FindNamespaceScope(targetPath, prefixCount) is { } prefixScope &&
                 TryLookupNamespaceClassAliasMember(prefixScope, targetPath[^1], out var member))
             {
                 return member;
             }
 
-            if (_resolver.FindGlobalNamespaceScope(prefix) is { } globalPrefixScope &&
+            if (_resolver.FindGlobalNamespaceScope(targetPath, prefixCount) is { } globalPrefixScope &&
                 TryLookupNamespaceClassAliasMember(globalPrefixScope, targetPath[^1], out var globalMember))
             {
                 return globalMember;

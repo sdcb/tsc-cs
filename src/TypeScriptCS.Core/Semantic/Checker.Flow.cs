@@ -3917,7 +3917,7 @@ public sealed partial class Checker
             }
         }
 
-        var namespaceScope = _resolver.FindGlobalNamespaceScope(segments.Take(containerLength - 1).ToArray());
+        var namespaceScope = _resolver.FindGlobalNamespaceScope(segments, containerLength - 1);
         if (namespaceScope is null)
         {
             return null;

@@ -1299,7 +1299,7 @@ public sealed class IntersectionType : TsType
 
     private static bool IsEmptyObjectType(TsType type) =>
         type is ObjectType { Name: null, IndexValueType: null, ArrayElementType: null, IsArrayDerived: false } obj &&
-        obj.Properties.Count == 0 && obj.IndexSignatures.Count == 0 && obj.CallSignatures.Count == 0 && obj.ConstructSignatures.Count == 0;
+        obj.IndexSignatures.Count == 0 && obj.CallSignatures.Count == 0 && obj.ConstructSignatures.Count == 0 && obj.Properties.Count == 0;
 
     private static TypeFlags GetClassificationFlags(TsType type) =>
         TypeFlagsClassifier.GetFlags(type is NoInferType noInfer ? noInfer.Inner : type);
@@ -3348,8 +3348,8 @@ public static class TypeRelations
         target = UnwrapMappedIntersectionObject(target);
 
         if (source is IntersectionType deferredIntersection &&
-            deferredIntersection.Types.Any(static type => IsEmptyObjectType(type)) &&
-            deferredIntersection.Types.Any(static type => type is DeferredType))
+            deferredIntersection.Types.Any(static type => type is DeferredType) &&
+            deferredIntersection.Types.Any(static type => IsEmptyObjectType(type)))
         {
             var resolvedMembers = new TsType[deferredIntersection.Types.Count];
             var changed = false;
@@ -3368,8 +3368,8 @@ public static class TypeRelations
         }
 
         if (target is IntersectionType deferredTargetIntersection &&
-            deferredTargetIntersection.Types.Any(static type => IsEmptyObjectType(type)) &&
-            deferredTargetIntersection.Types.Any(static type => type is DeferredType))
+            deferredTargetIntersection.Types.Any(static type => type is DeferredType) &&
+            deferredTargetIntersection.Types.Any(static type => IsEmptyObjectType(type)))
         {
             var resolvedMembers = new TsType[deferredTargetIntersection.Types.Count];
             var changed = false;
@@ -3803,8 +3803,9 @@ public static class TypeRelations
         }
 
         if (target is MappedType targetRawMapped && sourceMapped is null &&
+            source is not TypeParameterType && source is not MappedType &&
             IsGenericMappedTargetOverTypeParameter(targetRawMapped) &&
-            source is not TypeParameterType && !IsEmptyObjectType(source) && source is not MappedType)
+            !IsEmptyObjectType(source))
         {
             return RelateSourceToGenericMappedTarget(source, targetRawMapped, active, out failure);
         }
@@ -3842,9 +3843,10 @@ public static class TypeRelations
             }
         }
 
-        if (IsEmptyObjectType(source) && target is MappedType targetMappedFromEmpty &&
+        if (target is MappedType targetMappedFromEmpty &&
             TryGetHomomorphicMappedBase(targetMappedFromEmpty, out var emptyBase) &&
             emptyBase is TypeParameterType &&
+            IsEmptyObjectType(source) &&
             IsMappedTemplateDirectlyBasedOnProjection(targetMappedFromEmpty))
         {
             var emptyTargetOptionality = GetCombinedMappedTypeOptionality(targetMappedFromEmpty);
@@ -3860,8 +3862,9 @@ public static class TypeRelations
             }
         }
 
-        if (StrictNullChecks && IsEmptyObjectType(target) &&
-            IsUnconstrainedTypeParameterIndexedAccess(source))
+        if (StrictNullChecks &&
+            IsUnconstrainedTypeParameterIndexedAccess(source) &&
+            IsEmptyObjectType(target))
         {
             failure = Mismatch(source, target);
             return false;
@@ -5310,11 +5313,37 @@ public static class TypeRelations
         t_materializeDepth++;
         try
         {
+            var activeDeferred = t_activeDeferredMaterializations ??=
+                new HashSet<TsType>(ReferenceEqualityComparer.Instance);
             for (var i = 0; i < 32 && type is DeferredType or NoInferType; i++)
             {
-                var next = type is NoInferType noInfer
-                    ? noInfer.Inner
-                    : ((DeferredType)type).Materialize();
+                TsType next;
+                if (type is NoInferType noInfer)
+                {
+                    next = noInfer.Inner;
+                }
+                else
+                {
+                    var deferred = (DeferredType)type;
+                    if (!activeDeferred.Add(deferred))
+                    {
+                        // A nested MaterializeFresh resets the depth/step budget. Track the
+                        // exact deferred instance across those resets so a re-entrant
+                        // materialization cannot recurse without progress. Keep the deferred
+                        // type unresolved for this edge and let the outer evaluation settle.
+                        break;
+                    }
+
+                    try
+                    {
+                        next = deferred.Materialize();
+                    }
+                    finally
+                    {
+                        activeDeferred.Remove(deferred);
+                    }
+                }
+
                 if (ReferenceEquals(next, type))
                 {
                     break;
@@ -5370,6 +5399,9 @@ public static class TypeRelations
 
     [ThreadStatic]
     private static int t_materializeSteps;
+
+    [ThreadStatic]
+    private static HashSet<TsType>? t_activeDeferredMaterializations;
 
     internal static string FormatTypeForDiagnostic(TsType type) => FormatDiagnosticTypeDisplay(type);
 
@@ -6259,10 +6291,10 @@ public static class TypeRelations
     private static bool IsEmptyObjectType(TsType type) =>
         type is ObjectType
         {
-            Properties.Count: 0,
             IndexSignatures.Count: 0,
             CallSignatures.Count: 0,
             ConstructSignatures.Count: 0,
+            Properties.Count: 0,
         };
 
     private static bool IsGlobalObjectType(ObjectType type) =>
@@ -7627,21 +7659,32 @@ public static class TypeRelations
     private static TsType BindMemberThis(TsType type, ObjectType receiver, bool bind) =>
         bind && HasThisOutsideIndexedAccess(type) ? SubstituteThisAfterProbe(type, receiver) : type;
 
-    private static TsType GetRelationPropertyType(ObjectType owner, TsProperty property, bool bind)
+    private static TsType GetRelationPropertyType(
+        ObjectType owner,
+        TsProperty property,
+        bool bind,
+        bool cacheUnbound = false)
     {
         if (!bind)
         {
             return property.Type;
         }
 
-        var cache = owner.RelationBoundPropertyTypes ??=
-            new Dictionary<string, TsType>(StringComparer.Ordinal);
-        if (cache.TryGetValue(property.Name, out var cached))
+        var cache = owner.RelationBoundPropertyTypes;
+        if (cache is not null && cache.TryGetValue(property.Name, out var cached))
         {
             return cached;
         }
 
-        var bound = BindMemberThis(property.Type, owner, bind: true);
+        var hasThis = HasThisOutsideIndexedAccess(property.Type);
+        if (!hasThis && !cacheUnbound)
+        {
+            return property.Type;
+        }
+
+        cache ??= owner.RelationBoundPropertyTypes ??=
+            new Dictionary<string, TsType>(StringComparer.Ordinal);
+        var bound = hasThis ? SubstituteThisAfterProbe(property.Type, owner) : property.Type;
         cache[property.Name] = bound;
         return bound;
     }
@@ -7656,7 +7699,7 @@ public static class TypeRelations
         var bind = CanBindReceiverThis(owner);
         foreach (var property in owner.Properties)
         {
-            _ = GetRelationPropertyType(owner, property, bind);
+            _ = GetRelationPropertyType(owner, property, bind, cacheUnbound: true);
         }
     }
 
@@ -8253,7 +8296,7 @@ public static class TypeRelations
             return false;
         }
 
-        if (target is not ObjectType targetObject || !IsWeakObjectType(targetObject))
+        if (target is not ObjectType targetObject)
         {
             return false;
         }
@@ -8261,6 +8304,11 @@ public static class TypeRelations
         if (source is UnionType or IntersectionType or TypeParameterType or EnumType or ConditionalType or
             DeferredType or KeyOfType or IndexedAccessType or
             PrimitiveType { DisplayName: "object" or "null" or "undefined" or "void" or "never" })
+        {
+            return false;
+        }
+
+        if (!IsWeakObjectType(targetObject))
         {
             return false;
         }
@@ -8329,11 +8377,15 @@ public static class TypeRelations
 
     private static bool IsWeakObjectType(ObjectType type)
     {
-        var properties = type.Properties;
-        if (properties.Count == 0 ||
-            type.IndexSignatures.Count != 0 ||
+        if (type.IndexSignatures.Count != 0 ||
             type.CallSignatures.Count != 0 ||
             type.ConstructSignatures.Count != 0)
+        {
+            return false;
+        }
+
+        var properties = type.Properties;
+        if (properties.Count == 0)
         {
             return false;
         }
