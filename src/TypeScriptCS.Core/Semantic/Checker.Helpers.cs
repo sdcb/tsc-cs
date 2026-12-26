@@ -8618,6 +8618,14 @@ public sealed partial class Checker
             }
         }
 
+        if (IsUniqueSymbolKeyExpression(computed.Expression))
+        {
+            // `unique symbol` declarations without a literal initializer resolve their value
+            // type as plain symbol, but object-literal keys still denote a distinct named
+            // property rather than a dynamic symbol index signature.
+            return new ObjectLiteralResolvedKey(GetPropertyName(name), null, true, true);
+        }
+
         var indexKind = TypeRelations.IsAssignableTo(keyType, PrimitiveType.Number)
             ? "number"
             : TypeRelations.IsAssignableTo(keyType, PrimitiveType.Symbol)
