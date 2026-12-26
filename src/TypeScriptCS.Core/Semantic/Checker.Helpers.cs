@@ -1112,10 +1112,72 @@ public sealed partial class Checker
                 return rebuilt;
             }
 
+            // Provenance: pinned typescript-go internal/checker/checker.go
+            // widenTypeForVariableLikeDeclaration calls getWidenedType even when the
+            // initializer has already been regularized by `as const`. Object literal
+            // values therefore keep their readonly literal properties but lose the
+            // ObjectFlagsObjectLiteral origin when recorded as a variable type. Keeping
+            // this boundary is required for unionObjectAndArrayLiteralCandidates: inline
+            // literal substitutions retain OriginatesFromObjectLiteral, while identifier
+            // references to const variables do not.
+            if (ContainsOriginatingObjectLiteral(initializerType))
+            {
+                return WidenType(initializerType);
+            }
+
             return initializerType;
         }
 
         return GetFreshLiteralRelationDisplayType(initializerType, rawTarget: null, initializer);
+    }
+
+    private static bool ContainsOriginatingObjectLiteral(TsType rawType, int depth = 0)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        if (depth > 32)
+        {
+            return false;
+        }
+
+        switch (type)
+        {
+            case ObjectType { OriginatesFromObjectLiteral: true }:
+                return true;
+            case UnionType union:
+                foreach (var member in union.Types)
+                {
+                    if (ContainsOriginatingObjectLiteral(member, depth + 1))
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            case IntersectionType intersection:
+                foreach (var member in intersection.Types)
+                {
+                    if (ContainsOriginatingObjectLiteral(member, depth + 1))
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            case ArrayType array:
+                return ContainsOriginatingObjectLiteral(array.ElementType, depth + 1);
+            case TupleType tuple:
+                foreach (var element in tuple.ElementTypes)
+                {
+                    if (ContainsOriginatingObjectLiteral(element, depth + 1))
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            default:
+                return false;
+        }
     }
 
     private static bool IsEmptyArrayLiteral(ExpressionSyntax? expression) =>

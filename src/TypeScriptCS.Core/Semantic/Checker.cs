@@ -17735,10 +17735,16 @@ public sealed partial class Checker
                     (fixedWiden ||
                      pair.Value.IsFixed ||
                      !primitiveConstraint && !IsTypeParameterAtTopLevel(returnType, targetParameter));
+                var prepareTemplateObjectLiterals = preserveLiteralCandidates &&
+                    targetParameter.Constraint is null;
                 var normalized = new List<TsType>(candidates.Count);
                 foreach (var candidate in candidates)
                 {
-                    var value = widenLiterals ? WidenType(candidate) : candidate;
+                    var value = widenLiterals
+                        ? WidenType(candidate)
+                        : prepareTemplateObjectLiterals
+                            ? PrepareTemplateObjectLiteralCandidate(candidate)
+                            : candidate;
                     if (!normalized.Any(existing =>
                             ReferenceEquals(existing, value) || AreKnownIdentical(existing, value)))
                     {
@@ -17746,9 +17752,21 @@ public sealed partial class Checker
                     }
                 }
 
-                destination[pair.Key] = InferencePriorityMasks.ImpliesCombination(pair.Value.Priority)
+                var combined = InferencePriorityMasks.ImpliesCombination(pair.Value.Priority)
                     ? CombineInferenceCandidatesAsUnion(normalized)
                     : CombineInferenceCandidates(normalized);
+                if (preserveLiteralCandidates)
+                {
+                    // Provenance: pinned typescript-go getCovariantInference ends in
+                    // getWidenedType. Object literal candidates keep their origin through
+                    // unionObjectAndArrayLiteralCandidates, then lose it in the result.
+                    combined = AddMissingFreshObjectLiteralProperties(
+                        combined,
+                        Array.Empty<TsProperty>(),
+                        clearObjectLiteralOrigin: true);
+                }
+
+                destination[pair.Key] = combined;
             }
         }
     }
@@ -19101,6 +19119,8 @@ public sealed partial class Checker
             return PrimitiveType.Any;
         }
 
+        candidates = UnionObjectAndArrayLiteralCandidates(candidates);
+
         var unique = new List<TsType>(candidates.Count);
         foreach (var rawCandidate in candidates)
         {
@@ -19179,6 +19199,69 @@ public sealed partial class Checker
         }
 
         return new UnionType(members);
+    }
+
+    // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+    // internal/checker/inference.go getCovariantInference /
+    // unionObjectAndArrayLiteralCandidates and internal/checker/utilities.go
+    // isObjectOrArrayLiteralType. Literal candidates are extracted before common-supertype
+    // selection and combined with subtype reduction. ObjectType.OriginatesFromObjectLiteral
+    // is the ObjectFlagsObjectLiteral counterpart; IsFreshLiteral is intentionally not
+    // used because widened and variable object types can retain it.
+    private static IReadOnlyList<TsType> UnionObjectAndArrayLiteralCandidates(IReadOnlyList<TsType> candidates)
+    {
+        if (candidates.Count <= 1)
+        {
+            return candidates;
+        }
+
+        List<TsType>? literalCandidates = null;
+        List<TsType>? nonLiteralCandidates = null;
+        foreach (var rawCandidate in candidates)
+        {
+            var candidate = TypeRelations.Materialize(rawCandidate);
+            if (candidate is ObjectType { OriginatesFromObjectLiteral: true })
+            {
+                literalCandidates ??= new List<TsType>(candidates.Count);
+                literalCandidates.Add(candidate);
+            }
+            else
+            {
+                nonLiteralCandidates ??= new List<TsType>(candidates.Count);
+                nonLiteralCandidates.Add(candidate);
+            }
+        }
+
+        if (literalCandidates is null)
+        {
+            return candidates;
+        }
+
+        var literalType = literalCandidates.Count == 1
+            ? literalCandidates[0]
+            : new UnionType(literalCandidates);
+        nonLiteralCandidates ??= new List<TsType>(1);
+        nonLiteralCandidates.Add(literalType);
+        return nonLiteralCandidates;
+    }
+
+    // Provenance: pinned typescript-go internal/checker/checker.go checkObjectLiteral widens
+    // mutable literal properties before inference sees an unconstrained object literal
+    // candidate, while checkAssertion leaves `as const` properties regular. Keep the
+    // ObjectFlagsObjectLiteral marker on the widened object until
+    // unionObjectAndArrayLiteralCandidates has combined the literal candidates.
+    private static TsType PrepareTemplateObjectLiteralCandidate(TsType rawCandidate)
+    {
+        var candidate = TypeRelations.Materialize(rawCandidate);
+        if (candidate is not ObjectType { OriginatesFromObjectLiteral: true } objectLiteral)
+        {
+            return rawCandidate;
+        }
+
+        var widened = TypeRelations.Materialize(WidenType(objectLiteral));
+        return widened is ObjectType widenedObject
+            ? CloneObjectTypeWithLiteralOrigin(widenedObject)
+            : candidate;
     }
 
     private static void CollectInferenceNullableFlags(TsType rawType, ref bool hasNull, ref bool hasUndefined)
