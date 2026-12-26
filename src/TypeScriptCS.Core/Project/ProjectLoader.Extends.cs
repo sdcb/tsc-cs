@@ -859,9 +859,24 @@ public static partial class ProjectLoader
             return false;
         }
 
-        var lastDotIndex = spec.EndsWith("/..", StringComparison.Ordinal)
-            ? spec.Length
-            : spec.LastIndexOf("/../", StringComparison.Ordinal);
+        var lastDotIndex = -1;
+        for (var index = spec.Length - 4; index >= 0; index--)
+        {
+            if (spec[index] == '/' &&
+                spec[index + 1] == '.' &&
+                spec[index + 2] == '.' &&
+                spec[index + 3] == '/')
+            {
+                lastDotIndex = index;
+                break;
+            }
+        }
+
+        if (spec.EndsWith("/..", StringComparison.Ordinal))
+        {
+            lastDotIndex = spec.Length;
+        }
+
         return lastDotIndex > wildcardIndex;
     }
 
