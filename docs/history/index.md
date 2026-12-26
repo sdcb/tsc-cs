@@ -6,7 +6,7 @@ to read next.
 
 - **Current state:** [`README.md`](../../README.md) and [`STATE.md`](../../STATE.md)
 - **Current remaining gaps:** [`remaining-gaps-20261225.md`](../research/remaining-gaps-20261225.md)
-- **Latest wave record:** [`Experiment 0019`](experiments/0019-tscs-correctness-wave.md)
+- **Latest wave record:** [`Experiment 0021`](experiments/0021-full-repository-correctness-audit-wave.md)
 - **Contributor / agent rules:** [`AGENTS.md`](../../AGENTS.md)
 
 Hourly checkpoint reports were delivered as session messages and are not committed as
@@ -60,7 +60,7 @@ the `tscs` naming and package IDs unchanged.
 | 0016 | [Experiment 0016: v0.1.0 post-release correctness wave and performance probes](experiments/0016-v010-postrelease-correctness-wave.md) | 2026-12-24 | Historical snapshot | 1,583 tests; held-out v1–v6 336/336 executed candidate-clean; 11 real projects check PASS; floating-ui emit 97/97 but 65 extra check diagnostics; AOT `version` 0.951×, `medium` 1.129×, `declarations` 1.104×, `huge-file` 0.644× Go |
 | 0017 | [Experiment 0017: tscs 11-hour correctness, verification and performance wave](experiments/0017-tscs-overnight-correctness-verification-and-performance.md) | 2026-12-24/25 | Historical snapshot | 2,096 tests; held-out v1–v8 522/522 executed candidate-clean; 16 real projects check PASS and 1,242 emitted files byte-identical; robustness 432/432 across 16 seeds; AOT `version` 0.952×, `medium` 1.203×, `declarations` 1.156×, `huge-file` 0.634× Go; exploratory re-sample exposed 25/91 candidate mismatches |
 | 0018 | [Experiment 0018: tscs structural performance sprint](experiments/0018-tscs-structural-performance-sprint.md) | 2026-12-25 | Historical | 2,122 tests; frozen gates unchanged and passing; quiet 3800X A/B `0.669× / 0.610× / 0.577×` vs `v0.3.0` (medium/declarations/huge-file); final vs Go `0.936× / 0.749× / 0.643× / 0.344×`; four-tool run PASS, 252 samples |
-| 0019 | [Experiment 0019: tscs correctness-first wave](experiments/0019-tscs-correctness-wave.md) | 2026-12-25 | **Latest** | 63 commits after `v0.3.1`; 2,413 tests; curated 179/27/3 PASS; held-out v1–v8 0 candidate mismatches; robustness 432/432; VSCode subset 5/5; core real-project checks green; r6 Vue/Hono residual recorded |
+| 0019 | [Experiment 0019: tscs correctness-first wave](experiments/0019-tscs-correctness-wave.md) | 2026-12-25 | Historical | 63 commits after `v0.3.1`; 2,413 tests; curated 179/27/3 PASS; held-out v1–v8 0 candidate mismatches; robustness 432/432; VSCode subset 5/5; core real-project checks green; r6 Vue/Hono residual recorded |
 | 0020 | [Experiment 0020: incremental, watch, and LSP bootstrap design](experiments/0020-tscs-incremental-watch-lsp.md) | 2026-12-25 | Design only | Syntax-tree reuse boundary, invalidation model, LSP diagnostics loop, differential validation, and kill criteria; no incremental/LSP code merged |
 | 0021 | [Experiment 0021: full-repository correctness audit wave](experiments/0021-full-repository-correctness-audit-wave.md) | 2026-12-25/26 | Final freeze verified; release held | Final AOT `a7508c5` (SHA-256 `9C771191…943B`): xUnit 2,902/2,902, curated 179/27/3 PASS, held-out v1–v9 574/39/127 with 0 candidate mismatches, robustness 432/432, VSCode 5/5, real projects 4/4; 3800X declarations 1.049×/1.039×, huge-file 1.041×/1.049×; 167-entry ledger, open blockers and partial coverage keep `0.4.0` held |
 
