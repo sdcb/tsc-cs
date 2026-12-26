@@ -2653,7 +2653,7 @@ public sealed partial class Checker
                     method.IsGenerator,
                     methodName,
                     method.TypeParameters,
-                    TypeResolver.GetRuntimeParameters(method.Parameters),
+                    method.Parameters,
                     method.ReturnType,
                     method.Body);
                 var isStatic = (method.Modifiers & SyntaxModifiers.Static) != 0;
@@ -3951,7 +3951,7 @@ public sealed partial class Checker
                     method.IsGenerator,
                     methodName,
                     method.TypeParameters,
-                    TypeResolver.GetRuntimeParameters(method.Parameters),
+                    method.Parameters,
                     method.ReturnType,
                     method.Body);
                 var isStatic = (method.Modifiers & SyntaxModifiers.Static) != 0;
@@ -9191,6 +9191,15 @@ public sealed partial class Checker
                     namespacePath,
                     inAmbientContext: hasBody && isAmbient);
             }
+        }
+
+        if (!hasBody)
+        {
+            // Provenance: pinned typescript-go internal/checker/checker.go checkSignatureDeclaration
+            // checks every signature parameter through checkParameter even when no body exists.
+            ReportImplicitAnyParameters(
+                parameters,
+                allowImplicitAnyDefaultInitializers: false);
         }
     }
 

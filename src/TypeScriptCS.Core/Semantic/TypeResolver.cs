@@ -3601,10 +3601,21 @@ public sealed class TypeResolver
     // padTupleType. Unannotated destructured parameters synthesize optional properties
     // and tuple elements from binding-element defaults so body lookup and calls see the
     // same shape instead of the whole-initializer's empty {} or any[].
+    internal TsType SynthesizeBindingPatternParameterType(
+        NameSyntax name,
+        IReadOnlyDictionary<string, TsType> environment,
+        Func<BindingElementSyntax, string?> propertyNameResolver) =>
+        SynthesizeBindingPatternParameterType(
+            name,
+            environment,
+            CreateTypeQueryBindings(),
+            propertyNameResolver);
+
     private TsType SynthesizeBindingPatternParameterType(
         NameSyntax name,
         IReadOnlyDictionary<string, TsType> environment,
-        Dictionary<string, TypeQueryBinding> valueBindings)
+        Dictionary<string, TypeQueryBinding> valueBindings,
+        Func<BindingElementSyntax, string?>? propertyNameResolver = null)
     {
         if (name is ObjectBindingPatternSyntax objectPattern)
         {
@@ -3616,7 +3627,7 @@ public sealed class TypeResolver
                     continue;
                 }
 
-                var propertyName = GetBindingElementPropertyName(element);
+                var propertyName = (propertyNameResolver ?? GetBindingElementPropertyName)(element);
                 if (propertyName is null)
                 {
                     continue;
@@ -3625,7 +3636,7 @@ public sealed class TypeResolver
                 if (element.Initializer is not null)
                 {
                     var elementType = element.Name is ObjectBindingPatternSyntax or ArrayBindingPatternSyntax
-                        ? SynthesizeBindingPatternParameterType(element.Name, environment, valueBindings)
+                        ? SynthesizeBindingPatternParameterType(element.Name, environment, valueBindings, propertyNameResolver)
                         : InferSimpleBindingInitializerType(element.Initializer, environment, valueBindings);
                     var optionalType = TypeRelations.StrictNullChecks && elementType is not UnionType
                         ? new UnionType([elementType, PrimitiveType.Undefined])
@@ -3640,7 +3651,7 @@ public sealed class TypeResolver
                 {
                     properties.Add(new TsProperty(
                         propertyName,
-                        SynthesizeBindingPatternParameterType(element.Name, environment, valueBindings),
+                        SynthesizeBindingPatternParameterType(element.Name, environment, valueBindings, propertyNameResolver),
                         IsOptional: false,
                         IsReadonly: false));
                 }
@@ -3684,7 +3695,7 @@ public sealed class TypeResolver
                 if (element.Initializer is not null)
                 {
                     var elementType = element.Name is ObjectBindingPatternSyntax or ArrayBindingPatternSyntax
-                        ? SynthesizeBindingPatternParameterType(element.Name, environment, valueBindings)
+                        ? SynthesizeBindingPatternParameterType(element.Name, environment, valueBindings, propertyNameResolver)
                         : InferSimpleBindingInitializerType(element.Initializer, environment, valueBindings);
                     types.Add(TypeRelations.StrictNullChecks && elementType is not UnionType
                         ? new UnionType([elementType, PrimitiveType.Undefined])
@@ -3694,7 +3705,7 @@ public sealed class TypeResolver
                 }
                 else if (element.Name is ObjectBindingPatternSyntax or ArrayBindingPatternSyntax)
                 {
-                    var patternType = SynthesizeBindingPatternParameterType(element.Name, environment, valueBindings);
+                    var patternType = SynthesizeBindingPatternParameterType(element.Name, environment, valueBindings, propertyNameResolver);
                     types.Add(patternType);
                     declaredElementTypes.Add(patternType);
                     optionalElements.Add(false);

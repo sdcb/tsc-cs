@@ -3651,6 +3651,15 @@ public sealed partial class Checker
             return null;
         }
 
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // getContextualCallSignature / isAritySmaller discard a contextual signature that has
+        // fewer required parameters than an unannotated non-rest target parameter prefix.
+        if (contextualType is not null &&
+            IsAritySmaller(contextualType, declaration.Parameters))
+        {
+            contextualType = null;
+        }
+
         var isImmediatelyInvoked = ReferenceEquals(_pendingIifeFunction, declaration);
         var isSyntacticIife = ReferenceEquals(_pendingSyntacticIifeFunction, declaration);
         if (isImmediatelyInvoked)
@@ -3709,50 +3718,11 @@ public sealed partial class Checker
         {
             Report(declaration.ReturnType.Span, 1064, DiagnosticMessages.Format(1064, parameters.ReturnType.DisplayName));
         }
-        if (NoImplicitAny)
-        {
-            var contextualParameterIndex = 0;
-            for (var i = 0; i < declaration.Parameters.Count; i++)
-            {
-                var parameterSyntax = declaration.Parameters[i];
-                var isThisParameter = parameterSyntax.Name is IdentifierNameSyntax { Value: "this" };
-                var hasContextualParameter = !isThisParameter &&
-                    (contextualType is not null && contextualParameterIndex < contextualType.Parameters.Count ||
-                     contextualParameters is not null && contextualParameterIndex < contextualParameters.Count);
-                if (!isThisParameter)
-                {
-                    contextualParameterIndex++;
-                }
-
-                if (!isThisParameter &&
-                    parameterSyntax.Type is null &&
-                    parameterSyntax.Initializer is null &&
-                    !hasContextualParameter)
-                {
-                    if (parameterSyntax.Name is IdentifierNameSyntax parameterName)
-                    {
-                        if (parameterSyntax.IsRest)
-                        {
-                            Report(
-                                parameterSyntax.Span,
-                                7019,
-                                DiagnosticMessages.Format(7019, parameterName.Value));
-                        }
-                        else
-                        {
-                            Report(
-                                parameterSyntax.Span,
-                                7006,
-                                DiagnosticMessages.Format(7006, parameterName.Value, "any"));
-                        }
-                    }
-                    else
-                    {
-                        ReportImplicitAnyBindingPattern(parameterSyntax.Name);
-                    }
-                }
-            }
-        }
+        ReportImplicitAnyParameters(
+            declaration.Parameters,
+            contextualType,
+            contextualParameters,
+            allowImplicitAnyDefaultInitializers: true);
 
         var collectInferredReturns = !isConstructor &&
             !isAsync &&
@@ -7309,7 +7279,9 @@ public sealed partial class Checker
                 ? CheckArrow(arrow, contextualFunction)
                 : CheckArrow(
                     arrow,
-                    allowUncontextualizedBlockReturnInference: contextualType is null,
+                    allowUncontextualizedBlockReturnInference: contextualType is null ||
+                        (FindContextualFunctionType(contextualType) is { } rawContext &&
+                         IsAritySmaller(rawContext, arrow.Parameters)),
                     contextualParameters: contextualType is null
                         ? TryGetIifeContextualParameters(arrow, arrow.Parameters)
                         : null),
@@ -13013,8 +12985,24 @@ public sealed partial class Checker
                     continue;
                 }
 
-                if (UnwrapParentheses(arguments[i]) is ArrowFunctionSyntax or FunctionExpressionSyntax &&
-                    FindContextualFunctionType(parameterType) is { } functionContext)
+                var callbackExpression = UnwrapParentheses(arguments[i]);
+                IReadOnlyList<ParameterSyntax> callbackParameters = callbackExpression switch
+                {
+                    ArrowFunctionSyntax arrow => arrow.Parameters,
+                    FunctionExpressionSyntax function => function.Declaration.Parameters,
+                    _ => [],
+                };
+                var callbackTypeParameterCount = callbackExpression switch
+                {
+                    ArrowFunctionSyntax arrow => arrow.TypeParameters.Count,
+                    FunctionExpressionSyntax function => function.Declaration.TypeParameters.Count,
+                    _ => 0,
+                };
+                if (callbackExpression is ArrowFunctionSyntax or FunctionExpressionSyntax &&
+                    FindContextualFunctionType(
+                        parameterType,
+                        callbackParameters,
+                        callbackTypeParameterCount) is { } functionContext)
                 {
                     // Generic callbacks such as Array<T>.map<U>((value: T) => U) can leave the
                     // return type parameter unspecified at this point; the parameter types
@@ -14104,7 +14092,7 @@ public sealed partial class Checker
             union.Types.All(static member => TypeRelations.Materialize(member) is TypeParameterType);
     }
 
-    private static bool NeedsContextualParameterInference(
+    private bool NeedsContextualParameterInference(
         ExpressionSyntax argument,
         TsType parameterType,
         IReadOnlyList<TypeParameterType> typeParameters)
@@ -14116,8 +14104,17 @@ public sealed partial class Checker
             FunctionExpressionSyntax function => function.Declaration.Parameters,
             _ => [],
         };
+        var callbackTypeParameterCount = expression switch
+        {
+            ArrowFunctionSyntax arrow => arrow.TypeParameters.Count,
+            FunctionExpressionSyntax function => function.Declaration.TypeParameters.Count,
+            _ => 0,
+        };
         if (callbackParameters.Count == 0 || callbackParameters[0].Type is not null ||
-            FindContextualFunctionType(parameterType) is not { Parameters.Count: > 0 } contextualFunction)
+            FindContextualFunctionType(
+                parameterType,
+                callbackParameters,
+                callbackTypeParameterCount) is not { Parameters.Count: > 0 } contextualFunction)
         {
             return false;
         }
@@ -28150,6 +28147,12 @@ public sealed partial class Checker
         ReportDuplicateParameterNames(TypeResolver.GetRuntimeParameters(arrow.Parameters));
 
         var isAsync = (arrow.Modifiers & SyntaxModifiers.Async) != 0;
+        // Provenance: pinned typescript-go internal/checker/checker.go isAritySmaller.
+        if (contextualType is not null && IsAritySmaller(contextualType, arrow.Parameters))
+        {
+            contextualType = null;
+        }
+
         // Arrow type parameters are lexically nested inside any enclosing generic function,
         // method, or outer arrow. Keep the active type-parameter environment so a nested
         // arrow's return annotation can name the outer type parameters.
@@ -28221,42 +28224,12 @@ public sealed partial class Checker
                 typePredicate: mappedPredicate);
         }
 
-        if (NoImplicitAny)
-        {
-            for (var i = 0; i < arrow.Parameters.Count; i++)
-            {
-                var parameter = arrow.Parameters[i];
-                var hasContextualParameter =
-                    contextualType is not null &&
-                    (i < contextualType.Parameters.Count ||
-                     parameter.IsRest && i == arrow.Parameters.Count - 1) ||
-                    contextualParameters is not null && i < contextualParameters.Count;
-                if (parameter.Type is null && parameter.Initializer is null && !hasContextualParameter)
-                {
-                    if (parameter.Name is IdentifierNameSyntax parameterName)
-                    {
-                        if (parameter.IsRest)
-                        {
-                            Report(
-                                parameter.Span,
-                                7019,
-                                DiagnosticMessages.Format(7019, parameterName.Value));
-                        }
-                        else
-                        {
-                            Report(
-                                parameter.Span,
-                                7006,
-                                DiagnosticMessages.Format(7006, parameterName.Value, "any"));
-                        }
-                    }
-                    else
-                    {
-                        ReportImplicitAnyBindingPattern(parameter.Name);
-                    }
-                }
-            }
-        }
+        ReportImplicitAnyParameters(
+            arrow.Parameters,
+            contextualType,
+            contextualParameters,
+            allowImplicitAnyDefaultInitializers: true,
+            isArrow: true);
 
         var arrowValueBindings = TypeResolver.CreateTypeQueryBindings();
         var parameters = new ParameterType[arrow.Parameters.Count];
@@ -28852,6 +28825,20 @@ public sealed partial class Checker
         {
             if (parameterSyntax.Name is ObjectBindingPatternSyntax or ArrayBindingPatternSyntax)
             {
+                // Provenance: pinned typescript-go internal/checker/checker.go
+                // getTypeFromBindingPattern. Re-synthesize unannotated destructuring
+                // parameters with Checker-evaluated computed property names. The signature
+                // resolver only sees syntax (and falls back to any in non-strict mode), so
+                // without this pass literal/unique keys lose their implied properties and
+                // dynamic string/any/symbol keys bypass TS2537/TS2538 body resolution.
+                if (parameterSyntax.Type is null && contextualParameter is null)
+                {
+                    return _resolver.SynthesizeBindingPatternParameterType(
+                        parameterSyntax.Name,
+                        environment,
+                        ResolveBindingElementPropertyNameForType);
+                }
+
                 return parameter.Type;
             }
 
@@ -28927,6 +28914,9 @@ public sealed partial class Checker
         var inferredInitializerType = CheckParameterInitializerExpression(parameterSyntax.Initializer);
         return WidenInferredVariableType(parameterSyntax.Initializer, inferredInitializerType, isConst: false);
     }
+
+    private string? ResolveBindingElementPropertyNameForType(BindingElementSyntax element) =>
+        ResolveObjectDestructuringKey(element.PropertyName ?? element.Name).PropertyName;
 
     private TsType CheckParameterInitializerExpression(ExpressionSyntax initializer)
     {
@@ -29052,6 +29042,126 @@ public sealed partial class Checker
         }
     }
 
+    // Provenance: pinned typescript-go internal/checker/checker.go
+    // checkVariableLikeDeclaration -> widenTypeForVariableLikeDeclaration -> reportImplicitAny,
+    // getContextuallyTypedParameterType / getContextualThisParameterType, and relater.go
+    // getRestTypeAtPosition. This shared precheck is used by implementation declarations and
+    // bodyless signatures so parameter diagnostics do not diverge across checker entry points.
+    private void ReportImplicitAnyParameters(
+        IReadOnlyList<ParameterSyntax> parameters,
+        FunctionType? contextualType = null,
+        IReadOnlyList<ParameterType>? contextualParameters = null,
+        bool allowImplicitAnyDefaultInitializers = true,
+        bool isObjectLiteralMethod = false,
+        bool isArrow = false)
+    {
+        if (!NoImplicitAny || parameters.Count == 0)
+        {
+            return;
+        }
+
+        var contextualParameterIndex = 0;
+        for (var i = 0; i < parameters.Count; i++)
+        {
+            var parameter = parameters[i];
+            var isThisParameter = parameter.Name is IdentifierNameSyntax { Value: "this" };
+            var isLastParameter = i == parameters.Count - 1;
+            var hasContextualParameter = !isThisParameter &&
+                (contextualType is not null &&
+                 (contextualParameterIndex < contextualType.Parameters.Count ||
+                  parameter.IsRest && isLastParameter) ||
+                 contextualParameters is not null &&
+                 (contextualParameterIndex < contextualParameters.Count ||
+                  parameter.IsRest && isLastParameter));
+            if (!isThisParameter)
+            {
+                contextualParameterIndex++;
+            }
+
+            if (parameter.Type is not null)
+            {
+                continue;
+            }
+
+            if (parameter.Initializer is not null)
+            {
+                if (allowImplicitAnyDefaultInitializers &&
+                    !hasContextualParameter &&
+                    !isThisParameter &&
+                    !parameter.IsRest &&
+                    !StrictNullChecks &&
+                    parameter.Name is IdentifierNameSyntax defaultedName &&
+                    IsImplicitAnyDefaultInitializer(parameter.Initializer))
+                {
+                    Report(
+                        parameter.Span,
+                        7006,
+                        DiagnosticMessages.Format(7006, defaultedName.Value, "any"));
+                }
+
+                continue;
+            }
+
+            if (isThisParameter && parameter.Name is IdentifierNameSyntax thisName)
+            {
+                var hasContextualThis = !isArrow &&
+                    (contextualType is not null || isObjectLiteralMethod && Strict);
+                if (!hasContextualThis)
+                {
+                    Report(
+                        parameter.Span,
+                        7006,
+                        DiagnosticMessages.Format(7006, thisName.Value, "any"));
+                }
+
+                continue;
+            }
+
+            if (hasContextualParameter)
+            {
+                continue;
+            }
+
+            if (parameter.Name is IdentifierNameSyntax parameterName)
+            {
+                if (parameter.IsRest)
+                {
+                    Report(
+                        parameter.Span,
+                        7019,
+                        DiagnosticMessages.Format(7019, parameterName.Value));
+                }
+                else
+                {
+                    Report(
+                        parameter.Span,
+                        7006,
+                        DiagnosticMessages.Format(7006, parameterName.Value, "any"));
+                }
+            }
+            else
+            {
+                ReportImplicitAnyBindingPattern(parameter.Name);
+            }
+        }
+    }
+
+    private static bool IsImplicitAnyDefaultInitializer(ExpressionSyntax initializer)
+    {
+        while (initializer is ParenthesizedExpressionSyntax parenthesized)
+        {
+            initializer = parenthesized.Expression;
+        }
+
+        return initializer switch
+        {
+            LiteralExpressionSyntax { Kind: SyntaxKind.NullLiteralExpression } => true,
+            IdentifierExpressionSyntax { Value: "undefined" } => true,
+            PrefixUnaryExpressionSyntax { OperatorToken: SyntaxKind.VoidKeyword } => true,
+            _ => false,
+        };
+    }
+
     private void ReportImplicitAnyBindingPattern(NameSyntax name)
     {
         var names = new List<(string Name, TextSpan Span)>();
@@ -29062,7 +29172,7 @@ public sealed partial class Checker
         }
     }
 
-    private static void CollectImplicitAnyBindingPatternNames(
+    private void CollectImplicitAnyBindingPatternNames(
         NameSyntax name,
         List<(string Name, TextSpan Span)> names)
     {
@@ -29079,6 +29189,12 @@ public sealed partial class Checker
                         continue;
                     }
 
+                    if (element.PropertyName is ComputedPropertyNameSyntax computed &&
+                        !IsStaticBindingComputedPropertyName(computed))
+                    {
+                        continue;
+                    }
+
                     CollectImplicitAnyBindingPatternNames(element.Name, names);
                 }
 
@@ -29087,8 +29203,15 @@ public sealed partial class Checker
                 foreach (var element in arrayPattern.Elements)
                 {
                     if (IsOmittedArrayBindingElement(element) ||
-                        element.IsRest ||
                         element.Initializer is not null)
+                    {
+                        continue;
+                    }
+
+                    // Provenance: pinned typescript-go checker.go padTupleType/getTypeFromBindingElement.
+                    // A rest-only array binding has no fixed prefix to pad and stays implicit-any free;
+                    // a rest after any fixed/hole/default slot reports its bound leaves.
+                    if (element.IsRest && arrayPattern.Elements.Count == 1)
                     {
                         continue;
                     }
@@ -29098,6 +29221,35 @@ public sealed partial class Checker
 
                 break;
         }
+    }
+
+    private bool IsStaticBindingComputedPropertyName(ComputedPropertyNameSyntax computed)
+    {
+        var expression = UnwrapParentheses(computed.Expression);
+        if (expression is LiteralExpressionSyntax literal &&
+            literal.Kind is SyntaxKind.StringLiteralExpression or
+                SyntaxKind.NumericLiteralExpression or
+                SyntaxKind.BigIntLiteralExpression or
+                SyntaxKind.NoSubstitutionTemplateLiteral)
+        {
+            return true;
+        }
+
+        if (expression is not IdentifierExpressionSyntax identifier ||
+            !TryLookupValueIncludingGlobals(identifier.Value, out var symbol))
+        {
+            return false;
+        }
+
+        if (IsUniqueSymbolKeyExpression(expression))
+        {
+            return true;
+        }
+
+        return TypeRelations.Materialize(symbol.Type) is LiteralType
+        {
+            BaseType.DisplayName: "string" or "number",
+        };
     }
 
     private void BindDeclaredBindingPattern(

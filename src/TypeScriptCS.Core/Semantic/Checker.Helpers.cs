@@ -2794,7 +2794,13 @@ public sealed partial class Checker
         if (materializedContext is not (UnionType or IntersectionType or ObjectType { CallSignatures.Count: > 1 }) ||
             declaredTypeParameterCount == 0 && parameters.All(static parameter => parameter.Type is not null))
         {
-            return Expand(FindContextualFunctionType(materializedContext));
+            // Provenance: pinned typescript-go internal/checker/checker.go
+            // getContextualCallSignature filters every call signature by isAritySmaller, including
+            // the single-signature path, before contextual parameter types are assigned.
+            var signature = Expand(FindContextualFunctionType(materializedContext));
+            return signature is not null && !IsAritySmaller(signature, parameters)
+                ? signature
+                : null;
         }
 
         if (materializedContext is UnionType contextualUnion)
@@ -3132,7 +3138,10 @@ public sealed partial class Checker
         // callable objects and intersections take the upstream overload-selection path.
         if (materializedContext is not (IntersectionType or ObjectType { CallSignatures.Count: > 1 }))
         {
-            return FindContextualFunctionType(materializedContext);
+            return FindContextualFunctionType(
+                materializedContext,
+                method.Parameters,
+                method.TypeParameters.Count);
         }
 
         var candidates = new List<(FunctionType Signature, ObjectType? Owner)>();
@@ -3143,7 +3152,10 @@ public sealed partial class Checker
             depth: 0);
         if (candidates.Count == 0)
         {
-            return FindContextualFunctionType(materializedContext);
+            return FindContextualFunctionType(
+                materializedContext,
+                method.Parameters,
+                method.TypeParameters.Count);
         }
 
         var applicable = candidates
@@ -3159,9 +3171,9 @@ public sealed partial class Checker
             return WithContextualObjectParameters(applicable[0]);
         }
 
-        // Mirrors getIntersectedSignatures: combining an overload set is only meaningful when
-        // noImplicitAny is enabled. The candidate checker models effective strictness via Strict.
-        if (!Strict)
+        // Provenance: pinned typescript-go internal/checker/checker.go getIntersectedSignatures:
+        // combining an overload set is gated by noImplicitAny, independent of strict.
+        if (!NoImplicitAny)
         {
             return null;
         }
@@ -6987,6 +6999,15 @@ public sealed partial class Checker
                     canCertifyContextAssignable = false;
                     CheckComputedPropertyName(setter.Name);
                     var setterName = GetPropertyName(setter.Name);
+                    var hasPairedGetter = literal.Properties
+                        .OfType<GetAccessorDeclarationSyntax>()
+                        .Any(getter => GetPropertyName(getter.Name) == setterName);
+                    if (!hasPairedGetter &&
+                        NoImplicitAny &&
+                        (setter.Parameters.Count == 0 || setter.Parameters[0].Type is null))
+                    {
+                        Report(setter.Name.Span, 7032, DiagnosticMessages.Format(7032, setterName));
+                    }
                     if (setter.Body is not null && _checkedObjectLiteralSetters.Add(setter))
                     {
                         CheckObjectLiteralAccessorBody(
@@ -7707,6 +7728,12 @@ public sealed partial class Checker
         {
             return explicitReturnType ?? contextualMethodType?.ReturnType ?? PrimitiveType.Any;
         }
+
+        ReportImplicitAnyParameters(
+            method.Parameters,
+            contextualMethodType,
+            allowImplicitAnyDefaultInitializers: true,
+            isObjectLiteralMethod: true);
 
         var isAsync = (method.Modifiers & SyntaxModifiers.Async) != 0 && !method.IsGenerator;
         var isGenerator = method.IsGenerator;
@@ -8644,6 +8671,17 @@ public sealed partial class Checker
         // Seed the cache before evaluating so a self-referential computed key cannot recurse.
         _bindingComputedPropertyKeyTypes[computed] = PrimitiveType.Any;
         var type = TypeRelations.Materialize(CheckExpression(computed.Expression));
+        if (!StrictNullChecks && type is UnionType union)
+        {
+            var nonNullish = union.Types
+                .Where(static member => member is not PrimitiveType { DisplayName: "null" or "undefined" })
+                .ToArray();
+            if (nonNullish.Length > 0 && nonNullish.Length < union.Types.Count)
+            {
+                type = nonNullish.Length == 1 ? nonNullish[0] : new UnionType(nonNullish);
+            }
+        }
+
         _bindingComputedPropertyKeyTypes[computed] = type;
         return type;
     }
@@ -8652,6 +8690,7 @@ public sealed partial class Checker
     {
         if (name is ComputedPropertyNameSyntax computed)
         {
+            CheckComputedPropertyName(computed);
             var keyType = EvaluateBindingComputedPropertyName(computed);
             var isUniqueSymbol = IsUniqueSymbolKeyExpression(computed.Expression);
             var computedPropertyName = TryGetStaticPropertyNameFromKeyType(keyType);
@@ -8735,6 +8774,17 @@ public sealed partial class Checker
             return PrimitiveType.Any;
         }
 
+        var keyType = TypeRelations.Materialize(key.Type);
+        if (keyType is UnionType keyUnion)
+        {
+            return ResolveDynamicObjectBindingElementTypeForUnionKey(
+                source,
+                key,
+                keyUnion,
+                reportErrors,
+                out matched);
+        }
+
         if (source is TypeParameterType { Constraint: not null } parameter)
         {
             return ResolveDynamicObjectBindingElementType(parameter.Constraint, key, reportErrors, out matched);
@@ -8776,7 +8826,6 @@ public sealed partial class Checker
 
         if (source is ObjectType objectType)
         {
-            var keyType = TypeRelations.Materialize(key.Type);
             var indexValueType = objectType.GetIndexValueType(keyType) ??
                 (keyType.IsAny ? objectType.GetIndexValueType(PrimitiveType.String) : null);
             if (indexValueType is not null)
@@ -8804,12 +8853,73 @@ public sealed partial class Checker
         return PrimitiveType.Any;
     }
 
+    private TsType ResolveDynamicObjectBindingElementTypeForUnionKey(
+        TsType source,
+        ObjectDestructuringKey key,
+        UnionType keyUnion,
+        bool reportErrors,
+        out bool matched)
+    {
+        matched = false;
+        var parts = new List<TsType>(keyUnion.Types.Count);
+        foreach (var member in keyUnion.Types)
+        {
+            var materializedMember = TypeRelations.Materialize(member);
+            if (!StrictNullChecks &&
+                materializedMember is PrimitiveType { DisplayName: "null" or "undefined" })
+            {
+                continue;
+            }
+
+            var part = ResolveDynamicObjectBindingElementType(
+                source,
+                key with { Type = materializedMember },
+                reportErrors,
+                out var memberMatched);
+            matched |= memberMatched;
+            if (!part.IsNever)
+            {
+                parts.Add(part);
+            }
+        }
+
+        return parts.Count switch
+        {
+            0 => PrimitiveType.Any,
+            1 => parts[0],
+            _ => new UnionType(parts),
+        };
+    }
+
     private void ReportMissingObjectIndexSignature(TsType source, ObjectDestructuringKey key)
     {
         var keyType = TypeRelations.Materialize(key.Type);
-        var isSymbolKey = keyType is PrimitiveType { DisplayName: "symbol" } ||
-            keyType is LiteralType { BaseType.DisplayName: "symbol" };
-        if (isSymbolKey)
+        if (keyType is ErrorType || keyType is PrimitiveType { IsNever: true })
+        {
+            return;
+        }
+
+        if (keyType is PrimitiveType { DisplayName: "string" or "number" } primitiveKey)
+        {
+            Report(
+                key.ErrorSpan,
+                2537,
+                DiagnosticMessages.Format(2537, source.DisplayName, primitiveKey.DisplayName));
+            return;
+        }
+
+        if (keyType is LiteralType literalKey &&
+            literalKey.BaseType.DisplayName is "string" or "number")
+        {
+            Report(
+                key.ErrorSpan,
+                2339,
+                DiagnosticMessages.Format(2339, Unquote(literalKey.Value), source.DisplayName));
+            return;
+        }
+
+        if (keyType is PrimitiveType { DisplayName: "symbol" } ||
+            keyType is LiteralType { BaseType.DisplayName: "symbol" })
         {
             // Provenance: pinned typescript-go internal/checker/checker.go
             // getPropertyTypeForIndexType reports TS2538 for symbol/unique-symbol keys when
@@ -8821,13 +8931,10 @@ public sealed partial class Checker
             return;
         }
 
-        if (keyType is PrimitiveType { DisplayName: "string" or "number" })
-        {
-            Report(
-                key.ErrorSpan,
-                2537,
-                DiagnosticMessages.Format(2537, source.DisplayName, keyType.DisplayName));
-        }
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // getPropertyTypeForIndexType ends with TS2538 for non-indexable computed keys
+        // (any, unknown, boolean, object, null, undefined, and other object/type values).
+        Report(key.ErrorSpan, 2538, DiagnosticMessages.Format(2538, keyType.DisplayName));
     }
 
     // Provenance: pinned typescript-go 89d5d5b internal/checker/checker.go getRestType.
@@ -12690,7 +12797,7 @@ public sealed partial class Checker
                                     setterName);
                             }
                         }
-                        else if (Strict &&
+                        else if (NoImplicitAny &&
                                  (setter.Parameters.Count == 0 || setter.Parameters[0].Type is null))
                         {
                             Report(setter.Name.Span, 7032, DiagnosticMessages.Format(7032, setterName));

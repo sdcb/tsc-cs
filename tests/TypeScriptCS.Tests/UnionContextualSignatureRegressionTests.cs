@@ -75,6 +75,49 @@ public sealed class UnionContextualSignatureRegressionTests
             static diagnostic => diagnostic.Code == 2362);
     }
 
+    [Fact]
+    public void OverloadedContextualSignaturesHonorNoImplicitAnyForIdentifiers()
+    {
+        const string dual = "interface Dual { (x: number): void; (y: number): void; }\n";
+        var sources = new[]
+        {
+            dual + "const f: Dual = (x) => {};\n",
+            dual + "const f: Dual = function(x) {};\n",
+            dual + "declare function call(cb: Dual): void; call((x) => {});\n",
+            dual + "declare function call(cb: Dual): void; call(function(x) {});\n",
+            dual + "const o: { m: Dual } = { m(x) {} };\n",
+        };
+
+        foreach (var source in sources)
+        {
+            Assert.Empty(Compile(source, strict: false, noImplicitAny: true));
+            Assert.Empty(Compile(source, strict: true, noImplicitAny: false));
+            Assert.Empty(Compile(source, strict: true, noImplicitAny: true));
+        }
+    }
+
+    [Fact]
+    public void OverloadedContextualSignaturesHonorNoImplicitAnyForBindingPatterns()
+    {
+        const string dual =
+            "interface Dual { (arg: { x: number }): void; (arg: { x: number }): void; }\n";
+        var sources = new[]
+        {
+            dual + "const f: Dual = ({ x }) => {};\n",
+            dual + "const f: Dual = function({ x }) {};\n",
+            dual + "declare function call(cb: Dual): void; call(({ x }) => {});\n",
+            dual + "declare function call(cb: Dual): void; call(function({ x }) {});\n",
+            dual + "const o: { m: Dual } = { m({ x }) {} };\n",
+        };
+
+        foreach (var source in sources)
+        {
+            Assert.Empty(Compile(source, strict: false, noImplicitAny: true));
+            Assert.Empty(Compile(source, strict: true, noImplicitAny: false));
+            Assert.Empty(Compile(source, strict: true, noImplicitAny: true));
+        }
+    }
+
     private static (int Line, int Column, int Code, string Message)[] Compile(
         string source,
         bool strict,
