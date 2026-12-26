@@ -6128,24 +6128,8 @@ public sealed partial class Checker
             case TupleType tuple:
                 if (TryParseCanonicalTupleIndex(propertyName, out var position))
                 {
-                    if (position >= 0 && position < tuple.ElementTypes.Count)
-                    {
-                        exists = true;
-                        var elementType = tuple.ElementTypes[position];
-                        return tuple.IsRestElement(position) &&
-                            TryGetIterableElementType(elementType, out var projectedRestElement)
-                            ? projectedRestElement
-                            : elementType;
-                    }
-
-                    if (TryGetTupleRestElementType(tuple, out var restElementType))
-                    {
-                        exists = true;
-                        return restElementType;
-                    }
-
-                    exists = false;
-                    return PrimitiveType.Undefined;
+                    var elementType = GetTupleFlowElementTypeAtPosition(tuple, position, out exists);
+                    return exists ? elementType : PrimitiveType.Undefined;
                 }
 
                 exists = TryGetPropertyType(tuple, propertyName, out var tuplePropertyType);
@@ -6232,6 +6216,187 @@ public sealed partial class Checker
                 exists = false;
                 return PrimitiveType.Undefined;
         }
+    }
+
+    private readonly record struct FlowTupleLayoutItem(TsType Type, bool IsVariable);
+
+    private static TsType GetTupleFlowElementTypeAtPosition(
+        TupleType tuple,
+        int position,
+        out bool exists)
+    {
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // getTupleElementTypeOutOfStartCount/getRestTypeOfTupleType. Tuple normalization
+        // flattens tuple rest carriers; once a variable rest is reached, numeric indexing
+        // uses the union of the rest slice rather than the syntactic carrier slot.
+        var layouts = BuildFlowTupleLayouts(tuple, depth: 0);
+        var resultTypes = new List<TsType>();
+        var sawPosition = false;
+        foreach (var layout in layouts)
+        {
+            var firstVariable = layout.FindIndex(static item => item.IsVariable);
+            if (firstVariable >= 0)
+            {
+                if (position < firstVariable)
+                {
+                    sawPosition = true;
+                    resultTypes.Add(layout[position].Type);
+                    continue;
+                }
+
+                sawPosition = true;
+                var tailTypes = new TsType[layout.Count - firstVariable];
+                for (var i = firstVariable; i < layout.Count; i++)
+                {
+                    tailTypes[i - firstVariable] = layout[i].Type;
+                }
+
+                resultTypes.Add(tailTypes.Length == 1
+                    ? tailTypes[0]
+                    : UnionType.CreateFromResolvedTypes(tailTypes));
+                continue;
+            }
+
+            if (position >= 0 && position < layout.Count)
+            {
+                sawPosition = true;
+                resultTypes.Add(layout[position].Type);
+            }
+            else if (sawPosition)
+            {
+                resultTypes.Add(PrimitiveType.Undefined);
+            }
+        }
+
+        exists = sawPosition;
+        if (!exists)
+        {
+            return PrimitiveType.Undefined;
+        }
+
+        // A union of rest carriers can normalize into alternatives where one branch
+        // is out of range while another has a value; preserve that implicit undefined.
+        if (resultTypes.Count < layouts.Count)
+        {
+            resultTypes.Add(PrimitiveType.Undefined);
+        }
+
+        return resultTypes.Count == 1
+            ? resultTypes[0]
+            : UnionType.CreateFromResolvedTypes(resultTypes.ToArray());
+    }
+
+    private static List<List<FlowTupleLayoutItem>> BuildFlowTupleLayouts(TupleType tuple, int depth)
+    {
+        var layouts = new List<List<FlowTupleLayoutItem>> { new() };
+        if (depth > 16)
+        {
+            foreach (var layout in layouts)
+            {
+                for (var i = 0; i < tuple.ElementTypes.Count; i++)
+                {
+                    var element = tuple.ElementTypes[i];
+                    layout.Add(tuple.IsRestElement(i)
+                        ? new FlowTupleLayoutItem(TypeRelations.ProjectTupleRestCarrierElementType(element), IsVariable: true)
+                        : new FlowTupleLayoutItem(element, IsVariable: false));
+                }
+            }
+
+            return layouts;
+        }
+
+        for (var i = 0; i < tuple.ElementTypes.Count; i++)
+        {
+            var element = tuple.ElementTypes[i];
+            if (!tuple.IsRestElement(i))
+            {
+                foreach (var layout in layouts)
+                {
+                    layout.Add(new FlowTupleLayoutItem(element, IsVariable: false));
+                }
+
+                continue;
+            }
+
+            var segments = BuildFlowRestCarrierLayouts(element, depth + 1);
+            var combined = new List<List<FlowTupleLayoutItem>>(layouts.Count * segments.Count);
+            foreach (var layout in layouts)
+            {
+                foreach (var segment in segments)
+                {
+                    if (combined.Count >= 64)
+                    {
+                        break;
+                    }
+
+                    var next = new List<FlowTupleLayoutItem>(layout.Count + segment.Count);
+                    next.AddRange(layout);
+                    next.AddRange(segment);
+                    combined.Add(next);
+                }
+            }
+
+            layouts = combined;
+        }
+
+        return layouts;
+    }
+
+    private static List<List<FlowTupleLayoutItem>> BuildFlowRestCarrierLayouts(TsType rawCarrier, int depth)
+    {
+        var carrier = TypeRelations.Materialize(rawCarrier);
+        if (carrier is TypeParameterType parameter &&
+            (parameter.ActualConstraint ?? parameter.Constraint) is { } constraint)
+        {
+            return BuildFlowRestCarrierLayouts(constraint, depth + 1);
+        }
+
+        if (carrier is TupleType nestedTuple)
+        {
+            return BuildFlowTupleLayouts(nestedTuple, depth + 1);
+        }
+
+        if (carrier is UnionType union)
+        {
+            var layouts = new List<List<FlowTupleLayoutItem>>();
+            foreach (var member in union.Types)
+            {
+                var materializedMember = TypeRelations.Materialize(member);
+                if (materializedMember is TupleType memberTuple)
+                {
+                    foreach (var nestedLayout in BuildFlowTupleLayouts(memberTuple, depth + 1))
+                    {
+                        if (layouts.Count < 64)
+                        {
+                            layouts.Add(nestedLayout);
+                        }
+                    }
+                }
+                else if (layouts.Count < 64)
+                {
+                    layouts.Add(
+                    [
+                        new FlowTupleLayoutItem(
+                            TypeRelations.ProjectTupleRestCarrierElementType(member),
+                            IsVariable: true),
+                    ]);
+                }
+            }
+
+            if (layouts.Count > 0)
+            {
+                return layouts;
+            }
+        }
+
+        return
+        [
+            [
+                new FlowTupleLayoutItem(
+                    TypeRelations.ProjectTupleRestCarrierElementType(carrier),
+                    IsVariable: true),
+            ],
+        ];
     }
 
     private TsType GetPropertyPathTypeForNarrowing(
