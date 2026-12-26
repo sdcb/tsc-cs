@@ -87,8 +87,10 @@ subsequently rerun serially over the complete cleaned gate set in
 | Real projects `20261223` check | **4/4 semantic/diagnostic PASS** (`ts-pattern`, `type-fest`, `zod`, `fp-ts`); raw byte exact 1/4 because three non-empty outputs differ only by CRLF |
 | Real projects r6 exploratory | **0/4 pass**, not counted as a gate: `routing-controllers` unhandled stack exhaustion, `ts-essentials` extra TS2536, `vue` 119 extra diagnostics, `hono` 90 s timeout |
 
-r3/r4/r5 checkouts remain unavailable under `C:/Users/sdfly/scratch/tsc-cs-real-projects`
-and are not counted as passes.
+At that checkpoint r3/r4/r5 formal evidence was missing and not counted as passes. A later
+20:54 audit confirmed the 20 strict/r3/r4/r5/r6 batch checkouts exist clean in scratch batch
+roots with matching source hashes; what remains outstanding is their formal rerun evidence on
+the current frozen AOT.
 
 ### Performance regression check
 

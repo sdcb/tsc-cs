@@ -94,8 +94,10 @@ serially over the complete curated, held-out v1–v9 and 16-seed robustness set 
 | Real projects r6 exploratory | 0/4 pass; `routing-controllers` stack exhaustion, `ts-essentials` +1 TS2536, `vue` +119 diagnostics, `hono` 90 s timeout |
 
 `zod` check now exits 2 with exactly the two oracle `captureStackTrace` `TS2339`
-diagnostics in roughly 11–15 s; the 90 s timeout is gone. r3/r4/r5 checkouts are missing and
-remain unavailable, not counted as passes.
+diagnostics in roughly 11–15 s; the 90 s timeout is gone. At that checkpoint r3/r4/r5 formal
+frozen-AOT evidence was missing, not counted as passes; a later 20:54 audit confirmed the 20
+strict/r3/r4/r5/r6 batch checkouts exist clean in scratch batch roots, leaving only their
+current-frozen-AOT rerun evidence outstanding.
 
 ### 3800X performance regression validation
 
