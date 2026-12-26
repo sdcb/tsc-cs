@@ -23,6 +23,7 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'process-tree-job.ps1')
 
 $repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $challengeRoot = Join-Path $repoRoot 'artifacts\vscode-challenge'
@@ -193,26 +194,39 @@ function Get-ProcessResult(
     if (-not $process.Start()) {
         throw "Failed to start $Executable"
     }
-    $stdoutTask = $process.StandardOutput.ReadToEndAsync()
-    $stderrTask = $process.StandardError.ReadToEndAsync()
-    $timedOut = $false
-    if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
-        $timedOut = $true
-        try { $process.Kill($true) } catch { }
-        $process.WaitForExit()
-    }
-    $stopwatch.Stop()
-    $stdout = $stdoutTask.GetAwaiter().GetResult()
-    $stderr = $stderrTask.GetAwaiter().GetResult()
-    $exitCode = if ($timedOut) { -1 } else { $process.ExitCode }
-    $process.Dispose()
+    $job = [TypeScriptCS.Eng.ProcessTreeJob]::TryAttach($process)
+    try {
+        $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+        $stderrTask = $process.StandardError.ReadToEndAsync()
+        $timedOut = $false
+        if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
+            $timedOut = $true
+            try { $process.Kill($true) } catch { }
+            $process.WaitForExit()
+        }
+        $stopwatch.Stop()
+        $stdout = $stdoutTask.GetAwaiter().GetResult()
+        $stderr = $stderrTask.GetAwaiter().GetResult()
+        $exitCode = if ($timedOut) { -1 } else { $process.ExitCode }
 
-    return [ordered]@{
-        exitCode = $exitCode
-        timedOut = $timedOut
-        elapsedMs = [Math]::Round($stopwatch.Elapsed.TotalMilliseconds, 3)
-        stdout = $stdout
-        stderr = $stderr
+        return [ordered]@{
+            exitCode = $exitCode
+            timedOut = $timedOut
+            elapsedMs = [Math]::Round($stopwatch.Elapsed.TotalMilliseconds, 3)
+            stdout = $stdout
+            stderr = $stderr
+        }
+    }
+    finally {
+        if ($null -ne $job) { $job.Dispose() }
+        try {
+            if (-not $process.HasExited) {
+                try { $process.Kill($true) } catch { }
+                try { $process.WaitForExit() } catch { }
+            }
+        }
+        catch { }
+        $process.Dispose()
     }
 }
 

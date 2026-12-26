@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Text;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
+using TypeScriptCS.Processes;
 
 namespace TypeScriptCS.Conformance;
 
@@ -1267,6 +1268,7 @@ internal sealed class ConformanceRunner
             {
                 return RawProcessResult.Failed("process failed to start");
             }
+            using var job = ProcessTreeJob.TryAttach(process);
 
             var stdoutTask = process.StandardOutput.ReadToEndAsync();
             var stderrTask = process.StandardError.ReadToEndAsync();
@@ -1330,6 +1332,7 @@ internal sealed class ConformanceRunner
         }
         finally
         {
+            ProcessTreeJob.KillIfRunning(process);
             process?.Dispose();
         }
     }
@@ -2237,24 +2240,32 @@ internal sealed class ConformanceRunner
             using var process = Process.Start(startInfo);
             if (process is not null)
             {
-                var outputTask = process.StandardOutput.ReadToEndAsync();
-                var errorTask = process.StandardError.ReadToEndAsync();
-                if (process.WaitForExit(5000))
+                using var job = ProcessTreeJob.TryAttach(process);
+                try
                 {
-                    var output = outputTask.GetAwaiter().GetResult();
-                    _ = errorTask.GetAwaiter().GetResult();
-                    version = output.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries).FirstOrDefault()?.Trim();
+                    var outputTask = process.StandardOutput.ReadToEndAsync();
+                    var errorTask = process.StandardError.ReadToEndAsync();
+                    if (process.WaitForExit(5000))
+                    {
+                        var output = outputTask.GetAwaiter().GetResult();
+                        _ = errorTask.GetAwaiter().GetResult();
+                        version = output.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries).FirstOrDefault()?.Trim();
+                    }
+                    else
+                    {
+                        process.Kill(entireProcessTree: true);
+                        try
+                        {
+                            Task.WhenAll(outputTask, errorTask).Wait(TimeSpan.FromSeconds(1));
+                        }
+                        catch (AggregateException)
+                        {
+                        }
+                    }
                 }
-                else
+                finally
                 {
-                    process.Kill(entireProcessTree: true);
-                    try
-                    {
-                        Task.WhenAll(outputTask, errorTask).Wait(TimeSpan.FromSeconds(1));
-                    }
-                    catch (AggregateException)
-                    {
-                    }
+                    ProcessTreeJob.KillIfRunning(process);
                 }
             }
         }

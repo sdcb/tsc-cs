@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
@@ -435,6 +436,7 @@ public sealed class CliAud0065RegressionTests
             FileName = host,
             WorkingDirectory = workingDirectory,
             UseShellExecute = false,
+            CreateNoWindow = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
         };
@@ -445,22 +447,50 @@ public sealed class CliAud0065RegressionTests
         }
 
         using var process = Process.Start(startInfo) ?? throw new InvalidOperationException("Failed to start the CLI process.");
-        var stdoutTask = process.StandardOutput.ReadToEndAsync();
-        var stderrTask = process.StandardError.ReadToEndAsync();
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         try
         {
-            await process.WaitForExitAsync(timeout.Token);
-        }
-        catch (OperationCanceledException)
-        {
-            process.Kill(entireProcessTree: true);
-            throw new TimeoutException($"CLI probe timed out: {string.Join(' ', arguments)}");
-        }
+            var stdoutTask = process.StandardOutput.ReadToEndAsync();
+            var stderrTask = process.StandardError.ReadToEndAsync();
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            try
+            {
+                await process.WaitForExitAsync(timeout.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                KillProcessTree(process);
+                throw new TimeoutException($"CLI probe timed out: {string.Join(' ', arguments)}");
+            }
 
-        var stdout = (await stdoutTask).Replace("\r\n", "\n");
-        var stderr = (await stderrTask).Replace("\r\n", "\n");
-        return new CliResult(process.ExitCode, stdout, stderr);
+            var stdout = (await stdoutTask).Replace("\r\n", "\n");
+            var stderr = (await stderrTask).Replace("\r\n", "\n");
+            return new CliResult(process.ExitCode, stdout, stderr);
+        }
+        finally
+        {
+            if (!process.HasExited)
+            {
+                KillProcessTree(process);
+            }
+        }
+    }
+
+    private static void KillProcessTree(Process process)
+    {
+        try
+        {
+            if (!process.HasExited)
+            {
+                process.Kill(entireProcessTree: true);
+                process.WaitForExit(5000);
+            }
+        }
+        catch (InvalidOperationException)
+        {
+        }
+        catch (Win32Exception)
+        {
+        }
     }
 
     private sealed record OptionDescriptor(

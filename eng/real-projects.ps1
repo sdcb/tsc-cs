@@ -18,6 +18,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'process-tree-job.ps1')
 if (Test-Path variable:PSNativeCommandUseErrorActionPreference) {
     $PSNativeCommandUseErrorActionPreference = $false
 }
@@ -1215,55 +1216,69 @@ function Invoke-Compiler([string]$Executable, [string]$WorkDirectory, [string]$V
     $process.StartInfo = $startInfo
     $stopwatch = [Diagnostics.Stopwatch]::StartNew()
     [void]$process.Start()
-    $stdoutTask = $process.StandardOutput.ReadToEndAsync()
-    $stderrTask = $process.StandardError.ReadToEndAsync()
-    $peakWorkingSet = 0L
-    $timedOut = $false
-    while (-not $process.HasExited) {
-        try {
-            $process.Refresh()
-            if ($process.WorkingSet64 -gt $peakWorkingSet) {
-                $peakWorkingSet = $process.WorkingSet64
+    $job = [TypeScriptCS.Eng.ProcessTreeJob]::TryAttach($process)
+    try {
+        $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+        $stderrTask = $process.StandardError.ReadToEndAsync()
+        $peakWorkingSet = 0L
+        $timedOut = $false
+        while (-not $process.HasExited) {
+            try {
+                $process.Refresh()
+                if ($process.WorkingSet64 -gt $peakWorkingSet) {
+                    $peakWorkingSet = $process.WorkingSet64
+                }
+            }
+            catch {
+            }
+
+            if ($stopwatch.Elapsed.TotalSeconds -ge $TimeoutSeconds) {
+                $timedOut = $true
+                try { $process.Kill($true) } catch { }
+                break
+            }
+
+            Start-Sleep -Milliseconds 20
+        }
+
+        $process.WaitForExit()
+        $stopwatch.Stop()
+        $stdout = $stdoutTask.GetAwaiter().GetResult()
+        $stderr = $stderrTask.GetAwaiter().GetResult()
+        $artifacts = New-Object System.Collections.Generic.List[object]
+        if ($VariantName -eq 'emit' -and (Test-Path -LiteralPath $emitDirectory)) {
+            foreach ($file in (Get-ChildItem -LiteralPath $emitDirectory -Recurse -File | Sort-Object FullName)) {
+                $artifacts.Add([ordered]@{
+                    path = [IO.Path]::GetRelativePath($emitDirectory, $file.FullName).Replace('\', '/')
+                    bytes = $file.Length
+                    sha256 = Get-FileSha256 $file.FullName
+                })
             }
         }
-        catch {
-        }
 
-        if ($stopwatch.Elapsed.TotalSeconds -ge $TimeoutSeconds) {
-            $timedOut = $true
-            try { $process.Kill($true) } catch { }
-            break
-        }
-
-        Start-Sleep -Milliseconds 20
-    }
-
-    $process.WaitForExit()
-    $stopwatch.Stop()
-    $stdout = $stdoutTask.GetAwaiter().GetResult()
-    $stderr = $stderrTask.GetAwaiter().GetResult()
-    $artifacts = New-Object System.Collections.Generic.List[object]
-    if ($VariantName -eq 'emit' -and (Test-Path -LiteralPath $emitDirectory)) {
-        foreach ($file in (Get-ChildItem -LiteralPath $emitDirectory -Recurse -File | Sort-Object FullName)) {
-            $artifacts.Add([ordered]@{
-                path = [IO.Path]::GetRelativePath($emitDirectory, $file.FullName).Replace('\', '/')
-                bytes = $file.Length
-                sha256 = Get-FileSha256 $file.FullName
-            })
+        return [ordered]@{
+            exitCode = $process.ExitCode
+            timedOut = $timedOut
+            elapsedMs = [Math]::Round($stopwatch.Elapsed.TotalMilliseconds, 3)
+            cpuMs = [Math]::Round($process.TotalProcessorTime.TotalMilliseconds, 3)
+            peakWorkingSetBytes = $peakWorkingSet
+            stdout = $stdout
+            stderr = $stderr
+            stdoutSha256 = Get-StringSha256 $stdout
+            stderrSha256 = Get-StringSha256 $stderr
+            artifacts = $artifacts.ToArray()
         }
     }
-
-    return [ordered]@{
-        exitCode = $process.ExitCode
-        timedOut = $timedOut
-        elapsedMs = [Math]::Round($stopwatch.Elapsed.TotalMilliseconds, 3)
-        cpuMs = [Math]::Round($process.TotalProcessorTime.TotalMilliseconds, 3)
-        peakWorkingSetBytes = $peakWorkingSet
-        stdout = $stdout
-        stderr = $stderr
-        stdoutSha256 = Get-StringSha256 $stdout
-        stderrSha256 = Get-StringSha256 $stderr
-        artifacts = $artifacts.ToArray()
+    finally {
+        if ($null -ne $job) { $job.Dispose() }
+        try {
+            if (-not $process.HasExited) {
+                try { $process.Kill($true) } catch { }
+                try { $process.WaitForExit() } catch { }
+            }
+        }
+        catch { }
+        $process.Dispose()
     }
 }
 

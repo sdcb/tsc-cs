@@ -53,6 +53,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'process-tree-job.ps1')
 $ProgressPreference = 'SilentlyContinue'
 if (Test-Path variable:PSNativeCommandUseErrorActionPreference) {
     $PSNativeCommandUseErrorActionPreference = $false
@@ -448,50 +449,63 @@ function Invoke-ProcessCapture {
         }
     }
 
-    $stdoutTask = $process.StandardOutput.ReadToEndAsync()
-    $stderrTask = $process.StandardError.ReadToEndAsync()
-    $timedOut = $false
-    $timeoutMs = [Math]::Max(1, [int]($TimeoutSeconds * 1000))
-    if (-not $process.WaitForExit($timeoutMs)) {
-        $timedOut = $true
-        try { $process.Kill($true) } catch { try { $process.Kill() } catch { } }
-        try { $process.WaitForExit() } catch { }
-    }
+    $job = [TypeScriptCS.Eng.ProcessTreeJob]::TryAttach($process)
+    try {
+        $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+        $stderrTask = $process.StandardError.ReadToEndAsync()
+        $timedOut = $false
+        $timeoutMs = [Math]::Max(1, [int]($TimeoutSeconds * 1000))
+        if (-not $process.WaitForExit($timeoutMs)) {
+            $timedOut = $true
+            try { $process.Kill($true) } catch { try { $process.Kill() } catch { } }
+            try { $process.WaitForExit() } catch { }
+        }
 
-    $stopwatch.Stop()
-    $cpuMs = 0.0
-    $peakBytes = 0L
-    if ($CollectMetrics) {
-        try { $cpuMs = $process.TotalProcessorTime.TotalMilliseconds } catch { }
+        $stopwatch.Stop()
+        $cpuMs = 0.0
+        $peakBytes = 0L
+        if ($CollectMetrics) {
+            try { $cpuMs = $process.TotalProcessorTime.TotalMilliseconds } catch { }
+            try {
+                if ($IsWindows) {
+                    $peakBytes = [BenchNative]::GetPeakWorkingSetBytes($process.Handle)
+                }
+            }
+            catch { }
+            if ($peakBytes -le 0) {
+                try {
+                    $process.Refresh()
+                    $peakBytes = $process.PeakWorkingSet64
+                }
+                catch { }
+            }
+        }
+
+        $stdout = $stdoutTask.GetAwaiter().GetResult()
+        $stderr = $stderrTask.GetAwaiter().GetResult()
+        $exitCode = $process.ExitCode
+        return [ordered]@{
+            started = $true
+            error = $null
+            exitCode = $exitCode
+            timedOut = $timedOut
+            wallMs = [Math]::Round($stopwatch.Elapsed.TotalMilliseconds, 3)
+            cpuMs = [Math]::Round($cpuMs, 3)
+            peakWorkingSetBytes = [int64]$peakBytes
+            stdout = $stdout
+            stderr = $stderr
+        }
+    }
+    finally {
+        if ($null -ne $job) { $job.Dispose() }
         try {
-            if ($IsWindows) {
-                $peakBytes = [BenchNative]::GetPeakWorkingSetBytes($process.Handle)
+            if (-not $process.HasExited) {
+                try { $process.Kill($true) } catch { try { $process.Kill() } catch { } }
+                try { $process.WaitForExit() } catch { }
             }
         }
         catch { }
-        if ($peakBytes -le 0) {
-            try {
-                $process.Refresh()
-                $peakBytes = $process.PeakWorkingSet64
-            }
-            catch { }
-        }
-    }
-
-    $stdout = $stdoutTask.GetAwaiter().GetResult()
-    $stderr = $stderrTask.GetAwaiter().GetResult()
-    $exitCode = $process.ExitCode
-    $process.Dispose()
-    return [ordered]@{
-        started = $true
-        error = $null
-        exitCode = $exitCode
-        timedOut = $timedOut
-        wallMs = [Math]::Round($stopwatch.Elapsed.TotalMilliseconds, 3)
-        cpuMs = [Math]::Round($cpuMs, 3)
-        peakWorkingSetBytes = [int64]$peakBytes
-        stdout = $stdout
-        stderr = $stderr
+        $process.Dispose()
     }
 }
 

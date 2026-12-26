@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text.Json.Serialization;
+using TypeScriptCS.Processes;
 
 namespace TypeScriptCS.Conformance;
 
@@ -159,24 +160,31 @@ internal static class ProvenanceReader
             {
                 return null;
             }
-
-            var outputTask = process.StandardOutput.ReadToEndAsync();
-            var errorTask = process.StandardError.ReadToEndAsync();
-            if (!process.WaitForExit(5000) || process.ExitCode != 0)
+            using var job = ProcessTreeJob.TryAttach(process);
+            try
             {
-                try
+                var outputTask = process.StandardOutput.ReadToEndAsync();
+                var errorTask = process.StandardError.ReadToEndAsync();
+                if (!process.WaitForExit(5000) || process.ExitCode != 0)
                 {
-                    process.Kill(entireProcessTree: true);
-                }
-                catch (InvalidOperationException)
-                {
+                    try
+                    {
+                        process.Kill(entireProcessTree: true);
+                    }
+                    catch (InvalidOperationException)
+                    {
+                    }
+
+                    return null;
                 }
 
-                return null;
+                _ = errorTask.GetAwaiter().GetResult();
+                return outputTask.GetAwaiter().GetResult();
             }
-
-            _ = errorTask.GetAwaiter().GetResult();
-            return outputTask.GetAwaiter().GetResult();
+            finally
+            {
+                ProcessTreeJob.KillIfRunning(process);
+            }
         }
         catch (Exception exception) when (exception is InvalidOperationException or System.ComponentModel.Win32Exception or IOException)
         {

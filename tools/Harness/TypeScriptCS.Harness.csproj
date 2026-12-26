@@ -6,4 +6,7 @@
     <RootNamespace>TypeScriptCS.Harness</RootNamespace>
     <IsPackable>false</IsPackable>
   </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../Shared/ProcessTreeJob.cs" Link="ProcessTreeJob.cs" />
+  </ItemGroup>
 </Project>

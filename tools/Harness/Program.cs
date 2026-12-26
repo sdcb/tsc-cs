@@ -6,6 +6,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
+using TypeScriptCS.Processes;
 
 namespace TypeScriptCS.Harness;
 
@@ -265,39 +266,47 @@ internal static class Program
         var stopwatch = Stopwatch.StartNew();
         using var process = new Process { StartInfo = startInfo };
         process.Start();
-        var stdoutTask = process.StandardOutput.ReadToEndAsync();
-        var stderrTask = process.StandardError.ReadToEndAsync();
-        await process.WaitForExitAsync();
-        stopwatch.Stop();
-        var cpu = process.TotalProcessorTime;
-        long peakWorkingSet;
+        using var job = ProcessTreeJob.TryAttach(process);
         try
         {
-            process.Refresh();
-            peakWorkingSet = OperatingSystem.IsWindows()
-                ? WindowsProcessMetrics.GetPeakWorkingSet(process.Handle)
-                : process.PeakWorkingSet64;
-        }
-        catch (Exception exception) when (exception is InvalidOperationException or System.ComponentModel.Win32Exception)
-        {
-            peakWorkingSet = 0;
-        }
+            var stdoutTask = process.StandardOutput.ReadToEndAsync();
+            var stderrTask = process.StandardError.ReadToEndAsync();
+            await process.WaitForExitAsync();
+            stopwatch.Stop();
+            var cpu = process.TotalProcessorTime;
+            long peakWorkingSet;
+            try
+            {
+                process.Refresh();
+                peakWorkingSet = OperatingSystem.IsWindows()
+                    ? WindowsProcessMetrics.GetPeakWorkingSet(process.Handle)
+                    : process.PeakWorkingSet64;
+            }
+            catch (Exception exception) when (exception is InvalidOperationException or System.ComponentModel.Win32Exception)
+            {
+                peakWorkingSet = 0;
+            }
 
-        var stdout = NormalizeText(await stdoutTask, directory);
-        var stderr = NormalizeText(await stderrTask, directory);
-        var artifacts = SnapshotArtifacts(outputDirectory);
-        return new RunObservation
+            var stdout = NormalizeText(await stdoutTask, directory);
+            var stderr = NormalizeText(await stderrTask, directory);
+            var artifacts = SnapshotArtifacts(outputDirectory);
+            return new RunObservation
+            {
+                Backend = backend,
+                ExitCode = process.ExitCode,
+                ElapsedMilliseconds = stopwatch.Elapsed.TotalMilliseconds,
+                ProcessorMilliseconds = cpu.TotalMilliseconds,
+                PeakWorkingSetBytes = peakWorkingSet,
+                StandardOutput = stdout,
+                StandardError = stderr,
+                Artifacts = artifacts,
+                OutputFingerprint = ComputeFingerprint(process.ExitCode, stdout, stderr, artifacts),
+            };
+        }
+        finally
         {
-            Backend = backend,
-            ExitCode = process.ExitCode,
-            ElapsedMilliseconds = stopwatch.Elapsed.TotalMilliseconds,
-            ProcessorMilliseconds = cpu.TotalMilliseconds,
-            PeakWorkingSetBytes = peakWorkingSet,
-            StandardOutput = stdout,
-            StandardError = stderr,
-            Artifacts = artifacts,
-            OutputFingerprint = ComputeFingerprint(process.ExitCode, stdout, stderr, artifacts),
-        };
+            ProcessTreeJob.KillIfRunning(process);
+        }
     }
 
     private static async Task<WorkMetricsSummary?> RunWorkMetricsGateAsync(
@@ -341,62 +350,70 @@ internal static class Program
         startInfo.Environment["COMPlus_gcServer"] = options.ServerGc ? "1" : "0";
         using var process = new Process { StartInfo = startInfo };
         process.Start();
-        var stdoutTask = process.StandardOutput.ReadToEndAsync();
-        var stderrTask = process.StandardError.ReadToEndAsync();
-        await process.WaitForExitAsync();
-        var stdout = await stdoutTask;
-        var stderr = await stderrTask;
-        if (process.ExitCode != 0 || !string.IsNullOrWhiteSpace(stdout))
+        using var job = ProcessTreeJob.TryAttach(process);
+        try
         {
-            throw new InvalidOperationException(
-                $"{workload.Name}: work-metrics preflight failed (exit {process.ExitCode}).\nstdout:\n{stdout}\nstderr:\n{stderr}");
-        }
+            var stdoutTask = process.StandardOutput.ReadToEndAsync();
+            var stderrTask = process.StandardError.ReadToEndAsync();
+            await process.WaitForExitAsync();
+            var stdout = await stdoutTask;
+            var stderr = await stderrTask;
+            if (process.ExitCode != 0 || !string.IsNullOrWhiteSpace(stdout))
+            {
+                throw new InvalidOperationException(
+                    $"{workload.Name}: work-metrics preflight failed (exit {process.ExitCode}).\nstdout:\n{stdout}\nstderr:\n{stderr}");
+            }
 
-        var match = WorkMetricsLinePattern.Match(stderr);
-        if (!match.Success)
-        {
-            throw new InvalidOperationException(
-                $"{workload.Name}: work-metrics preflight did not produce the expected metrics line.\nstderr:\n{stderr}");
-        }
+            var match = WorkMetricsLinePattern.Match(stderr);
+            if (!match.Success)
+            {
+                throw new InvalidOperationException(
+                    $"{workload.Name}: work-metrics preflight did not produce the expected metrics line.\nstderr:\n{stderr}");
+            }
 
-        var metrics = new WorkMetricsSummary
-        {
-            Modules = int.Parse(match.Groups["modules"].Value, CultureInfo.InvariantCulture),
-            Libraries = int.Parse(match.Groups["libraries"].Value, CultureInfo.InvariantCulture),
-            TopLevelStatements = int.Parse(match.Groups["statements"].Value, CultureInfo.InvariantCulture),
-            TypeSymbols = int.Parse(match.Groups["types"].Value, CultureInfo.InvariantCulture),
-            ValueSymbols = int.Parse(match.Groups["values"].Value, CultureInfo.InvariantCulture),
-            Diagnostics = int.Parse(match.Groups["diagnostics"].Value, CultureInfo.InvariantCulture),
-            EmittedFiles = int.Parse(match.Groups["emitted"].Value, CultureInfo.InvariantCulture),
-        };
-        var artifacts = SnapshotArtifacts(outputDirectory);
-        var expectedModules = workload.Name switch
-        {
-            "medium" => workload.MediumFileCount,
-            "declarations" => workload.MediumFileCount + (workload.IncludeGeneric ? 1 : 0),
-            "huge-file" => 1,
-            _ => workload.MediumFileCount + (workload.IncludeGeneric ? 1 : 0) + (workload.HugeFileLines > 0 ? 1 : 0),
-        };
-        var minimumStatements = workload.MediumFileCount > 0
-            ? workload.MediumFileCount * 48 + (workload.IncludeGeneric ? 3 : 0)
-            : workload.HugeFileLines;
-        if (metrics.Modules != expectedModules ||
-            metrics.TopLevelStatements < minimumStatements ||
-            metrics.TypeSymbols < workload.MediumFileCount * 24 ||
-            metrics.ValueSymbols < workload.MediumFileCount * 24 + workload.HugeFileLines ||
-            metrics.Diagnostics != 0 ||
-            metrics.EmittedFiles == 0 ||
-            metrics.EmittedFiles != artifacts.Count)
-        {
-            throw new InvalidOperationException(
-                $"{workload.Name}: work-metrics gate failed: modules={metrics.Modules}/{expectedModules} statements={metrics.TopLevelStatements}/{minimumStatements} types={metrics.TypeSymbols}/{workload.MediumFileCount * 24} values={metrics.ValueSymbols}/{workload.MediumFileCount * 24 + workload.HugeFileLines} diagnostics={metrics.Diagnostics} emitted={metrics.EmittedFiles}/{artifacts.Count}.");
-        }
+            var metrics = new WorkMetricsSummary
+            {
+                Modules = int.Parse(match.Groups["modules"].Value, CultureInfo.InvariantCulture),
+                Libraries = int.Parse(match.Groups["libraries"].Value, CultureInfo.InvariantCulture),
+                TopLevelStatements = int.Parse(match.Groups["statements"].Value, CultureInfo.InvariantCulture),
+                TypeSymbols = int.Parse(match.Groups["types"].Value, CultureInfo.InvariantCulture),
+                ValueSymbols = int.Parse(match.Groups["values"].Value, CultureInfo.InvariantCulture),
+                Diagnostics = int.Parse(match.Groups["diagnostics"].Value, CultureInfo.InvariantCulture),
+                EmittedFiles = int.Parse(match.Groups["emitted"].Value, CultureInfo.InvariantCulture),
+            };
+            var artifacts = SnapshotArtifacts(outputDirectory);
+            var expectedModules = workload.Name switch
+            {
+                "medium" => workload.MediumFileCount,
+                "declarations" => workload.MediumFileCount + (workload.IncludeGeneric ? 1 : 0),
+                "huge-file" => 1,
+                _ => workload.MediumFileCount + (workload.IncludeGeneric ? 1 : 0) + (workload.HugeFileLines > 0 ? 1 : 0),
+            };
+            var minimumStatements = workload.MediumFileCount > 0
+                ? workload.MediumFileCount * 48 + (workload.IncludeGeneric ? 3 : 0)
+                : workload.HugeFileLines;
+            if (metrics.Modules != expectedModules ||
+                metrics.TopLevelStatements < minimumStatements ||
+                metrics.TypeSymbols < workload.MediumFileCount * 24 ||
+                metrics.ValueSymbols < workload.MediumFileCount * 24 + workload.HugeFileLines ||
+                metrics.Diagnostics != 0 ||
+                metrics.EmittedFiles == 0 ||
+                metrics.EmittedFiles != artifacts.Count)
+            {
+                throw new InvalidOperationException(
+                    $"{workload.Name}: work-metrics gate failed: modules={metrics.Modules}/{expectedModules} statements={metrics.TopLevelStatements}/{minimumStatements} types={metrics.TypeSymbols}/{workload.MediumFileCount * 24} values={metrics.ValueSymbols}/{workload.MediumFileCount * 24 + workload.HugeFileLines} diagnostics={metrics.Diagnostics} emitted={metrics.EmittedFiles}/{artifacts.Count}.");
+            }
 
-        Console.WriteLine(
-            string.Create(
-                CultureInfo.InvariantCulture,
-                $"Work metrics gate: modules={metrics.Modules} libraries={metrics.Libraries} statements={metrics.TopLevelStatements} types={metrics.TypeSymbols} values={metrics.ValueSymbols} diagnostics={metrics.Diagnostics} emitted={metrics.EmittedFiles}"));
-        return metrics;
+            Console.WriteLine(
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Work metrics gate: modules={metrics.Modules} libraries={metrics.Libraries} statements={metrics.TopLevelStatements} types={metrics.TypeSymbols} values={metrics.ValueSymbols} diagnostics={metrics.Diagnostics} emitted={metrics.EmittedFiles}"));
+            return metrics;
+        }
+        finally
+        {
+            ProcessTreeJob.KillIfRunning(process);
+        }
     }
 
     private static void EnsureEquivalent(Workload workload, RunObservation first, RunObservation second)

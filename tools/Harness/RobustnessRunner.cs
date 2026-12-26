@@ -7,6 +7,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
+using TypeScriptCS.Processes;
 
 namespace TypeScriptCS.Harness;
 
@@ -322,6 +323,7 @@ internal static class RobustnessRunner
                 stopwatch.Stop();
                 return StartErrorResult("process did not start", stopwatch.Elapsed.TotalMilliseconds);
             }
+            using var job = ProcessTreeJob.TryAttach(process);
 
             using var streamCts = new CancellationTokenSource();
             var stdoutTask = stdoutState.ReadAsync(process.StandardOutput, streamCts.Token);
@@ -397,6 +399,17 @@ internal static class RobustnessRunner
         }
         finally
         {
+            try
+            {
+                if (process is { HasExited: false })
+                {
+                    KillProcessTree(process);
+                    process.WaitForExit(5000);
+                }
+            }
+            catch (Exception exception) when (exception is InvalidOperationException or Win32Exception)
+            {
+            }
             process?.Dispose();
         }
     }
