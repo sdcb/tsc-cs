@@ -116,6 +116,35 @@ public sealed class ParserDecoratorAndClassExpressionRecoveryTests
         Assert.Empty(Compile("export default class {}"));
     }
 
+    [Fact]
+    public void LegacyParameterDecoratorEligibilityRejectsClassExpressionsAndGetters()
+    {
+        Assert.Equal(
+            [(2, 31, 1206)],
+            Compile("""
+                declare const dec: any;
+                const X = class { constructor(@dec public private x: number) {} };
+                """, experimentalDecorators: true));
+
+        Assert.Equal(
+            [(2, 15, 1054), (2, 17, 1206), (2, 17, 2369)],
+            Compile("""
+                declare const dec: any;
+                class C { get x(@dec public private v: number) { return 1; } }
+                """, experimentalDecorators: true));
+    }
+
+    [Fact]
+    public void LegacyDecoratedPrivateIdentifierDoesNotLeakModifierError()
+    {
+        Assert.Equal(
+            [(2, 11, 1206), (2, 46, 2322)],
+            Compile("""
+                declare const dec: any;
+                class C { @dec private #x = 1; m(): number { return "bad"; } }
+                """, experimentalDecorators: true));
+    }
+
     private static (int Line, int Column, int Code)[] Compile(
         string source,
         bool experimentalDecorators = false) =>

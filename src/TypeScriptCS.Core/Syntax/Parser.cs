@@ -22,6 +22,7 @@ public sealed class Parser
     private bool _inNamespaceBlock;
     private bool _nextBlockOpensAnonymousModuleBody;
     private bool _currentClassIsAbstract;
+    private bool _currentClassIsDeclaration;
     private int _classMemberListDepth;
     private int _moduleBlockNestingDepth;
     private int _diagnosticCountAtStart;
@@ -2071,7 +2072,9 @@ public sealed class Parser
             _awaitContext = previousAwaitContext;
         }
         var previousClassIsAbstract = _currentClassIsAbstract;
+        var previousClassIsDeclaration = _currentClassIsDeclaration;
         _currentClassIsAbstract = (modifiers & SyntaxModifiers.Abstract) != 0;
+        _currentClassIsDeclaration = true;
         IReadOnlyList<ClassElementSyntax> members;
         try
         {
@@ -2080,6 +2083,7 @@ public sealed class Parser
         finally
         {
             _currentClassIsAbstract = previousClassIsAbstract;
+            _currentClassIsDeclaration = previousClassIsDeclaration;
         }
 
         return new ClassDeclarationSyntax(_source, SpanFrom(start), modifiers, name, typeParameters, heritageClauses, members);
@@ -2116,7 +2120,9 @@ public sealed class Parser
             _awaitContext = previousAwaitContext;
         }
         var previousClassIsAbstract = _currentClassIsAbstract;
+        var previousClassIsDeclaration = _currentClassIsDeclaration;
         _currentClassIsAbstract = (modifiers & SyntaxModifiers.Abstract) != 0;
+        _currentClassIsDeclaration = false;
         IReadOnlyList<ClassElementSyntax> members;
         try
         {
@@ -2125,6 +2131,7 @@ public sealed class Parser
         finally
         {
             _currentClassIsAbstract = previousClassIsAbstract;
+            _currentClassIsDeclaration = previousClassIsDeclaration;
         }
 
         return new ClassExpressionSyntax(_source, SpanFrom(start), name, typeParameters, heritageClauses, members, modifiers);
@@ -2402,7 +2409,11 @@ public sealed class Parser
             var accessorKind = _current.Kind;
             NextToken();
             var name = ParsePropertyName();
-            var parameters = ParseParameters(allowLegacyParameterDecorators: _experimentalDecorators);
+            var parameters = ParseParameters(
+                allowLegacyParameterDecorators:
+                    _experimentalDecorators &&
+                    _currentClassIsDeclaration &&
+                    accessorKind == SyntaxKind.SetKeyword);
             TypeSyntax? returnType = null;
             if (Take(SyntaxKind.ColonToken))
             {
@@ -2428,7 +2439,8 @@ public sealed class Parser
             NextToken();
             var typeParameters = ParseTypeParameters(TypeParameterOwnerKind.ConstOnly);
             var hasParameterList = At(SyntaxKind.OpenParenToken);
-            var parameters = ParseParameters(allowLegacyParameterDecorators: _experimentalDecorators);
+            var parameters = ParseParameters(
+                allowLegacyParameterDecorators: _experimentalDecorators && _currentClassIsDeclaration);
             TypeSyntax? returnType = null;
             if (Take(SyntaxKind.ColonToken))
             {
@@ -2485,7 +2497,10 @@ public sealed class Parser
         {
             var isAsync = (modifiers & SyntaxModifiers.Async) != 0;
             var typeParameters = ParseTypeParameters(TypeParameterOwnerKind.ConstOnly);
-            var parameters = ParseParameters(isGenerator, isAsync, _experimentalDecorators);
+            var parameters = ParseParameters(
+                isGenerator,
+                isAsync,
+                _experimentalDecorators && _currentClassIsDeclaration);
             TypeSyntax? returnType = null;
             if (Take(SyntaxKind.ColonToken))
             {
@@ -2633,7 +2648,8 @@ public sealed class Parser
         bool isAbstractClass)
     {
         if (modifierNodes.Count == 0 ||
-            nodeKind == SyntaxKind.Constructor && parsedModifiers.Decorators.Count != 0)
+            nodeKind == SyntaxKind.Constructor && parsedModifiers.Decorators.Count != 0 ||
+            _experimentalDecorators && parsedModifiers.Decorators.Count != 0 && isPrivateIdentifierMember)
         {
             return false;
         }
