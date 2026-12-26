@@ -118,7 +118,7 @@ public sealed class IdentifierNameSyntax : NameSyntax
     public override string Text => Value;
     public override string Value => _decodedText ??= DecodeIdentifierValue(Source.ToString(Span));
 
-    private static string DecodeIdentifierValue(string text)
+    internal static string DecodeIdentifierValue(string text)
     {
         if (text.IndexOf('\\') < 0)
         {
@@ -1396,7 +1396,7 @@ public sealed class IdentifierExpressionSyntax(
     private string? _decodedText;
 
     public override string Text => Value;
-    public override string Value => _decodedText ??= Source.ToString(Span);
+    public override string Value => _decodedText ??= IdentifierNameSyntax.DecodeIdentifierValue(Source.ToString(Span));
 }
 
 public sealed class LiteralExpressionSyntax(SourceText source, TextSpan span, SyntaxKind kind, string? value = null)

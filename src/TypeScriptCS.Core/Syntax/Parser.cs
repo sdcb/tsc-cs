@@ -3742,7 +3742,7 @@ public sealed class Parser
         // `await` in an [Await] context reports TS1003 and is left unconsumed.
         if (IsIdentifier(_current.Kind))
         {
-            var token = ConsumeToken();
+            var token = ConsumeIdentifierToken();
             return new IdentifierNameSyntax(_source, token.Span, token.Kind != SyntaxKind.Identifier);
         }
 
@@ -4527,7 +4527,7 @@ public sealed class Parser
 
         if (_current.Kind == SyntaxKind.Identifier || _current.Kind.IsKeyword())
         {
-            var token = ConsumeToken();
+            var token = ConsumeIdentifierToken();
             return new IdentifierNameSyntax(_source, token.Span, token.Kind != SyntaxKind.Identifier);
         }
 
@@ -5627,7 +5627,7 @@ public sealed class Parser
     {
         if (_current.Kind == SyntaxKind.Identifier)
         {
-            var token = ConsumeToken();
+            var token = ConsumeIdentifierToken();
             return new IdentifierNameSyntax(_source, token.Span);
         }
 
@@ -5649,7 +5649,7 @@ public sealed class Parser
 
         if (_current.Kind.IsKeyword())
         {
-            var token = ConsumeToken();
+            var token = ConsumeIdentifierToken();
             return new IdentifierNameSyntax(_source, token.Span, isKeyword: true);
         }
 
@@ -6652,7 +6652,7 @@ public sealed class Parser
 
         if (IsIdentifier(_current.Kind))
         {
-            var token = ConsumeToken();
+            var token = ConsumeIdentifierToken();
             return new IdentifierExpressionSyntax(_source, token.Span);
         }
 
@@ -7233,7 +7233,7 @@ public sealed class Parser
     {
         if (At(SyntaxKind.Identifier) || _current.Kind.IsKeyword())
         {
-            var token = ConsumeToken();
+            var token = ConsumeIdentifierToken();
             return new IdentifierNameSyntax(_source, token.Span, token.Kind != SyntaxKind.Identifier);
         }
 
@@ -7244,7 +7244,7 @@ public sealed class Parser
     {
         if (IsIdentifierToken(_current.Kind))
         {
-            var token = ConsumeToken();
+            var token = ConsumeIdentifierToken();
             if (recordReservedAwait && _awaitContext && token.Kind == SyntaxKind.AwaitKeyword)
             {
                 RecordReservedAwaitIdentifier(token.Span);
@@ -8315,6 +8315,19 @@ public sealed class Parser
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private Token ConsumeIdentifierToken()
+    {
+        // Provenance: pinned typescript-go Parser.createIdentifierWithDiagnostic consumes
+        // identifier-or-keyword tokens via nextTokenWithoutCheck. A keyword spelling with
+        // an escape is valid in identifier/name positions; TS1260 is only produced when
+        // the token is consumed as a grammar keyword or modifier.
+        var token = _current;
+        _lastEnd = token.End;
+        AdvanceToken();
+        return token;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void MatchSemicolon()
     {
         if (At(SyntaxKind.SemicolonToken))
@@ -8340,6 +8353,12 @@ public sealed class Parser
             _diagnostics.ReportError(_source, _current.Span, 1260, DiagnosticMessages.Format(1260));
         }
 
+        AdvanceToken();
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void AdvanceToken()
+    {
         if (_hasBufferedNext)
         {
             _hasBufferedNext = false;

@@ -38,4 +38,17 @@ public sealed class EscapedKeywordParserRegressionTests
             target: "esnext",
             strict: true));
     }
+
+    [Fact]
+    public void EscapedKeywordSpellingIsDecodedForIdentifierReferences()
+    {
+        Assert.Empty(TestCompiler.CompileDiagnostics("""
+            const \u0061sync = 1;
+            function f(\u0061sync: number) { return \u0061sync; }
+            const o = { \u0061sync: 1 };
+            const value = o.\u0061sync;
+            """,
+            target: "esnext",
+            strict: true));
+    }
 }
