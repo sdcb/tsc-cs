@@ -298,6 +298,36 @@ public sealed class ModernEmitterPrecisionTests
     }
 
     [Fact]
+    public void PreservesBindingPatternTrailingCommasAndTriviaComments()
+    {
+        static string EmitSource(string source)
+        {
+            var diagnostics = new DiagnosticBag();
+            var syntax = Parser.ParseSourceFile(SourceText.FromString(source, "index.ts"), diagnostics);
+            return new JavaScriptEmitter(new JavaScriptEmitOptions("esnext", "es2020")).Emit(syntax);
+        }
+
+        Assert.Equal(
+            "\"use strict\";\nconst [...a,] = [1];\n",
+            EmitSource("const [...a,] = [1];\n"));
+        Assert.Equal(
+            "\"use strict\";\nconst [...a /*c*/,] = [];\n",
+            EmitSource("const [...a /*c*/,] = [];\n"));
+        Assert.Equal(
+            "\"use strict\";\nconst [a /* tail */] = [1];\n",
+            EmitSource("const [a /* tail */] = [1];\n"));
+        Assert.Equal(
+            "\"use strict\";\nconst { x: y, /* tail */ } = { x: 1 };\n",
+            EmitSource("const { x: y, /* tail */ } = { x: 1 };\n"));
+        Assert.Equal(
+            "\"use strict\";\nconst { x: y /* mid */, } = { x: 1 };\n",
+            EmitSource("const { x: y /* mid */, } = { x: 1 };\n"));
+        Assert.Equal(
+            "\"use strict\";\nconst { x: [...a,] } = { x: [1] };\n",
+            EmitSource("const { x: [...a,] } = { x: [1] };\n"));
+    }
+
+    [Fact]
     public void PreservesTrailingCommaOnlyWhenLastNamedImportIsEmitted()
     {
         const string source = "import { util, type T } from './m';\nimport { a, b, } from './n';\nexport { util, type T, };\nexport { a, b };\n";

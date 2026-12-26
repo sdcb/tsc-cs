@@ -3334,17 +3334,43 @@ public sealed partial class JavaScriptEmitter
                 EnterNode(objectPattern);
                 if (objectPattern.Elements.Count == 0)
                 {
-                    _writer.Write("{}");
+                    var emptyClose = SourceMapRanges.FindLastByte(
+                        objectPattern.Source,
+                        objectPattern.Span.Start,
+                        objectPattern.Span.End,
+                        (byte)'}');
+                    var emptyGapEnd = emptyClose >= 0 ? emptyClose : objectPattern.Span.End;
+                    _writer.Write('{');
+                    EmitCommentsInRange(objectPattern.Source, objectPattern.Span.Start + 1, emptyGapEnd);
+                    _writer.Write('}');
                     ExitNode(objectPattern);
                     break;
                 }
 
-                _writer.Write("{ ");
+                var objectClosePosition = SourceMapRanges.FindLastByte(
+                    objectPattern.Source,
+                    objectPattern.Span.Start,
+                    objectPattern.Span.End,
+                    (byte)'}');
+                var objectGapEnd = objectClosePosition >= 0 ? objectClosePosition : objectPattern.Span.End;
+                _writer.Write('{');
+                EmitCommentsInRange(
+                    objectPattern.Source,
+                    objectPattern.Span.Start + 1,
+                    objectPattern.Elements[0].Span.Start,
+                    pendingBlockSpace: false);
+                if (!_writer.IsAtStartOfLine)
+                {
+                    _writer.Write(' ');
+                }
+
+                var needSpaceBeforeObjectElement = false;
+                var needSpaceBeforeObjectClose = false;
                 for (var i = 0; i < objectPattern.Elements.Count; i++)
                 {
-                    if (i > 0)
+                    if (needSpaceBeforeObjectElement && !_writer.IsAtStartOfLine)
                     {
-                        _writer.Write(", ");
+                        _writer.Write(' ');
                     }
 
                     var element = objectPattern.Elements[i];
@@ -3366,25 +3392,105 @@ public sealed partial class JavaScriptEmitter
                         _writer.Write(" = ");
                         WriteExpression(element.Initializer);
                     }
+
+                    var isLastElement = i + 1 == objectPattern.Elements.Count;
+                    var hasFollowingComma = !isLastElement || objectPattern.TrailingCommaSpan is not null;
+                    var nextBoundary = isLastElement
+                        ? objectGapEnd
+                        : objectPattern.Elements[i + 1].Span.Start;
+                    needSpaceBeforeObjectElement = false;
+                    needSpaceBeforeObjectClose = false;
+                    if (hasFollowingComma)
+                    {
+                        var commaPosition = SourceMapRanges.FindToken(
+                            objectPattern.Source,
+                            element.Span.End,
+                            nextBoundary,
+                            ",");
+                        if (commaPosition < 0)
+                        {
+                            EmitCommentsInRange(
+                                objectPattern.Source,
+                                element.Span.End,
+                                nextBoundary,
+                                pendingBlockSpace: false);
+                            _writer.Write(',');
+                            if (!isLastElement)
+                            {
+                                needSpaceBeforeObjectElement = true;
+                            }
+                            else
+                            {
+                                needSpaceBeforeObjectClose = true;
+                            }
+
+                            continue;
+                        }
+
+                        EmitCommentsInRange(
+                            objectPattern.Source,
+                            element.Span.End,
+                            commaPosition,
+                            pendingBlockSpace: false);
+                        _writer.Write(',');
+                        var wroteAfterComma = EmitCommentsInRange(
+                            objectPattern.Source,
+                            commaPosition + 1,
+                            nextBoundary,
+                            pendingBlockSpace: true);
+                        if (!isLastElement)
+                        {
+                            needSpaceBeforeObjectElement = !wroteAfterComma;
+                        }
+                        else
+                        {
+                            needSpaceBeforeObjectClose = !wroteAfterComma;
+                        }
+                    }
+                    else
+                    {
+                        var wroteTrailingComment = EmitCommentsInRange(
+                            objectPattern.Source,
+                            element.Span.End,
+                            objectGapEnd,
+                            pendingBlockSpace: true);
+                        needSpaceBeforeObjectClose = !wroteTrailingComment;
+                    }
                 }
 
-                if (objectPattern.Elements.Count > 0 &&
-                    HasTrailingCommaAfterItem(objectPattern, objectPattern.Elements[^1]))
+                if (needSpaceBeforeObjectClose && !_writer.IsAtStartOfLine)
                 {
-                    _writer.Write(',');
+                    _writer.Write(' ');
                 }
 
-                _writer.Write(" }");
+                _writer.Write('}');
                 ExitNode(objectPattern);
                 break;
             case ArrayBindingPatternSyntax arrayPattern:
                 EnterNode(arrayPattern);
                 _writer.Write('[');
+                var arrayClosePosition = SourceMapRanges.FindLastByte(
+                    arrayPattern.Source,
+                    arrayPattern.Span.Start,
+                    arrayPattern.Span.End,
+                    (byte)']');
+                var arrayGapEnd = arrayClosePosition >= 0 ? arrayClosePosition : arrayPattern.Span.End;
+                var arrayLeadingComments = EmitCommentsInRange(
+                    arrayPattern.Source,
+                    arrayPattern.Span.Start + 1,
+                    arrayPattern.Elements.Count > 0 ? arrayPattern.Elements[0].Span.Start : arrayGapEnd,
+                    pendingBlockSpace: false);
+                if (arrayLeadingComments && !_writer.IsAtStartOfLine)
+                {
+                    _writer.Write(' ');
+                }
+
+                var needSpaceBeforeArrayElement = false;
                 for (var i = 0; i < arrayPattern.Elements.Count; i++)
                 {
-                    if (i > 0)
+                    if (needSpaceBeforeArrayElement && !_writer.IsAtStartOfLine)
                     {
-                        _writer.Write(", ");
+                        _writer.Write(' ');
                     }
 
                     var element = arrayPattern.Elements[i];
@@ -3397,14 +3503,69 @@ public sealed partial class JavaScriptEmitter
                     if (DeclaredBindingPattern.IsOmittedArrayElement(element))
                     {
                         MapSourcePosition(SourceMapRanges.GetStart(element));
-                        continue;
+                    }
+                    else
+                    {
+                        EmitBindingName(element.Name);
+                        if (element.Initializer is not null)
+                        {
+                            _writer.Write(" = ");
+                            WriteExpression(element.Initializer);
+                        }
                     }
 
-                    EmitBindingName(element.Name);
-                    if (element.Initializer is not null)
+                    var isLastElement = i + 1 == arrayPattern.Elements.Count;
+                    var hasFollowingComma = !isLastElement || arrayPattern.TrailingCommaSpan is not null;
+                    var nextBoundary = isLastElement
+                        ? arrayGapEnd
+                        : arrayPattern.Elements[i + 1].Span.Start;
+                    needSpaceBeforeArrayElement = false;
+                    if (hasFollowingComma)
                     {
-                        _writer.Write(" = ");
-                        WriteExpression(element.Initializer);
+                        var commaPosition = SourceMapRanges.FindToken(
+                            arrayPattern.Source,
+                            element.Span.End,
+                            nextBoundary,
+                            ",");
+                        if (commaPosition < 0)
+                        {
+                            EmitCommentsInRange(
+                                arrayPattern.Source,
+                                element.Span.End,
+                                nextBoundary,
+                                pendingBlockSpace: false);
+                            _writer.Write(',');
+                            if (!isLastElement)
+                            {
+                                needSpaceBeforeArrayElement = true;
+                            }
+
+                            continue;
+                        }
+
+                        EmitCommentsInRange(
+                            arrayPattern.Source,
+                            element.Span.End,
+                            commaPosition,
+                            pendingBlockSpace: false);
+                        _writer.Write(',');
+                        var wroteAfterComma = EmitCommentsInRange(
+                            arrayPattern.Source,
+                            commaPosition + 1,
+                            nextBoundary,
+                            pendingBlockSpace: !isLastElement);
+                        if (!isLastElement)
+                        {
+                            needSpaceBeforeArrayElement = !wroteAfterComma;
+                        }
+                    }
+                    else
+                    {
+                        EmitCommentsInRange(
+                            arrayPattern.Source,
+                            element.Span.End,
+                            arrayGapEnd,
+                            pendingBlockSpace: false);
                     }
                 }
 
