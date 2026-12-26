@@ -5439,6 +5439,11 @@ public sealed partial class Checker
             case ArrayBindingPatternSyntax arrayPattern:
                 foreach (var element in arrayPattern.Elements)
                 {
+                    if (IsOmittedArrayBindingElement(element))
+                    {
+                        continue;
+                    }
+
                     CollectBindingNames(element.Name, names);
                 }
 

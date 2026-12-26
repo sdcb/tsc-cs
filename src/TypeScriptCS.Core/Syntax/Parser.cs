@@ -25,6 +25,7 @@ public sealed class Parser
     private int _classMemberListDepth;
     private int _moduleBlockNestingDepth;
     private int _diagnosticCountAtStart;
+    private ParsingContext _parsingContexts;
     private List<PendingReservedAwaitIdentifier>? _pendingReservedWordDiagnostics;
     private bool _hasBufferedNext;
     private Token _bufferedNext;
@@ -41,6 +42,29 @@ public sealed class Parser
         VarianceOnly,
         VarianceAndConst,
         ConstOnly,
+    }
+
+    // Mirrors the ParsingContext set in pinned typescript-go
+    // internal/parser/parser.go. Only the lists that can enclose a binding pattern
+    // are tracked for parseDelimitedList abort recovery.
+    [Flags]
+    private enum ParsingContext : uint
+    {
+        None = 0,
+        SourceElements = 1u << 0,
+        BlockStatements = 1u << 1,
+        SwitchClauses = 1u << 2,
+        SwitchClauseStatements = 1u << 3,
+        TypeMembers = 1u << 4,
+        ClassMembers = 1u << 5,
+        EnumMembers = 1u << 6,
+        VariableDeclarations = 1u << 7,
+        ObjectBindingElements = 1u << 8,
+        ArrayBindingElements = 1u << 9,
+        ArgumentExpressions = 1u << 10,
+        ObjectLiteralMembers = 1u << 11,
+        ArrayLiteralMembers = 1u << 12,
+        Parameters = 1u << 13,
     }
 
     public Parser(SourceText source, DiagnosticBag diagnostics)
@@ -86,6 +110,7 @@ public sealed class Parser
 
         var previousModuleElementContext = _inModuleElementContext;
         var previousNamespaceBlock = _inNamespaceBlock;
+        var previousParsingContexts = PushParsingContext(ParsingContext.SourceElements);
         _inModuleElementContext = true;
         _inNamespaceBlock = false;
         try
@@ -149,6 +174,7 @@ public sealed class Parser
         {
             _inModuleElementContext = previousModuleElementContext;
             _inNamespaceBlock = previousNamespaceBlock;
+            _parsingContexts = previousParsingContexts;
         }
 
         FlushReservedWordDiagnostics(isExternalModule);
@@ -1805,6 +1831,7 @@ public sealed class Parser
         Expect(SyntaxKind.OpenParenToken, 1005, "'(' expected.");
         var previousGenerator = _inGenerator;
         var previousAwait = _awaitContext;
+        var previousParsingContexts = PushParsingContext(ParsingContext.Parameters);
         _inGenerator = isGenerator;
         _awaitContext = isAsync;
         try
@@ -1853,6 +1880,7 @@ public sealed class Parser
         {
             _inGenerator = previousGenerator;
             _awaitContext = previousAwait;
+            _parsingContexts = previousParsingContexts;
         }
 
         Expect(SyntaxKind.CloseParenToken, 1005, "')' expected.");
@@ -1860,16 +1888,18 @@ public sealed class Parser
         if (trailingCommaSpan is { } trailing && parameters.Count > 0)
         {
             var last = parameters[^1];
-            parameters[^1] = new ParameterSyntax(
-                last.Source,
-                last.Span,
-                last.Modifiers,
-                last.IsRest,
-                last.Name,
-                last.IsOptional,
-                last.Type,
-                last.Initializer,
-                trailing);
+            parameters[^1] = WithDecorators(
+                new ParameterSyntax(
+                    last.Source,
+                    last.Span,
+                    last.Modifiers,
+                    last.IsRest,
+                    last.Name,
+                    last.IsOptional,
+                    last.Type,
+                    last.Initializer,
+                    trailing),
+                last.Decorators);
         }
 
         return parameters;
@@ -2179,6 +2209,7 @@ public sealed class Parser
 
         NextToken();
         _classMemberListDepth++;
+        var previousParsingContexts = PushParsingContext(ParsingContext.ClassMembers);
         try
         {
             while (!At(SyntaxKind.CloseBraceToken) && !At(SyntaxKind.EndOfFileToken))
@@ -2215,6 +2246,7 @@ public sealed class Parser
         finally
         {
             _classMemberListDepth--;
+            _parsingContexts = previousParsingContexts;
         }
     }
 
@@ -2937,12 +2969,14 @@ public sealed class Parser
         // enclosing Yield/Await contexts while parsing enum members.
         var previousGenerator = _inGenerator;
         var previousAwaitContext = _awaitContext;
+        var previousParsingContexts = _parsingContexts;
         _inGenerator = false;
         _awaitContext = false;
         try
         {
         if (Take(SyntaxKind.OpenBraceToken))
         {
+            _parsingContexts |= ParsingContext.EnumMembers;
             while (!At(SyntaxKind.CloseBraceToken) && !At(SyntaxKind.EndOfFileToken))
             {
                 var before = _current.Start;
@@ -2972,6 +3006,7 @@ public sealed class Parser
                 }
             }
 
+            _parsingContexts = previousParsingContexts;
             Expect(SyntaxKind.CloseBraceToken, 1005, "'}' expected.");
         }
         else
@@ -2983,6 +3018,7 @@ public sealed class Parser
         {
             _inGenerator = previousGenerator;
             _awaitContext = previousAwaitContext;
+            _parsingContexts = previousParsingContexts;
         }
 
         return new EnumDeclarationSyntax(_source, SpanFrom(start), modifiers, name, members.ToList());
@@ -3077,6 +3113,7 @@ public sealed class Parser
         var statements = new SyntaxListBuilder<StatementSyntax>();
         var previousModuleElementContext = _inModuleElementContext;
         var previousNamespaceBlock = _inNamespaceBlock;
+        var previousParsingContexts = PushParsingContext(ParsingContext.BlockStatements);
         _inModuleElementContext = true;
         _inNamespaceBlock = inNamespaceBlock;
         _moduleBlockNestingDepth++;
@@ -3115,6 +3152,7 @@ public sealed class Parser
             _moduleBlockNestingDepth--;
             _inModuleElementContext = previousModuleElementContext;
             _inNamespaceBlock = previousNamespaceBlock;
+            _parsingContexts = previousParsingContexts;
         }
 
         Expect(SyntaxKind.CloseBraceToken, 1005, "'}' expected.");
@@ -3194,61 +3232,69 @@ public sealed class Parser
             }
         }
 
-        while (true)
+        var previousParsingContexts = PushParsingContext(ParsingContext.VariableDeclarations);
+        try
         {
-            if (!CanStartVariableDeclaration())
+            while (true)
             {
-                break;
-            }
-
-            var declarationStart = _current.Start;
-            declarations.Add(ParseVariableDeclaration(allowExclamation));
-            if (_current.Start == declarationStart &&
-                !IsVariableDeclarationListTerminator() &&
-                !At(SyntaxKind.CommaToken))
-            {
-                NextToken();
-            }
-
-            trailingCommaStart = null;
-            if (At(SyntaxKind.CommaToken))
-            {
-                trailingCommaStart = _current.Start;
-                NextToken();
-                continue;
-            }
-
-            if (IsVariableDeclarationListTerminator())
-            {
-                break;
-            }
-
-            _diagnostics.ReportError(_source, _current.Span, 1005, "',' expected.");
-            if (!CanStartVariableDeclaration())
-            {
-                if (IsVariableDeclarationListTerminator() || IsStartOfExpressionKind(_current.Kind))
-                {
-                    break;
-                }
-
-                // Mirrors abortParsingListOrMoveToNextToken(PCVariableDeclarations): report the
-                // list recovery diagnostic (deduplicated at the previous position), then skip
-                // tokens until a declarator, list terminator, or enclosing statement resumes.
-                do
-                {
-                    _diagnostics.ReportError(_source, _current.Span, 1134, DiagnosticMessages.Format(1134));
-                    NextToken();
-                }
-                while (!CanStartVariableDeclaration() &&
-                       !IsVariableDeclarationListTerminator() &&
-                       !IsStartOfExpressionKind(_current.Kind) &&
-                       !At(SyntaxKind.EndOfFileToken));
-
                 if (!CanStartVariableDeclaration())
                 {
                     break;
                 }
+
+                var declarationStart = _current.Start;
+                declarations.Add(ParseVariableDeclaration(allowExclamation));
+                if (_current.Start == declarationStart &&
+                    !IsVariableDeclarationListTerminator() &&
+                    !At(SyntaxKind.CommaToken))
+                {
+                    NextToken();
+                }
+
+                trailingCommaStart = null;
+                if (At(SyntaxKind.CommaToken))
+                {
+                    trailingCommaStart = _current.Start;
+                    NextToken();
+                    continue;
+                }
+
+                if (IsVariableDeclarationListTerminator())
+                {
+                    break;
+                }
+
+                _diagnostics.ReportError(_source, _current.Span, 1005, "',' expected.");
+                if (!CanStartVariableDeclaration())
+                {
+                    if (IsVariableDeclarationListTerminator() || IsStartOfExpressionKind(_current.Kind))
+                    {
+                        break;
+                    }
+
+                    // Mirrors abortParsingListOrMoveToNextToken(PCVariableDeclarations): report the
+                    // list recovery diagnostic (deduplicated at the previous position), then skip
+                    // tokens until a declarator, list terminator, or enclosing statement resumes.
+                    do
+                    {
+                        _diagnostics.ReportError(_source, _current.Span, 1134, DiagnosticMessages.Format(1134));
+                        NextToken();
+                    }
+                    while (!CanStartVariableDeclaration() &&
+                           !IsVariableDeclarationListTerminator() &&
+                           !IsStartOfExpressionKind(_current.Kind) &&
+                           !At(SyntaxKind.EndOfFileToken));
+
+                    if (!CanStartVariableDeclaration())
+                    {
+                        break;
+                    }
+                }
             }
+        }
+        finally
+        {
+            _parsingContexts = previousParsingContexts;
         }
 
         if (trailingCommaStart is { } commaStart)
@@ -3314,6 +3360,7 @@ public sealed class Parser
         var statements = new SyntaxListBuilder<StatementSyntax>();
         var previousModuleElementContext = _inModuleElementContext;
         var previousNamespaceBlock = _inNamespaceBlock;
+        var previousParsingContexts = PushParsingContext(ParsingContext.BlockStatements);
         _inModuleElementContext = opensAnonymousModuleBody;
         _inNamespaceBlock = opensAnonymousModuleBody;
         try
@@ -3351,6 +3398,7 @@ public sealed class Parser
         {
             _inModuleElementContext = previousModuleElementContext;
             _inNamespaceBlock = previousNamespaceBlock;
+            _parsingContexts = previousParsingContexts;
         }
 
         Expect(SyntaxKind.CloseBraceToken, 1005, "'}' expected.");
@@ -3619,30 +3667,38 @@ public sealed class Parser
         var start = _current.Start;
         Expect(SyntaxKind.OpenBraceToken, 1005, "'{' expected.");
         var clauses = new SyntaxListBuilder<CaseOrDefaultClauseSyntax>();
-        while (!At(SyntaxKind.CloseBraceToken) && !At(SyntaxKind.EndOfFileToken))
+        var previousParsingContexts = PushParsingContext(ParsingContext.SwitchClauses);
+        try
         {
-            var before = _current.Start;
-            if (At(SyntaxKind.CaseKeyword))
+            while (!At(SyntaxKind.CloseBraceToken) && !At(SyntaxKind.EndOfFileToken))
             {
-                clauses.Add(ParseCaseClause());
-            }
-            else if (At(SyntaxKind.DefaultKeyword))
-            {
-                clauses.Add(ParseDefaultClause());
-            }
-            else
-            {
-                _diagnostics.ReportError(_source, new TextSpan(_current.Start, 0), 1130, DiagnosticMessages.Format(1130));
-                // Provenance: internal/parser/parser.go parseCaseBlock / PCSwitchClauses.
-                // Abort the clause list without consuming so the enclosing statement list
-                // can resume on the unexpected token and report any unmatched brace.
-                return new CaseBlockSyntax(_source, SpanFrom(start), clauses.ToList());
-            }
+                var before = _current.Start;
+                if (At(SyntaxKind.CaseKeyword))
+                {
+                    clauses.Add(ParseCaseClause());
+                }
+                else if (At(SyntaxKind.DefaultKeyword))
+                {
+                    clauses.Add(ParseDefaultClause());
+                }
+                else
+                {
+                    _diagnostics.ReportError(_source, new TextSpan(_current.Start, 0), 1130, DiagnosticMessages.Format(1130));
+                    // Provenance: internal/parser/parser.go parseCaseBlock / PCSwitchClauses.
+                    // Abort the clause list without consuming so the enclosing statement list
+                    // can resume on the unexpected token and report any unmatched brace.
+                    return new CaseBlockSyntax(_source, SpanFrom(start), clauses.ToList());
+                }
 
-            if (_current.Start == before && !At(SyntaxKind.CloseBraceToken) && !At(SyntaxKind.EndOfFileToken))
-            {
-                NextToken();
+                if (_current.Start == before && !At(SyntaxKind.CloseBraceToken) && !At(SyntaxKind.EndOfFileToken))
+                {
+                    NextToken();
+                }
             }
+        }
+        finally
+        {
+            _parsingContexts = previousParsingContexts;
         }
 
         Expect(SyntaxKind.CloseBraceToken, 1005, "'}' expected.");
@@ -3673,6 +3729,7 @@ public sealed class Parser
         var statements = new SyntaxListBuilder<StatementSyntax>();
         var previousModuleElementContext = _inModuleElementContext;
         var previousNamespaceBlock = _inNamespaceBlock;
+        var previousParsingContexts = PushParsingContext(ParsingContext.SwitchClauseStatements);
         _inModuleElementContext = false;
         _inNamespaceBlock = false;
         try
@@ -3704,6 +3761,7 @@ public sealed class Parser
         {
             _inModuleElementContext = previousModuleElementContext;
             _inNamespaceBlock = previousNamespaceBlock;
+            _parsingContexts = previousParsingContexts;
         }
 
         return statements.ToList();
@@ -5134,6 +5192,9 @@ public sealed class Parser
     private IReadOnlyList<TypeElementSyntax> ParseTypeMembersAfterOpenBrace(SyntaxKind closeToken = SyntaxKind.CloseBraceToken)
     {
         var members = new SyntaxListBuilder<TypeElementSyntax>();
+        var previousParsingContexts = PushParsingContext(ParsingContext.TypeMembers);
+        try
+        {
         while (!At(closeToken) && !At(SyntaxKind.EndOfFileToken))
         {
             if (At(SyntaxKind.SemicolonToken) || At(SyntaxKind.CommaToken))
@@ -5327,6 +5388,11 @@ public sealed class Parser
             members.Add(WithDecorators(new PropertySignatureSyntax(_source, SpanFrom(start), modifiers, name, optional, type, initializer), decorators));
             EnsureTypeMemberProgress(start);
         }
+        }
+        finally
+        {
+            _parsingContexts = previousParsingContexts;
+        }
 
         Expect(closeToken, 1005, closeToken == SyntaxKind.CloseBraceToken ? "'}' expected." : "Unterminated type declaration.");
         return members.ToList();
@@ -5470,7 +5536,7 @@ public sealed class Parser
             return new IdentifierNameSyntax(_source, token.Span, isKeyword: true);
         }
 
-        return MissingIdentifier("property name");
+        return MissingIdentifier("Identifier");
     }
 
     private ExpressionSyntax ParseExpression()
@@ -6586,6 +6652,9 @@ public sealed class Parser
         NextToken();
         var elements = new SyntaxListBuilder<ExpressionSyntax>();
         var trailingComma = false;
+        var previousParsingContexts = PushParsingContext(ParsingContext.ArrayLiteralMembers);
+        try
+        {
         while (!At(SyntaxKind.CloseBracketToken) && !At(SyntaxKind.EndOfFileToken))
         {
             if (At(SyntaxKind.CommaToken))
@@ -6626,6 +6695,11 @@ public sealed class Parser
 
             trailingComma = true;
         }
+        }
+        finally
+        {
+            _parsingContexts = previousParsingContexts;
+        }
 
         Expect(SyntaxKind.CloseBracketToken, 1005, "']' expected.");
         return new ArrayLiteralExpressionSyntax(_source, SpanFrom(start), elements.ToList(), trailingComma);
@@ -6636,6 +6710,9 @@ public sealed class Parser
         var start = _current.Start;
         NextToken();
         var properties = new SyntaxListBuilder<ObjectLiteralElementSyntax>();
+        var previousParsingContexts = PushParsingContext(ParsingContext.ObjectLiteralMembers);
+        try
+        {
         while (!At(SyntaxKind.CloseBraceToken) && !At(SyntaxKind.EndOfFileToken))
         {
             var before = _current.Start;
@@ -6754,6 +6831,11 @@ public sealed class Parser
                 }
             }
         }
+        }
+        finally
+        {
+            _parsingContexts = previousParsingContexts;
+        }
 
         Expect(SyntaxKind.CloseBraceToken, 1005, "'}' expected.");
         return new ObjectLiteralExpressionSyntax(_source, SpanFrom(start), properties.ToList());
@@ -6811,6 +6893,9 @@ public sealed class Parser
         trailingCommaSpan = null;
         var result = new SyntaxListBuilder<ExpressionSyntax>();
         Expect(SyntaxKind.OpenParenToken, 1005, "'(' expected.");
+        var previousParsingContexts = PushParsingContext(ParsingContext.ArgumentExpressions);
+        try
+        {
         while (!At(SyntaxKind.CloseParenToken) && !At(SyntaxKind.EndOfFileToken))
         {
             if (At(SyntaxKind.SemicolonToken))
@@ -6868,6 +6953,11 @@ public sealed class Parser
             {
                 trailingCommaSpan = comma.Span;
             }
+        }
+        }
+        finally
+        {
+            _parsingContexts = previousParsingContexts;
         }
 
         Expect(SyntaxKind.CloseParenToken, 1005, "')' expected.");
@@ -7073,75 +7163,245 @@ public sealed class Parser
         return ParseBindingIdentifier(expected, recordReservedAwait: true);
     }
 
+    private ParsingContext PushParsingContext(ParsingContext context)
+    {
+        var previous = _parsingContexts;
+        _parsingContexts = previous | context;
+        return previous;
+    }
+
+    // Provenance: pinned typescript-go internal/parser/parser.go isListElement.
+    private bool IsListElement(ParsingContext context, bool inErrorRecovery)
+    {
+        switch (context)
+        {
+            case ParsingContext.SourceElements:
+            case ParsingContext.BlockStatements:
+            case ParsingContext.SwitchClauseStatements:
+                return !(At(SyntaxKind.SemicolonToken) && inErrorRecovery) && IsStartOfStatement();
+            case ParsingContext.SwitchClauses:
+                return At(SyntaxKind.CaseKeyword) || At(SyntaxKind.DefaultKeyword);
+            case ParsingContext.TypeMembers:
+                return LooksLikeTypeMemberStart();
+            case ParsingContext.ClassMembers:
+                return (At(SyntaxKind.SemicolonToken) && !inErrorRecovery) ||
+                    !At(SyntaxKind.SemicolonToken) && LooksLikeClassElementStart();
+            case ParsingContext.EnumMembers:
+                return At(SyntaxKind.OpenBracketToken) || IsLiteralPropertyName(_current.Kind);
+            case ParsingContext.ObjectBindingElements:
+                return At(SyntaxKind.OpenBracketToken) ||
+                    At(SyntaxKind.DotDotDotToken) ||
+                    IsLiteralPropertyName(_current.Kind);
+            case ParsingContext.VariableDeclarations:
+                return CanStartVariableDeclaration();
+            case ParsingContext.ArrayBindingElements:
+                return At(SyntaxKind.CommaToken) ||
+                    At(SyntaxKind.DotDotDotToken) ||
+                    At(SyntaxKind.OpenBraceToken) ||
+                    At(SyntaxKind.OpenBracketToken) ||
+                    At(SyntaxKind.PrivateIdentifier) ||
+                    IsIdentifierToken(_current.Kind);
+            case ParsingContext.ArgumentExpressions:
+                return At(SyntaxKind.DotDotDotToken) || IsStartOfExpressionKind(_current.Kind);
+            case ParsingContext.ObjectLiteralMembers:
+                return At(SyntaxKind.OpenBracketToken) ||
+                    At(SyntaxKind.AsteriskToken) ||
+                    At(SyntaxKind.DotDotDotToken) ||
+                    At(SyntaxKind.DotToken) ||
+                    IsLiteralPropertyName(_current.Kind);
+            case ParsingContext.ArrayLiteralMembers:
+                return At(SyntaxKind.CommaToken) ||
+                    At(SyntaxKind.DotToken) ||
+                    At(SyntaxKind.DotDotDotToken) ||
+                    IsStartOfExpressionKind(_current.Kind);
+            case ParsingContext.Parameters:
+                return IsStartOfParameter();
+            default:
+                return false;
+        }
+    }
+
+    // Provenance: pinned typescript-go internal/parser/parser.go isListTerminator.
+    private bool IsListTerminator(ParsingContext context)
+    {
+        if (At(SyntaxKind.EndOfFileToken))
+        {
+            return true;
+        }
+
+        switch (context)
+        {
+            case ParsingContext.BlockStatements:
+            case ParsingContext.SwitchClauses:
+            case ParsingContext.TypeMembers:
+            case ParsingContext.ClassMembers:
+            case ParsingContext.EnumMembers:
+            case ParsingContext.ObjectLiteralMembers:
+            case ParsingContext.ObjectBindingElements:
+                return At(SyntaxKind.CloseBraceToken);
+            case ParsingContext.SwitchClauseStatements:
+                return At(SyntaxKind.CloseBraceToken) ||
+                    At(SyntaxKind.CaseKeyword) ||
+                    At(SyntaxKind.DefaultKeyword);
+            case ParsingContext.VariableDeclarations:
+                return CanParseSemicolon() ||
+                    At(SyntaxKind.InKeyword) ||
+                    At(SyntaxKind.OfKeyword) ||
+                    At(SyntaxKind.EqualsGreaterThanToken);
+            case ParsingContext.ArrayLiteralMembers:
+            case ParsingContext.ArrayBindingElements:
+                return At(SyntaxKind.CloseBracketToken);
+            case ParsingContext.ArgumentExpressions:
+                return At(SyntaxKind.CloseParenToken) || At(SyntaxKind.SemicolonToken);
+            case ParsingContext.Parameters:
+                return At(SyntaxKind.CloseParenToken) || At(SyntaxKind.CloseBracketToken);
+            default:
+                return false;
+        }
+    }
+
+    // Provenance: pinned typescript-go internal/parser/parser.go isInSomeParsingContext.
+    private bool IsInSomeParsingContext()
+    {
+        var bits = (uint)_parsingContexts;
+        while (bits != 0)
+        {
+            var bit = bits & (0u - bits);
+            bits &= bits - 1;
+            var context = (ParsingContext)bit;
+            if (IsListElement(context, inErrorRecovery: true) || IsListTerminator(context))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    // Provenance: pinned typescript-go internal/parser/parser.go
+    // abortParsingListOrMoveToNextToken and parsingContextErrors.
+    private bool AbortParsingListOrMoveToNextToken(ParsingContext context)
+    {
+        if (context == ParsingContext.ObjectBindingElements)
+        {
+            _diagnostics.ReportError(_source, _current.Span, 1180, DiagnosticMessages.Format(1180));
+        }
+        else if (context == ParsingContext.ArrayBindingElements)
+        {
+            _diagnostics.ReportError(_source, _current.Span, 1181, DiagnosticMessages.Format(1181));
+        }
+
+        if (IsInSomeParsingContext())
+        {
+            return true;
+        }
+
+        NextToken();
+        return false;
+    }
+
     private ObjectBindingPatternSyntax ParseObjectBindingPattern()
     {
         var start = _current.Start;
         NextToken();
         var elements = new SyntaxListBuilder<BindingElementSyntax>();
         TextSpan? trailingCommaSpan = null;
-        while (!At(SyntaxKind.CloseBraceToken) && !At(SyntaxKind.EndOfFileToken))
+        var previousParsingContexts = PushParsingContext(ParsingContext.ObjectBindingElements);
+        try
         {
-            var before = _current.Start;
-            var elementStart = _current.Start;
-            trailingCommaSpan = null;
-
-            // Mirrors internal/parser/parser.go parseObjectBindingElement: rest elements use
-            // the same property-name/colon/initializer grammar as ordinary binding elements.
-            // The checker owns TS2462/TS2566/TS1186 diagnostics for the invalid rest forms.
-            var isRest = Take(SyntaxKind.DotDotDotToken);
-            var tokenIsBindingIdentifier = IsIdentifierToken(_current.Kind);
-            var first = ParsePropertyName();
-            NameSyntax? propertyName = null;
-            NameSyntax name;
-            if (tokenIsBindingIdentifier &&
-                first is IdentifierNameSyntax identifier &&
-                !At(SyntaxKind.ColonToken))
+            while (true)
             {
-                name = identifier;
-                if (_awaitContext && identifier.Value == "await")
+                if (IsListElement(ParsingContext.ObjectBindingElements, inErrorRecovery: false))
                 {
-                    RecordReservedAwaitIdentifier(identifier.Span);
+                    var elementStart = _current.Start;
+                    trailingCommaSpan = null;
+                    elements.Add(ParseObjectBindingElement());
+                    if (At(SyntaxKind.CommaToken))
+                    {
+                        var comma = ConsumeToken();
+                        if (IsListTerminator(ParsingContext.ObjectBindingElements))
+                        {
+                            trailingCommaSpan = comma.Span;
+                        }
+
+                        continue;
+                    }
+
+                    if (IsListTerminator(ParsingContext.ObjectBindingElements))
+                    {
+                        break;
+                    }
+
+                    _diagnostics.ReportError(_source, new TextSpan(_current.Start, 0), 1005, "',' expected.");
+                    if (_current.Start == elementStart)
+                    {
+                        NextToken();
+                    }
+
+                    continue;
+                }
+
+                if (IsListTerminator(ParsingContext.ObjectBindingElements))
+                {
+                    break;
+                }
+
+                if (AbortParsingListOrMoveToNextToken(ParsingContext.ObjectBindingElements))
+                {
+                    break;
                 }
             }
-            else if (Take(SyntaxKind.ColonToken))
-            {
-                propertyName = first;
-                name = ParseBindingNameOrPattern("Identifier");
-            }
-            else
-            {
-                _diagnostics.ReportError(_source, _current.Span, 1005, "':' expected.");
-                name = new IdentifierNameSyntax(_source, new TextSpan(first.Span.Start, 0));
-            }
-
-            ExpressionSyntax? initializer = null;
-            if (Take(SyntaxKind.EqualsToken))
-            {
-                initializer = ParseAssignmentExpression();
-            }
-
-            elements.Add(new BindingElementSyntax(_source, SpanFrom(elementStart), propertyName, name, isRest, initializer));
-
-            if (At(SyntaxKind.CommaToken))
-            {
-                var comma = ConsumeToken();
-                if (At(SyntaxKind.CloseBraceToken) || At(SyntaxKind.EndOfFileToken))
-                {
-                    trailingCommaSpan = comma.Span;
-                }
-            }
-            else if (!At(SyntaxKind.CloseBraceToken) && !At(SyntaxKind.EndOfFileToken))
-            {
-                _diagnostics.ReportError(_source, new TextSpan(_current.Start, 0), 1005, "',' expected.");
-                if (_current.Start == before)
-                {
-                    NextToken();
-                }
-            }
+        }
+        finally
+        {
+            _parsingContexts = previousParsingContexts;
         }
 
         Expect(SyntaxKind.CloseBraceToken, 1005, "'}' expected.");
         return new ObjectBindingPatternSyntax(_source, SpanFrom(start), elements.ToList(), trailingCommaSpan);
+    }
+
+    private BindingElementSyntax ParseObjectBindingElement()
+    {
+        var elementStart = _current.Start;
+        // Mirrors internal/parser/parser.go parseObjectBindingElement: rest elements use
+        // the same property-name/colon/initializer grammar as ordinary binding elements.
+        // The checker owns TS2462/TS2566/TS1186 diagnostics for the invalid rest forms.
+        var isRest = Take(SyntaxKind.DotDotDotToken);
+        var tokenIsBindingIdentifier = IsIdentifierToken(_current.Kind);
+        var first = ParsePropertyName();
+        NameSyntax? propertyName = null;
+        NameSyntax name;
+        if (tokenIsBindingIdentifier &&
+            first is IdentifierNameSyntax identifier &&
+            !At(SyntaxKind.ColonToken))
+        {
+            name = identifier;
+            if (_awaitContext && identifier.Value == "await")
+            {
+                RecordReservedAwaitIdentifier(identifier.Span);
+            }
+        }
+        else
+        {
+            // Provenance: pinned typescript-go parseObjectBindingElement keeps the parsed
+            // property name and still calls parseIdentifierOrPattern after a missing colon.
+            propertyName = first;
+            if (!Take(SyntaxKind.ColonToken))
+            {
+                _diagnostics.ReportError(_source, _current.Span, 1005, "':' expected.");
+            }
+
+            name = ParseBindingNameOrPattern("Identifier");
+        }
+
+        ExpressionSyntax? initializer = null;
+        if (Take(SyntaxKind.EqualsToken))
+        {
+            initializer = ParseAssignmentExpression();
+        }
+
+        return new BindingElementSyntax(_source, SpanFrom(elementStart), propertyName, name, isRest, initializer);
     }
 
     private ArrayBindingPatternSyntax ParseArrayBindingPattern()
@@ -7150,52 +7410,88 @@ public sealed class Parser
         NextToken();
         var elements = new SyntaxListBuilder<BindingElementSyntax>();
         TextSpan? trailingCommaSpan = null;
-        while (!At(SyntaxKind.CloseBracketToken) && !At(SyntaxKind.EndOfFileToken))
+        var previousParsingContexts = PushParsingContext(ParsingContext.ArrayBindingElements);
+        try
         {
-            var before = _current.Start;
-            if (At(SyntaxKind.CommaToken))
+            while (true)
             {
-                var comma = ConsumeToken();
-                elements.Add(new BindingElementSyntax(_source, comma.Span, null, new IdentifierNameSyntax(_source, comma.Span), false, null));
-                if (At(SyntaxKind.CloseBracketToken) || At(SyntaxKind.EndOfFileToken))
+                if (IsListElement(ParsingContext.ArrayBindingElements, inErrorRecovery: false))
                 {
-                    trailingCommaSpan = comma.Span;
+                    var elementStart = _current.Start;
+                    trailingCommaSpan = null;
+                    elements.Add(ParseArrayBindingElement());
+                    if (At(SyntaxKind.CommaToken))
+                    {
+                        var comma = ConsumeToken();
+                        if (IsListTerminator(ParsingContext.ArrayBindingElements))
+                        {
+                            trailingCommaSpan = comma.Span;
+                        }
+
+                        continue;
+                    }
+
+                    if (IsListTerminator(ParsingContext.ArrayBindingElements))
+                    {
+                        break;
+                    }
+
+                    _diagnostics.ReportError(_source, new TextSpan(_current.Start, 0), 1005, "',' expected.");
+                    if (_current.Start == elementStart)
+                    {
+                        NextToken();
+                    }
+
+                    continue;
                 }
 
-                continue;
-            }
-
-            trailingCommaSpan = null;
-            var elementStart = _current.Start;
-            var isRest = Take(SyntaxKind.DotDotDotToken);
-            var name = ParseBindingNameOrPattern("Identifier");
-            ExpressionSyntax? initializer = null;
-            if (Take(SyntaxKind.EqualsToken))
-            {
-                initializer = ParseAssignmentExpression();
-            }
-
-            elements.Add(new BindingElementSyntax(_source, SpanFrom(elementStart), null, name, isRest, initializer));
-            if (At(SyntaxKind.CommaToken))
-            {
-                var comma = ConsumeToken();
-                if (At(SyntaxKind.CloseBracketToken) || At(SyntaxKind.EndOfFileToken))
+                if (IsListTerminator(ParsingContext.ArrayBindingElements))
                 {
-                    trailingCommaSpan = comma.Span;
+                    break;
+                }
+
+                if (AbortParsingListOrMoveToNextToken(ParsingContext.ArrayBindingElements))
+                {
+                    break;
                 }
             }
-            else if (!At(SyntaxKind.CloseBracketToken) && !At(SyntaxKind.EndOfFileToken))
-            {
-                _diagnostics.ReportError(_source, new TextSpan(_current.Start, 0), 1005, "',' expected.");
-                if (_current.Start == before)
-                {
-                    NextToken();
-                }
-            }
+        }
+        finally
+        {
+            _parsingContexts = previousParsingContexts;
         }
 
         Expect(SyntaxKind.CloseBracketToken, 1005, "']' expected.");
         return new ArrayBindingPatternSyntax(_source, SpanFrom(start), elements.ToList(), trailingCommaSpan);
+    }
+
+    private BindingElementSyntax ParseArrayBindingElement()
+    {
+        var elementStart = _current.Start;
+        if (At(SyntaxKind.CommaToken))
+        {
+            // Go parseArrayBindingElement returns a nameless element without consuming the
+            // comma; parseDelimitedList consumes it next. Retain the synthetic comma name
+            // used by existing emitters/checkers; the binder skips omitted elements.
+            var comma = _current;
+            return new BindingElementSyntax(
+                _source,
+                comma.Span,
+                null,
+                new IdentifierNameSyntax(_source, comma.Span),
+                false,
+                null);
+        }
+
+        var isRest = Take(SyntaxKind.DotDotDotToken);
+        var name = ParseBindingNameOrPattern("Identifier");
+        ExpressionSyntax? initializer = null;
+        if (Take(SyntaxKind.EqualsToken))
+        {
+            initializer = ParseAssignmentExpression();
+        }
+
+        return new BindingElementSyntax(_source, SpanFrom(elementStart), null, name, isRest, initializer);
     }
 
     private bool LooksLikeJsxElementStart()

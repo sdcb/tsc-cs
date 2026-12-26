@@ -1,0 +1,178 @@
+using TypeScriptCS.Diagnostics;
+using TypeScriptCS.Syntax;
+using TypeScriptCS.Text;
+
+namespace TypeScriptCS.Tests;
+
+public sealed class BindingPatternRecoveryRegressionTests
+{
+    private const string PropertyDestructuringExpected =
+        "Property destructuring pattern expected.";
+    private const string ArrayElementDestructuringExpected =
+        "Array element destructuring pattern expected.";
+    private const string IdentifierExpected = "Identifier expected.";
+    private const string CommaExpected = "',' expected.";
+    private const string ColonExpected = "':' expected.";
+    private const string DeclarationOrStatementExpected =
+        "Declaration or statement expected.";
+
+    [Fact]
+    public void ObjectBindingPatternRecoveryReportsTs1180AndResynchronizes()
+    {
+        Assert.Equal(
+            [(1, 13, 1180, PropertyDestructuringExpected)],
+            Compile("const {...a,,} = {};"));
+        Assert.Equal(
+            [(1, 13, 1180, PropertyDestructuringExpected)],
+            Compile("const {...a,, b} = {};"));
+        Assert.Equal(
+            [(1, 19, 1180, PropertyDestructuringExpected)],
+            Compile("const {...a, /*c*/,} = {};"));
+        Assert.Equal(
+            [(1, 21, 1180, PropertyDestructuringExpected)],
+            Compile("try {} catch ({...a,,}) {}"));
+        Assert.Equal(
+            [(1, 18, 1180, PropertyDestructuringExpected)],
+            Compile("function f({...a,,}: object) {}"));
+        Assert.Equal(
+            [
+                (1, 14, 1180, PropertyDestructuringExpected),
+                (1, 16, 1128, DeclarationOrStatementExpected),
+                (1, 18, 1128, DeclarationOrStatementExpected),
+            ],
+            Compile("const {...a, ; } = {};"));
+    }
+
+    [Fact]
+    public void ArrayBindingPatternRecoveryReportsTs1181AndRespectsAbortTerminators()
+    {
+        Assert.Equal(
+            [(1, 14, 1181, ArrayElementDestructuringExpected)],
+            Compile("const [...a, ;"));
+        Assert.Equal(
+            [
+                (1, 14, 1181, ArrayElementDestructuringExpected),
+                (1, 16, 1128, DeclarationOrStatementExpected),
+            ],
+            Compile("const [...a, } = [];"));
+        Assert.Equal(
+            [(1, 19, 1181, ArrayElementDestructuringExpected)],
+            Compile("function f([...a, ) {}"));
+    }
+
+    [Fact]
+    public void BindingPatternMissingTerminatorsAbortAtEnclosingLists()
+    {
+        Assert.Equal(
+            [(1, 17, 1005, CommaExpected)],
+            Compile("function f({...a) {}"));
+        Assert.Equal(
+            [(1, 17, 1005, CommaExpected)],
+            Compile("function f([...a) {}"));
+        Assert.Equal(
+            [(1, 22, 1005, CommaExpected)],
+            Compile("const {x: {...a} = {};"));
+        Assert.Equal(
+            [(1, 22, 1005, CommaExpected)],
+            Compile("const [x, [...a] = [];"));
+        Assert.Equal(
+            [
+                (1, 20, 1005, CommaExpected),
+                (1, 22, 1180, PropertyDestructuringExpected),
+            ],
+            Compile("try {} catch ({...a) {}"));
+    }
+
+    [Fact]
+    public void ObjectBindingElementMissingColonContinuesWithIdentifierOrPattern()
+    {
+        Assert.Equal(
+            [(1, 11, 1003, IdentifierExpected)],
+            Compile("const {...{a}} = {};"));
+        Assert.Equal(
+            [(1, 16, 1003, IdentifierExpected)],
+            Compile("function f({...{a}}: any) {}"));
+        Assert.Equal(
+            [(1, 19, 1005, ColonExpected)],
+            Compile("const {...default {a}} = {};"));
+        Assert.Equal(
+            [(1, 19, 1005, ColonExpected)],
+            Compile("const {...default [a]} = {};"));
+        Assert.Equal(
+            [(1, 16, 1005, ColonExpected)],
+            Compile("const {... \"x\" {a}} = {};"));
+
+        var diagnostics = new DiagnosticBag();
+        var file = Parser.ParseSourceFile(
+            SourceText.FromString("const {...default foo} = {};"),
+            diagnostics);
+        var pattern = Assert.IsType<ObjectBindingPatternSyntax>(
+            Assert.IsType<VariableStatementSyntax>(Assert.Single(file.Statements))
+                .DeclarationList.Declarations[0].Name);
+        var element = Assert.Single(pattern.Elements);
+        Assert.True(element.IsRest);
+        Assert.Equal("default", element.PropertyName!.Value);
+        Assert.Equal("foo", element.Name.Value);
+
+        diagnostics = new DiagnosticBag();
+        file = Parser.ParseSourceFile(
+            SourceText.FromString("const {...{a}} = {};"),
+            diagnostics);
+        pattern = Assert.IsType<ObjectBindingPatternSyntax>(
+            Assert.IsType<VariableStatementSyntax>(Assert.Single(file.Statements))
+                .DeclarationList.Declarations[0].Name);
+        element = Assert.Single(pattern.Elements);
+        Assert.NotNull(element.PropertyName);
+        var nested = Assert.IsType<ObjectBindingPatternSyntax>(element.Name);
+        Assert.Equal("a", Assert.Single(nested.Elements).Name.Value);
+    }
+
+    [Fact]
+    public void ObjectBindingMissingPropertyNameUsesIdentifierExpectedMessage()
+    {
+        Assert.Equal(
+            [(1, 11, 1003, IdentifierExpected)],
+            Compile("const {...} = {};"));
+        Assert.Equal(
+            [(1, 19, 1003, IdentifierExpected)],
+            Compile("const { ... /*c*/ } = {};"));
+        Assert.Equal(
+            [(1, 11, 1003, IdentifierExpected)],
+            Compile("const {...: y} = {};"));
+    }
+
+    [Fact]
+    public void ArrayElisionsDoNotCreateCommaBindingsOrTupleAccesses()
+    {
+        Assert.Empty(Compile("const [,,] = [];"));
+        Assert.Empty(Compile("const [,,,] = [];"));
+        Assert.Empty(Compile("const [,,...a] = [];"));
+        Assert.Empty(Compile("const [,a,,...rest] = [1,2,3,4];"));
+        Assert.Empty(Compile("const [,] = [] as unknown as [];"));
+        Assert.Empty(Compile("const [,,] = [] as unknown as [];"));
+        Assert.Equal(
+            [(1, 11, 2462, "A rest element must be last in a destructuring pattern.")],
+            Compile("const [...a,,,] = [];"));
+        Assert.Equal(
+            [(1, 10, 2493, "Tuple type '[]' of length '0' has no element at index '1'.")],
+            Compile("const [, a] = [] as unknown as [];"));
+    }
+
+    [Fact]
+    public void RestParameterTrailingCommaPreservesDecoratorExpressions()
+    {
+        Assert.Equal(
+            [
+                (1, 14, 2304, "Cannot find name 'dec'."),
+                (1, 32, 1013, "A rest parameter or binding pattern may not have a trailing comma."),
+            ],
+            Compile("class C { m(@dec ...a: number[],) {} }", experimentalDecorators: true));
+    }
+
+    private static (int Line, int Column, int Code, string Message)[] Compile(
+        string source,
+        bool experimentalDecorators = false) =>
+        TestCompiler.CompileDiagnosticsWithPositions(
+            source,
+            experimentalDecorators: experimentalDecorators);
+}

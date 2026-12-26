@@ -956,6 +956,11 @@ internal sealed class ModuleLinkContext
             case ArrayBindingPatternSyntax arrayPattern:
                 foreach (var element in arrayPattern.Elements)
                 {
+                    if (DeclaredBindingPattern.IsOmittedArrayElement(element))
+                    {
+                        continue;
+                    }
+
                     CollectUmdBoundIdentifierNames(element.Name, names);
                 }
 
@@ -5246,6 +5251,11 @@ internal sealed partial class ModuleBinder
             case ArrayBindingPatternSyntax arrayPattern:
                 foreach (var element in arrayPattern.Elements)
                 {
+                    if (DeclaredBindingPattern.IsOmittedArrayElement(element))
+                    {
+                        continue;
+                    }
+
                     CollectBoundIdentifierNames(element.Name, names);
                 }
 

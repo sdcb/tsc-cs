@@ -7996,6 +7996,11 @@ public sealed partial class Checker
             for (var index = 0; index < arrayPattern.Elements.Count; index++)
             {
                 var element = arrayPattern.Elements[index];
+                if (IsOmittedArrayBindingElement(element))
+                {
+                    continue;
+                }
+
                 var elementType = ResolveArrayBindingElementType(type, index);
                 if (element.Initializer is not null)
                 {

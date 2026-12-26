@@ -1379,6 +1379,11 @@ public sealed partial class Checker
             case ArrayBindingPatternSyntax arrayPattern:
                 foreach (var element in arrayPattern.Elements)
                 {
+                    if (IsOmittedArrayBindingElement(element))
+                    {
+                        continue;
+                    }
+
                     existing = AddBindingShadowedNames(existing, element.Name);
                 }
 
@@ -4841,6 +4846,11 @@ public sealed partial class Checker
                 for (var index = 0; index < arrayPattern.Elements.Count; index++)
                 {
                     var element = arrayPattern.Elements[index];
+                    if (IsOmittedArrayBindingElement(element))
+                    {
+                        continue;
+                    }
+
                     var elementIndex = index;
                     var hasDefault = element.Initializer is not null;
                     VisitPattern(element.Name, type =>
@@ -14954,6 +14964,11 @@ public sealed partial class Checker
                 for (var index = 0; index < arrayPattern.Elements.Count; index++)
                 {
                     var element = arrayPattern.Elements[index];
+                    if (IsOmittedArrayBindingElement(element))
+                    {
+                        continue;
+                    }
+
                     TsType? elementType = null;
                     if (patternType is not null &&
                         TryResolveDestructuringElementType(
@@ -28158,6 +28173,11 @@ public sealed partial class Checker
             case ArrayBindingPatternSyntax arrayPattern:
                 foreach (var element in arrayPattern.Elements)
                 {
+                    if (IsOmittedArrayBindingElement(element))
+                    {
+                        continue;
+                    }
+
                     CollectParameterBindingNames(element.Name, names);
                 }
 
@@ -28304,6 +28324,11 @@ public sealed partial class Checker
             for (var index = 0; index < arrayPattern.Elements.Count; index++)
             {
                 var element = arrayPattern.Elements[index];
+                if (IsOmittedArrayBindingElement(element))
+                {
+                    continue;
+                }
+
                 TsType elementType;
                 if (isIterable &&
                     TryResolveDestructuringElementType(
@@ -30509,6 +30534,11 @@ public sealed partial class Checker
             for (var index = 0; index < arrayPattern.Elements.Count; index++)
             {
                 var element = arrayPattern.Elements[index];
+                if (IsOmittedArrayBindingElement(element))
+                {
+                    continue;
+                }
+
                 TsType elementType;
                 if (isIterable &&
                     TryResolveDestructuringElementType(
@@ -30797,6 +30827,11 @@ public sealed partial class Checker
             case ArrayBindingPatternSyntax arrayPattern:
                 foreach (var element in arrayPattern.Elements)
                 {
+                    if (IsOmittedArrayBindingElement(element))
+                    {
+                        continue;
+                    }
+
                     CollectProgramBindingIdentifiers(element.Name, names);
                 }
 
@@ -30841,6 +30876,11 @@ public sealed partial class Checker
 
         _diagnostics.ReportError(_sourceFile.Source, span, code, message);
     }
+
+    // Array elisions keep a synthetic comma identifier for emitters; binding and flow
+    // analysis must treat them as omitted slots rather than named bindings.
+    private static bool IsOmittedArrayBindingElement(BindingElementSyntax? element) =>
+        element is not null && DeclaredBindingPattern.IsOmittedArrayElement(element);
 
     private static bool IsStringLike(TsType type) => type is PrimitiveType { DisplayName: "string" } ||
         type is LiteralType { BaseType.DisplayName: "string" } ||

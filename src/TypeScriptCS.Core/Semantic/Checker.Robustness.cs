@@ -601,6 +601,11 @@ public sealed partial class Checker
         {
             foreach (var element in arrayPattern.Elements)
             {
+                if (IsOmittedArrayBindingElement(element))
+                {
+                    continue;
+                }
+
                 ReportRestrictedLexicalBindingName(element.Name);
             }
 
