@@ -338,6 +338,7 @@ public sealed class SourceFileSyntax(
     public bool HasAnyExport { get; } = hasAnyExport;
     public IReadOnlyList<CommentDirective> CommentDirectives { get; } = commentDirectives ?? [];
     public bool IsNoCheck { get; } = isNoCheck;
+    internal IReadOnlyList<ImportTypeSyntax> ImportTypes { get; init; } = [];
 }
 
 public sealed class TypeParameterSyntax(

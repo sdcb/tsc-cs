@@ -722,29 +722,42 @@ public sealed partial class Compiler
         var incomingImports = new Dictionary<string, List<(SourceModule Importer, string RawSpecifier, TextSpan SpecifierSpan)>>(comparer);
         foreach (var module in graph.Modules)
         {
+            var moduleImports = new List<(string ResolvedPath, string RawSpecifier, TextSpan SpecifierSpan, bool IsStatic)>();
             foreach (var edge in module.Edges.Values)
             {
                 if (edge.Resolution?.FilePath is { } resolvedPath)
                 {
-                    var normalizedPath = PathUtilities.GetFullPath(resolvedPath);
-                    if (!incomingImports.TryGetValue(normalizedPath, out var importList))
-                    {
-                        incomingImports[normalizedPath] = importList = [];
-                    }
-
-                    importList.Add((module, edge.RawSpecifier, edge.SpecifierSpan));
+                    moduleImports.Add((
+                        PathUtilities.GetFullPath(resolvedPath),
+                        edge.RawSpecifier,
+                        edge.SpecifierSpan,
+                        edge.Node is StatementSyntax));
                 }
             }
 
             foreach (var reference in module.ImportTypeReferences)
             {
-                var normalizedPath = PathUtilities.GetFullPath(reference.ResolvedFilePath);
+                moduleImports.Add((
+                    PathUtilities.GetFullPath(reference.ResolvedFilePath),
+                    reference.RawSpecifier,
+                    reference.SpecifierSpan,
+                    IsStatic: false));
+            }
+
+            // Provenance: pinned typescript-go internal/parser/references.go collects
+            // top-level static imports first, then dynamic import() calls and literal
+            // import-type nodes together in source order.
+            foreach (var import in moduleImports
+                .OrderBy(static item => item.IsStatic ? 0 : 1)
+                .ThenBy(static item => item.SpecifierSpan.Start))
+            {
+                var normalizedPath = import.ResolvedPath;
                 if (!incomingImports.TryGetValue(normalizedPath, out var importList))
                 {
                     incomingImports[normalizedPath] = importList = [];
                 }
 
-                importList.Add((module, reference.RawSpecifier, reference.SpecifierSpan));
+                importList.Add((module, import.RawSpecifier, import.SpecifierSpan));
             }
         }
 

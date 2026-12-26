@@ -30,6 +30,7 @@ public sealed class Parser
     private Token _bufferedNext;
     private ScannerState _bufferedNextState;
     private readonly bool _isNoCheck;
+    private List<ImportTypeSyntax>? _importTypes;
 
     private readonly record struct PendingReservedAwaitIdentifier(TextSpan Span, bool IsTopLevelModuleCandidate);
 
@@ -105,6 +106,7 @@ public sealed class Parser
                 }
 
                 var startPosition = _current.Start;
+                var importTypeCountBeforeStatement = _importTypes?.Count ?? 0;
                 StatementSyntax statement;
                 try
                 {
@@ -112,6 +114,7 @@ public sealed class Parser
                 }
                 catch (InsufficientExecutionStackException)
                 {
+                    TrimImportTypes(importTypeCountBeforeStatement);
                     _diagnostics.ReportError(
                         _source,
                         _current.Span,
@@ -139,13 +142,23 @@ public sealed class Parser
         }
 
         FlushReservedWordDiagnostics(isExternalModule);
+        IReadOnlyList<ImportTypeSyntax> importTypes = [];
+        if (_importTypes is { Count: > 0 } parsedImportTypes)
+        {
+            parsedImportTypes.Sort(static (left, right) => left.Span.Start.CompareTo(right.Span.Start));
+            importTypes = parsedImportTypes.ToArray();
+        }
+
         return new SourceFileSyntax(
             _source,
             statements,
             isExternalModule,
             hasAnyExport,
             _scanner.CommentDirectives,
-            _isNoCheck);
+            _isNoCheck)
+        {
+            ImportTypes = importTypes,
+        };
     }
 
     // Provenance: pinned typescript-go internal/parser/parser.go
@@ -4953,7 +4966,9 @@ public sealed class Parser
         }
 
         var typeArguments = ParseTypeArguments();
-        return new ImportTypeSyntax(_source, SpanFrom(start), argument, attributes, qualifier, typeArguments, isTypeOf);
+        var importType = new ImportTypeSyntax(_source, SpanFrom(start), argument, attributes, qualifier, typeArguments, isTypeOf);
+        (_importTypes ??= new List<ImportTypeSyntax>(4)).Add(importType);
+        return importType;
     }
 
     private TemplateLiteralTypeSyntax ParseTemplateLiteralType(int start)
@@ -8177,7 +8192,7 @@ public sealed class Parser
     private ParserState CaptureState()
     {
         _diagnostics.BeginSpeculative();
-        return new(_scanner.CaptureState(), _current, _lastEnd);
+        return new(_scanner.CaptureState(), _current, _lastEnd, _importTypes?.Count ?? 0);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -8193,7 +8208,16 @@ public sealed class Parser
         _scanner.RestoreState(state.ScannerState);
         _current = state.Current;
         _lastEnd = state.LastEnd;
+        TrimImportTypes(state.ImportTypeCount);
         _diagnostics.EndSpeculative();
+    }
+
+    private void TrimImportTypes(int count)
+    {
+        if (_importTypes is { } importTypes && importTypes.Count > count)
+        {
+            importTypes.RemoveRange(count, importTypes.Count - count);
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -8267,7 +8291,7 @@ public sealed class Parser
         _ => -1,
     };
 
-    private readonly record struct ParserState(ScannerState ScannerState, Token Current, int LastEnd);
+    private readonly record struct ParserState(ScannerState ScannerState, Token Current, int LastEnd, int ImportTypeCount);
 
     private readonly record struct ParsedModifier(SyntaxKind Kind, SyntaxModifiers Flag, TextSpan Span);
 

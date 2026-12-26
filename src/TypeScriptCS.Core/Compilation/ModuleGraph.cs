@@ -267,7 +267,7 @@ internal sealed class ModuleGraph
                 ? ExtractReferencedLibraries(directiveText, source)
                 : Array.Empty<LibraryReferenceDirective>());
 
-        var mayContainDynamicImports = source.Bytes.IndexOf("import"u8) >= 0;
+        var mayContainImportReferences = source.Bytes.IndexOf("import"u8) >= 0;
         // Provenance: pinned typescript-go internal/parser/references.go and
         // internal/compiler/filesparser.go schedule all top-level static module references
         // before dynamic import()/require() references, independent of source statement order.
@@ -297,7 +297,7 @@ internal sealed class ModuleGraph
             }
         }
 
-        if (!mayContainDynamicImports)
+        if (!mayContainImportReferences)
         {
             return;
         }
@@ -305,62 +305,82 @@ internal sealed class ModuleGraph
         // Import type nodes are type-level dependencies and are not dynamic-import calls.
         // Queue every conditional target selected by an explicit resolution-mode override as
         // well as the containing file's default mode so the checker can link the resolved binder.
-        var importTypeText = Encoding.UTF8.GetString(source.Bytes);
-        foreach (Match match in Regex.Matches(
-            importTypeText,
-            @"\bimport\s*\(\s*(?<q>['""])(?<spec>(?:\\.|(?!\k<q>).)*)\k<q>",
-            RegexOptions.CultureInvariant))
-        {
-            var specifierGroup = match.Groups["spec"];
-            var rawSpecifier = specifierGroup.Value;
-            var specifier = Unquote(rawSpecifier);
-            var quoteGroup = match.Groups["q"];
-            var specifierSpan = new TextSpan(
-                Encoding.UTF8.GetByteCount(importTypeText.AsSpan(0, quoteGroup.Index)),
-                Encoding.UTF8.GetByteCount(rawSpecifier) + 2);
-            foreach (var mode in new[] { ModuleFormat.None, ModuleFormat.EsModule, ModuleFormat.CommonJs })
-            {
-                var resolution = noResolve ? null : resolver.Resolve(filePath, specifier, mode);
-                if (resolution is null)
-                {
-                    continue;
-                }
-
-                module.AddImportTypeReference(new ModuleImportTypeReference(
-                    rawSpecifier,
-                    specifier,
-                    specifierSpan,
-                    resolution.FilePath));
-                if (queued.Add(resolution.FilePath))
-                {
-                    queue.Enqueue(resolution.FilePath);
-                }
-            }
-        }
-
+        // Provenance: pinned typescript-go internal/parser/references.go and
+        // internal/ast/utilities.go ForEachDynamicImportOrRequireCall collect literal
+        // import-type specifiers and runtime import() calls from AST nodes in source order.
+        var dynamicImports = new List<(CallExpressionSyntax Call, LiteralExpressionSyntax Literal)>();
         foreach (var statement in syntax.Statements)
         {
             // Dynamic imports may appear in any expression position, including nested
             // functions, classes, JSX, and initializers.
             foreach (var call in EnumerateDynamicImportCalls(statement))
             {
-                if (!TryGetDynamicImportSpecifier(call, out var literal))
+                if (TryGetDynamicImportSpecifier(call, out var literal))
+                {
+                    dynamicImports.Add((call, literal));
+                }
+            }
+        }
+
+        var importTypes = syntax.ImportTypes;
+        var importTypeIndex = 0;
+        var dynamicIndex = 0;
+        while (importTypeIndex < importTypes.Count || dynamicIndex < dynamicImports.Count)
+        {
+            var nextDynamicPosition = dynamicIndex < dynamicImports.Count
+                ? dynamicImports[dynamicIndex].Literal.Span.Start
+                : int.MaxValue;
+            if (importTypeIndex < importTypes.Count &&
+                importTypes[importTypeIndex].Span.Start < nextDynamicPosition)
+            {
+                var importType = importTypes[importTypeIndex++];
+                if (importType.Argument is not LiteralTypeSyntax
+                    {
+                        Literal: LiteralExpressionSyntax
+                        {
+                            Kind: SyntaxKind.StringLiteralExpression,
+                        } literal,
+                    })
                 {
                     continue;
                 }
 
-                AddEdge(
-                    module,
-                    call,
-                    literal.Text,
-                    literal.CookedValue,
-                    literal.Span,
-                    isImport: true,
-                    resolver,
-                    queue,
-                    queued,
-                    noResolve);
+                var rawSpecifier = literal.Text;
+                var specifier = literal.CookedValue;
+                foreach (var mode in new[] { ModuleFormat.None, ModuleFormat.EsModule, ModuleFormat.CommonJs })
+                {
+                    var resolution = noResolve ? null : resolver.Resolve(filePath, specifier, mode);
+                    if (resolution is null)
+                    {
+                        continue;
+                    }
+
+                    module.AddImportTypeReference(new ModuleImportTypeReference(
+                        rawSpecifier,
+                        specifier,
+                        literal.Span,
+                        resolution.FilePath));
+                    if (queued.Add(resolution.FilePath))
+                    {
+                        queue.Enqueue(resolution.FilePath);
+                    }
+                }
+
+                continue;
             }
+
+            var (dynamicCall, dynamicLiteral) = dynamicImports[dynamicIndex++];
+            AddEdge(
+                module,
+                dynamicCall,
+                dynamicLiteral.Text,
+                dynamicLiteral.CookedValue,
+                dynamicLiteral.Span,
+                isImport: true,
+                resolver,
+                queue,
+                queued,
+                noResolve);
         }
     }
 
