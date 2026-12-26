@@ -209,6 +209,99 @@ public sealed class DecoratorTupleRestRegressionTests
     }
 
     [Fact]
+    public void ConstructorTupleSpreadsUseEachTupleElementAsAnArgument()
+    {
+        Assert.Empty(Compile("""
+            declare const xs: [string, string];
+            declare class K { constructor(...args: [string, ...any[], string]); }
+            new K(...xs);
+            """));
+
+        Assert.Empty(Compile("""
+            declare const xs: [string, string, string];
+            declare class K { constructor(...args: [string, ...any[], string]); }
+            new K(...xs);
+            """));
+
+        Assert.Empty(Compile("""
+            declare const xs: [string, string];
+            const K = class { constructor(...args: [string, ...any[], string]) {} };
+            new K(...xs);
+            """));
+
+        Assert.Empty(Compile("""
+            declare const xs: [string, string];
+            declare const K: new (...args: [string, ...any[], string]) => any;
+            new K(...xs);
+            """));
+
+        Assert.Empty(Compile("""
+            declare const xs: [string, string];
+            interface K { new (...args: [string, ...any[], string]): any; }
+            declare const C: K;
+            new C(...xs);
+            """));
+
+        Assert.Empty(Compile("""
+            declare const xs: readonly [string, string];
+            declare class K { constructor(...args: [string, ...any[], string]); }
+            new K(...xs);
+            """));
+    }
+
+    [Fact]
+    public void ConstructorTupleSpreadsRejectInvalidRemainderElements()
+    {
+        AssertInvalidConstructorSpread("""
+            declare const xs: [string, number];
+            declare class K { constructor(...args: [string, ...any[], string]); }
+            new K(...xs);
+            """, line: 3);
+
+        AssertInvalidConstructorSpread("""
+            declare class K { constructor(...args: [string, ...any[], string]); }
+            new K(...(["a", 1] as [string, number]));
+            """, line: 2);
+
+        AssertInvalidConstructorSpread("""
+            declare const xs: [string, number];
+            const K = class { constructor(...args: [string, ...any[], string]) {} };
+            new K(...xs);
+            """, line: 3);
+
+        AssertInvalidConstructorSpread("""
+            declare const xs: [string, number];
+            declare const K: new (...args: [string, ...any[], string]) => any;
+            new K(...xs);
+            """, line: 3);
+
+        AssertInvalidConstructorSpread("""
+            declare const xs: [string, number];
+            interface K { new (...args: [string, ...any[], string]): any; }
+            declare const C: K;
+            new C(...xs);
+            """, line: 4);
+
+        AssertInvalidConstructorSpread("""
+            declare const xs: readonly [string, number];
+            declare class K { constructor(...args: [string, ...any[], string]); }
+            new K(...xs);
+            """, line: 3);
+
+        var numberRest = Assert.Single(Compile("""
+            declare const xs: [string, number];
+            declare class K { constructor(...args: [string, ...number[], string]); }
+            new K(...xs);
+            """));
+        Assert.Equal((3, 7, 2345), (numberRest.Line, numberRest.Column, numberRest.Code));
+        Assert.Equal(
+            "Argument of type '[number]' is not assignable to parameter of type '[...number[], string]'.\n" +
+            "  Type at position 0 in source is not compatible with type at position 1 in target.\n" +
+            "    Type 'number' is not assignable to type 'string'.",
+            numberRest.Message);
+    }
+
+    [Fact]
     public void InvalidConstrainedTupleRestDecoratorsAreRejected()
     {
         var diagnostic = Assert.Single(Compile("""
@@ -234,6 +327,17 @@ public sealed class DecoratorTupleRestRegressionTests
             "Unable to resolve signature of method decorator when called as an expression.\n" +
             "  Argument of type '[]' is not assignable to parameter of type '[...any[], string]'.\n" +
             "    Source has 0 element(s) but target requires 1.",
+            diagnostic.Message);
+    }
+
+    private static void AssertInvalidConstructorSpread(string source, int line)
+    {
+        var diagnostic = Assert.Single(Compile(source));
+        Assert.Equal((line, 7, 2345), (diagnostic.Line, diagnostic.Column, diagnostic.Code));
+        Assert.Equal(
+            "Argument of type '[number]' is not assignable to parameter of type '[...any[], string]'.\n" +
+            "  Type at position 0 in source is not compatible with type at position 1 in target.\n" +
+            "    Type 'number' is not assignable to type 'string'.",
             diagnostic.Message);
     }
 

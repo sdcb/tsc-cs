@@ -26036,6 +26036,38 @@ public sealed partial class Checker
         };
     }
 
+    private bool TryCheckSingleSpreadArguments(
+        IReadOnlyList<ExpressionSyntax> arguments,
+        out TsType[] argumentTypes,
+        out IReadOnlyList<ExpressionSyntax> invocationArguments)
+    {
+        // Provenance: pinned typescript-go internal/checker/checker.go resolveNewExpression
+        // resolves constructor arguments through call resolution and getSpreadArgumentType;
+        // a single tuple spread contributes each tuple element as a separate argument.
+        if (arguments.Count != 1 || arguments[0] is not SpreadElementSyntax spreadArgument)
+        {
+            argumentTypes = [];
+            invocationArguments = arguments;
+            return false;
+        }
+
+        var spreadType = TypeRelations.Materialize(CheckExpression(spreadArgument.Expression));
+        if (spreadType is TupleType tupleSpread)
+        {
+            argumentTypes = tupleSpread.ElementTypes.ToArray();
+            invocationArguments = tupleSpread.ElementTypes
+                .Select(_ => (ExpressionSyntax)spreadArgument)
+                .ToArray();
+            return true;
+        }
+
+        argumentTypes = TryGetIterableElementType(spreadType, out var elementType)
+            ? [elementType]
+            : [ReportNonIterableSpread(spreadArgument.Expression, spreadType)];
+        invocationArguments = arguments;
+        return true;
+    }
+
     private TsType CheckNew(NewExpressionSyntax expression, TsType? contextualType = null)
     {
         var explicitTypeArguments = expression.TypeArguments.Select(type => _resolver.ResolveType(type, CurrentTypeEnvironment)).ToArray();
@@ -26121,28 +26153,35 @@ public sealed partial class Checker
             }
 
             TsType[] unionCheckedArgumentTypes;
-            if (hasContextualCallbackArgument || hasContextualLiteralArgument || hasContextualObjectLiteralArgument)
-            {
-                TsType contextCallee = unionConstructors.Count == 1
-                    ? unionConstructors[0]
-                    : new ObjectType(null, constructSignatures: unionConstructors);
-                (unionCheckedArgumentTypes, _) = CheckArgumentsWithContext(
-                    contextCallee,
+            IReadOnlyList<ExpressionSyntax> unionInvocationArguments = expression.Arguments;
+            if (!TryCheckSingleSpreadArguments(
                     expression.Arguments,
-                    explicitTypeArguments,
-                    contextualReturnType: hasContextualLiteralArgument ? null : contextualType,
-                    isNew: true);
-            }
-            else
+                    out unionCheckedArgumentTypes,
+                    out unionInvocationArguments))
             {
-                unionCheckedArgumentTypes = expression.Arguments.Select(CheckExpression).ToArray();
+                if (hasContextualCallbackArgument || hasContextualLiteralArgument || hasContextualObjectLiteralArgument)
+                {
+                    TsType contextCallee = unionConstructors.Count == 1
+                        ? unionConstructors[0]
+                        : new ObjectType(null, constructSignatures: unionConstructors);
+                    (unionCheckedArgumentTypes, _) = CheckArgumentsWithContext(
+                        contextCallee,
+                        expression.Arguments,
+                        explicitTypeArguments,
+                        contextualReturnType: hasContextualLiteralArgument ? null : contextualType,
+                        isNew: true);
+                }
+                else
+                {
+                    unionCheckedArgumentTypes = expression.Arguments.Select(CheckExpression).ToArray();
+                }
             }
 
             return InvokeConstructOverloads(
                 unionConstructors,
                 expression.Span,
                 expression.Expression.Span,
-                expression.Arguments,
+                unionInvocationArguments,
                 unionCheckedArgumentTypes,
                 explicitTypeArguments,
                 null,
@@ -26163,19 +26202,26 @@ public sealed partial class Checker
         }
 
         TsType[] checkedArgumentTypes;
-        if ((hasContextualCallbackArgument || hasContextualLiteralArgument || hasContextualObjectLiteralArgument) &&
-            callee is ObjectType { ConstructSignatures.Count: > 0 } or ConstructorType)
-        {
-            (checkedArgumentTypes, _) = CheckArgumentsWithContext(
-                callee,
+        IReadOnlyList<ExpressionSyntax> invocationArguments = expression.Arguments;
+        if (!TryCheckSingleSpreadArguments(
                 expression.Arguments,
-                explicitTypeArguments,
-                contextualReturnType: hasContextualLiteralArgument ? null : contextualType,
-                isNew: true);
-        }
-        else
+                out checkedArgumentTypes,
+                out invocationArguments))
         {
-            checkedArgumentTypes = expression.Arguments.Select(CheckExpression).ToArray();
+            if ((hasContextualCallbackArgument || hasContextualLiteralArgument || hasContextualObjectLiteralArgument) &&
+                callee is ObjectType { ConstructSignatures.Count: > 0 } or ConstructorType)
+            {
+                (checkedArgumentTypes, _) = CheckArgumentsWithContext(
+                    callee,
+                    expression.Arguments,
+                    explicitTypeArguments,
+                    contextualReturnType: hasContextualLiteralArgument ? null : contextualType,
+                    isNew: true);
+            }
+            else
+            {
+                checkedArgumentTypes = expression.Arguments.Select(CheckExpression).ToArray();
+            }
         }
 
         if (callee is ObjectType { ConstructSignatures.Count: > 0 } objectType)
@@ -26184,7 +26230,7 @@ public sealed partial class Checker
                 objectType.ConstructSignatures,
                 expression.Span,
                 expression.Expression.Span,
-                expression.Arguments,
+                invocationArguments,
                 checkedArgumentTypes,
                 explicitTypeArguments,
                 null,
@@ -26198,7 +26244,7 @@ public sealed partial class Checker
                 constructor,
                 expression.Span,
                 expression.Expression.Span,
-                expression.Arguments,
+                invocationArguments,
                 checkedArgumentTypes,
                 explicitTypeArguments,
                 null,
@@ -26254,21 +26300,28 @@ public sealed partial class Checker
         TsType contextualCallee = signatures.Count == 1
             ? signatures[0]
             : new ObjectType($"typeof {name}", constructSignatures: signatures);
-        var argumentTypes = hasContextualCallbackArgument ||
-            expression.Arguments.Any(static argument => UnwrapParentheses(argument) is ObjectLiteralExpressionSyntax)
-            ? CheckArgumentsWithContext(
-                contextualCallee,
+        IReadOnlyList<ExpressionSyntax> invocationArguments = expression.Arguments;
+        if (!TryCheckSingleSpreadArguments(
                 expression.Arguments,
-                explicitTypeArguments,
-                contextualReturnType: hasContextualLiteralArgument ? null : contextualType,
-                isNew: true).ArgumentTypes
-            : expression.Arguments.Select(CheckExpression).ToArray();
+                out var argumentTypes,
+                out invocationArguments))
+        {
+            argumentTypes = hasContextualCallbackArgument ||
+                expression.Arguments.Any(static argument => UnwrapParentheses(argument) is ObjectLiteralExpressionSyntax)
+                ? CheckArgumentsWithContext(
+                    contextualCallee,
+                    expression.Arguments,
+                    explicitTypeArguments,
+                    contextualReturnType: hasContextualLiteralArgument ? null : contextualType,
+                    isNew: true).ArgumentTypes
+                : expression.Arguments.Select(CheckExpression).ToArray();
+        }
 
         var resolution = ResolveConstructOverload(
             signatures,
             expression.Span,
             expression.Expression.Span,
-            expression.Arguments,
+            invocationArguments,
             argumentTypes,
             explicitTypeArguments,
             inferredTypeArguments: null,
@@ -26279,7 +26332,7 @@ public sealed partial class Checker
             CheckArguments(
                 matchedParameters,
                 argumentTypes,
-                expression.Arguments,
+                invocationArguments,
                 expression.Span,
                 expression.Expression.Span,
                 2345,
