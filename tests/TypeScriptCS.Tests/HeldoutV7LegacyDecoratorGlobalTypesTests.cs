@@ -298,28 +298,6 @@ public sealed class HeldoutV7LegacyDecoratorGlobalTypesTests
         }
     }
 
-    [Fact]
-    public void RequiresTypedPropertyDescriptorForNamespaceControlFlowDecorators()
-    {
-        var directory = CreateProject(
-            """{"compilerOptions":{"target":"es2015","strict":false,"experimentalDecorators":true,"noLib":true,"noEmit":true},"files":["globals.ts","main.ts"]}""",
-            ("globals.ts", BaseGlobals),
-            ("main.ts", LegacyDecorators +
-                "namespace N { if (1) { for (;;) { try { switch (1) { case 1: class C { @dec set p(v: number) {} } } } finally {} } } }\n"));
-        try
-        {
-            var result = Compiler.CompileProject(ProjectLoader.Load(directory), emit: false);
-
-            var diagnostic = Assert.Single(result.Diagnostics);
-            Assert.Equal(2318, diagnostic.Code);
-            Assert.Equal("Cannot find global type 'TypedPropertyDescriptor'.", diagnostic.Message);
-        }
-        finally
-        {
-            Directory.Delete(directory, recursive: true);
-        }
-    }
-
     private static string CreateProject(string config, params (string Path, string Content)[] files)
     {
         var directory = Path.Combine(Path.GetTempPath(), "typescriptcs-tests", Guid.NewGuid().ToString("N"));

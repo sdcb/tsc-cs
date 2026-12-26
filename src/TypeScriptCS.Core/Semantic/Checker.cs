@@ -3315,18 +3315,6 @@ public sealed partial class Checker
                     case BlockSyntax nestedBlock:
                         _ = CheckStatement(nestedBlock);
                         break;
-                    case IfStatementSyntax:
-                    case ForStatementSyntax:
-                    case ForInStatementSyntax:
-                    case ForOfStatementSyntax:
-                    case WhileStatementSyntax:
-                    case DoStatementSyntax:
-                    case TryStatementSyntax:
-                    case SwitchStatementSyntax:
-                    case LabeledStatementSyntax:
-                    case WithStatementSyntax:
-                        _ = CheckStatement(statement);
-                        break;
                     case ExportAssignmentSyntax exportAssignment:
                         CheckIllegalStatementDecorators(exportAssignment);
                         _ = CheckExpression(exportAssignment.Expression);
