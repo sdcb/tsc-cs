@@ -425,6 +425,7 @@ public static partial class ProjectLoader
         }
 
         var lookupSpec = string.Join(Path.DirectorySeparatorChar, segments);
+        var hasTrailingSlash = normalized.EndsWith(Path.DirectorySeparatorChar);
 
         for (var directory = new DirectoryInfo(configDirectory); directory is not null; directory = directory.Parent)
         {
@@ -435,7 +436,7 @@ public static partial class ProjectLoader
             }
 
             var candidate = Path.Combine(nodeModules, lookupSpec);
-            var resolution = ResolveNodeModulesExtends(candidate, segments);
+            var resolution = ResolveNodeModulesExtends(candidate, segments, hasTrailingSlash);
             if (resolution.Path is not null)
             {
                 return resolution.Path;
@@ -479,7 +480,10 @@ public static partial class ProjectLoader
     // Config lookup uses extensionsJson: an active exports map owns package resolution, otherwise
     // the package tsconfig field (or nested package directory field) is tried before the default
     // <candidate>/tsconfig.json. main is not consulted for config lookups.
-    private static ConfigLookupResult ResolveNodeModulesExtends(string candidate, IReadOnlyList<string> segments)
+    private static ConfigLookupResult ResolveNodeModulesExtends(
+        string candidate,
+        IReadOnlyList<string> segments,
+        bool hasTrailingSlash)
     {
         var packageSegmentCount = segments[0].StartsWith('@') ? 2 : 1;
         if (segments.Count < packageSegmentCount)
@@ -499,12 +503,18 @@ public static partial class ProjectLoader
         var hasPackageRoot = packageDocument is not null &&
             packageDocument.RootElement.ValueKind == JsonValueKind.Object;
         var packageRoot = hasPackageRoot ? packageDocument!.RootElement : default;
-        if (hasPackageRoot &&
-            packageRoot.TryGetProperty("exports", out var exports) &&
-            IsActiveConfigExports(exports))
+        JsonElement exports = default;
+        var hasRootExports = hasPackageRoot &&
+            packageRoot.TryGetProperty("exports", out exports);
+        if (hasRootExports && IsActiveConfigExports(exports))
         {
-            var subpath = subpathParts.Length == 0 ? "." : "./" + string.Join('/', subpathParts);
-            return ResolveConfigExports(packageDirectory, exports, subpath);
+            var subpath = subpathParts.Length == 0
+                ? "."
+                : "./" + string.Join('/', subpathParts) + (hasTrailingSlash ? "/" : string.Empty);
+            var exportResolution = ResolveConfigExports(packageDirectory, exports, subpath);
+            return exportResolution.Path is not null
+                ? exportResolution
+                : ConfigLookupResult.Unresolved;
         }
 
         var fileCandidate = ResolveBareConfigFile(candidate);
@@ -514,9 +524,18 @@ public static partial class ProjectLoader
         }
 
         string? tsconfigPath;
+        var fieldBaseDirectory = candidate;
         if (subpathParts.Length == 0)
         {
             tsconfigPath = ReadPackageTsconfigField(packageRoot);
+        }
+        else if (hasRootExports)
+        {
+            // Provenance: pinned internal/module/resolver.go NestedPackageJsonInfo. When the
+            // root exports property is present but inactive, nested subpath shortcut lookup is
+            // skipped and the root package information remains authoritative.
+            tsconfigPath = ReadPackageTsconfigField(packageRoot);
+            fieldBaseDirectory = packageDirectory;
         }
         else
         {
@@ -529,7 +548,7 @@ public static partial class ProjectLoader
 
         if (tsconfigPath is not null)
         {
-            var fieldCandidate = ResolvePackageConfigFieldTarget(candidate, tsconfigPath);
+            var fieldCandidate = ResolvePackageConfigFieldTarget(fieldBaseDirectory, tsconfigPath);
             if (fieldCandidate is not null)
             {
                 return ConfigLookupResult.Resolved(fieldCandidate);
@@ -647,7 +666,8 @@ public static partial class ProjectLoader
     private static bool IsActiveConfigExports(JsonElement exports) => exports.ValueKind switch
     {
         JsonValueKind.String => exports.GetString() is { Length: > 0 },
-        JsonValueKind.Number => !exports.TryGetDouble(out var value) || value != 0,
+        // The pinned resolver treats every numeric exports value, including 0/0.0, as active.
+        JsonValueKind.Number => true,
         JsonValueKind.True or JsonValueKind.Object or JsonValueKind.Array => true,
         _ => false,
     };
@@ -715,14 +735,13 @@ public static partial class ProjectLoader
                     break;
                 case JsonValueKind.Object:
                     var kind = ClassifyConfigExportsObject(exports);
-                    if (kind == ConfigExportsObjectKind.Conditions)
-                    {
-                        mainExport = exports;
-                    }
-                    else if (kind == ConfigExportsObjectKind.Subpaths &&
-                             exports.TryGetProperty(".", out var rootExport))
+                    if (exports.TryGetProperty(".", out var rootExport))
                     {
                         mainExport = rootExport;
+                    }
+                    else if (kind == ConfigExportsObjectKind.Conditions)
+                    {
+                        mainExport = exports;
                     }
                     else
                     {
@@ -773,6 +792,13 @@ public static partial class ProjectLoader
                 {
                     var relative = expanded.Replace('/', Path.DirectorySeparatorChar).Replace('\\', Path.DirectorySeparatorChar);
                     fullPath = Path.GetFullPath(Path.Combine(packageDirectory, relative));
+                    var packageFullPath = Path.GetFullPath(packageDirectory);
+                    var packagePrefix = packageFullPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) +
+                        Path.DirectorySeparatorChar;
+                    if (!fullPath.StartsWith(packagePrefix, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return ConfigLookupResult.NotFound;
+                    }
                 }
                 catch (Exception exception) when (
                     exception is ArgumentException or NotSupportedException or PathTooLongException)
