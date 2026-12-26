@@ -140,6 +140,25 @@ dotnet add package Sdcb.TypeScriptCS.Core --source ./packages --version 0.3.1
 The `.NET tool` package and `Sdcb.TypeScriptCS.Core` target `net11.0` and require the .NET 11
 runtime. The NuGet API surface is a preview and may change between releases.
 
+### LINQPad samples
+
+`Sdcb.TypeScriptCS.Core` ships runnable LINQPad 9 C# program queries in the package root under
+`linqpad-samples/` (source: [`src/TypeScriptCS.Core/linqpad-samples`](src/TypeScriptCS.Core/linqpad-samples)).
+The package carries the `linqpad-samples` NuGet tag, so free LINQPad editions can list them in the
+NuGet package's Samples tree when the package is available from a configured NuGet source. Until
+the package is published to nuget.org, add the folder containing the downloaded `.nupkg` as a local
+NuGet source in LINQPad, and run it under a .NET 11 runtime (for example, `lprun9 -fx=11.0`). The
+queries set `Prerelease="true"` so they resolve preview packages as well as later stable releases.
+
+- `quick-start.linq` — create, load, check and emit a minimal two-file TypeScript project.
+- `parse-and-diagnostics.linq` — inspect a syntax tree and parser diagnostic ranges in memory.
+- `tsconfig-inspector.linq` — inspect merged options, `files`/`include`/`exclude`, and config diagnostics.
+- `emit-javascript-and-types.linq` — compare modern ESM output (JavaScript, declarations, source map)
+  with an ES2017 CommonJS build.
+- `compiler-timings.linq` — inspect `CompilationPhaseTimings` and `CompilationWorkMetrics` for a
+  generated 16-module chain plus an entry module.
+- `bundled-standard-library.linq` — browse the 108 embedded standard-library declarations and read one.
+
 ## Build from source
 
 Requirements: [.NET SDK 11.0.101](https://dotnet.microsoft.com/) (pinned in `global.json`). Building
@@ -168,7 +187,7 @@ work on Windows, Linux and macOS.
 ## Repository layout
 
 ```text
-src/TypeScriptCS.Core/       Compiler core: Text, Syntax, Semantic, Emit, Project, Compilation
+src/TypeScriptCS.Core/       Compiler core: Text, Syntax, Semantic, Emit, Project, Compilation; LINQPad samples
 src/TypeScriptCS.Cli/        `tscs` command-line compiler
 tests/TypeScriptCS.Tests/    xUnit test suite
 tools/                       Conformance runner, differential harness, diagnostic generator

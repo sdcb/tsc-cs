@@ -45,3 +45,20 @@ jobs:
           $output = & artifacts/publish/win-x64-aot/tscs.exe --version
           if ($LASTEXITCODE -ne 0 -or $output -notmatch '^Version ') { throw "Unexpected version output: $output" }
           $output
+
+  packages:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-dotnet@v6.1.0
+        with:
+          dotnet-version: 11.0.101
+          cache: true
+          cache-dependency-path: '**/*.csproj'
+      - name: Pack Core
+        run: dotnet pack src/TypeScriptCS.Core/TypeScriptCS.Core.csproj -c Release -o artifacts/packages
+      - name: Verify LINQPad sample payload
+        shell: pwsh
+        run: |
+          $package = Get-ChildItem artifacts/packages/Sdcb.TypeScriptCS.Core.*.nupkg | Select-Object -First 1
+          pwsh ./eng/verify-linqpad-package.ps1 -PackagePath $package.FullName

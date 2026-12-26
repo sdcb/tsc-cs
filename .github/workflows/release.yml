@@ -208,6 +208,11 @@ jobs:
           dotnet pack src/TypeScriptCS.Core/TypeScriptCS.Core.csproj -c Release -o artifacts/packages
           dotnet pack src/TypeScriptCS.Cli/TypeScriptCS.Cli.csproj -c Release -o artifacts/packages
           ls -la artifacts/packages
+      - name: Verify LINQPad sample payload
+        shell: pwsh
+        run: |
+          $packagePath = 'artifacts/packages/Sdcb.TypeScriptCS.Core.${{ needs.prepare.outputs.version }}.nupkg'
+          pwsh ./eng/verify-linqpad-package.ps1 -PackagePath $packagePath
       - name: Install and consume packages from a clean local feed
         shell: bash
         run: |

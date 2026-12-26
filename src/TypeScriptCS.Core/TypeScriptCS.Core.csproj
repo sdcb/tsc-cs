@@ -7,6 +7,7 @@
     <DebugType>portable</DebugType>
     <IsPackable>true</IsPackable>
     <PackageId>Sdcb.TypeScriptCS.Core</PackageId>
+    <PackageTags>$(PackageTags);linqpad-samples</PackageTags>
     <Title>TypeScriptCS Core</Title>
     <Description>Compiler core for TypeScriptCS (tscs), an independent C#/.NET implementation of the TypeScript compiler: scanner, parser and AST, binder, structural type checker, JavaScript/declaration/source-map emitters, project loading, and embedded standard-library declarations.</Description>
     <PackageIcon>icon.png</PackageIcon>
@@ -20,5 +21,6 @@
   <ItemGroup>
     <None Include="../../assets/icon.png" Pack="true" PackagePath="/" Link="icon.png" />
     <None Include="../../README.md" Pack="true" PackagePath="/" Link="README.md" />
+    <None Include="linqpad-samples/*.linq" Pack="true" PackagePath="linqpad-samples" />
   </ItemGroup>
 </Project>
