@@ -1690,6 +1690,23 @@ internal sealed partial class ModuleBinder
         ReportDuplicateFunctionImplementations(reportedDuplicateFunctionStarts);
     }
 
+    [Flags]
+    private enum MergedDeclarationSpace
+    {
+        None = 0,
+        Type = 1,
+        Value = 2,
+        Namespace = 4,
+    }
+
+    private readonly record struct MergedExportDeclaration(
+        TextSpan Span,
+        bool Exported,
+        bool DefaultExported,
+        MergedDeclarationSpace Spaces,
+        bool IsFunction,
+        bool IsFunctionImplementation);
+
     private void CheckMergedValueExportConsistency()
     {
         // Provenance: pinned typescript-go internal/checker/checker.go
@@ -1705,37 +1722,61 @@ internal sealed partial class ModuleBinder
     private void CheckMergedValueExportConsistency(
         IReadOnlyList<StatementSyntax> statements,
         bool ambientContext,
-        IReadOnlySet<StatementSyntax>? implicitExportStatements)
+        IReadOnlySet<StatementSyntax>? implicitExportStatements,
+        bool inGlobalAugmentation = false)
     {
         var implicitlyExported = ambientContext &&
-                                 !SourceModule.HasTopLevelExportDeclarations(statements);
-        Dictionary<string, List<(TextSpan Span, bool Exported)>>? groups = null;
+                                 !SourceModule.HasTopLevelExportDeclarations(statements) &&
+                                 !HasExplicitExportModifier(statements);
+        Dictionary<string, List<MergedExportDeclaration>>? groups = null;
         for (var i = 0; i < statements.Count; i++)
         {
             var statement = statements[i];
             switch (statement)
             {
                 case FunctionDeclarationSyntax functionDeclaration:
-                    AddValueExportDeclaration(
+                    AddExportDeclaration(
                         functionDeclaration.Name.Value,
                         functionDeclaration.Name.Span,
-                        IsExported(functionDeclaration.Modifiers) || IsImplicitlyExported(functionDeclaration));
+                        functionDeclaration.Modifiers,
+                        functionDeclaration,
+                        MergedDeclarationSpace.Value,
+                        isFunction: true,
+                        isFunctionImplementation: functionDeclaration.Body is not null);
                     break;
                 case ClassDeclarationSyntax { Name: { } className } classDeclaration:
-                    AddValueExportDeclaration(
+                    AddExportDeclaration(
                         className.Value,
                         className.Span,
-                        IsExported(classDeclaration.Modifiers) || IsImplicitlyExported(classDeclaration));
+                        classDeclaration.Modifiers,
+                        classDeclaration,
+                        MergedDeclarationSpace.Type | MergedDeclarationSpace.Value);
                     break;
                 case EnumDeclarationSyntax enumDeclaration:
-                    AddValueExportDeclaration(
+                    AddExportDeclaration(
                         enumDeclaration.Name.Value,
                         enumDeclaration.Name.Span,
-                        IsExported(enumDeclaration.Modifiers) || IsImplicitlyExported(enumDeclaration));
+                        enumDeclaration.Modifiers,
+                        enumDeclaration,
+                        MergedDeclarationSpace.Type | MergedDeclarationSpace.Value);
+                    break;
+                case InterfaceDeclarationSyntax interfaceDeclaration:
+                    AddExportDeclaration(
+                        interfaceDeclaration.Name.Value,
+                        interfaceDeclaration.Name.Span,
+                        interfaceDeclaration.Modifiers,
+                        interfaceDeclaration,
+                        MergedDeclarationSpace.Type);
+                    break;
+                case TypeAliasDeclarationSyntax typeAliasDeclaration:
+                    AddExportDeclaration(
+                        typeAliasDeclaration.Name.Value,
+                        typeAliasDeclaration.Name.Span,
+                        typeAliasDeclaration.Modifiers,
+                        typeAliasDeclaration,
+                        MergedDeclarationSpace.Type);
                     break;
                 case VariableStatementSyntax variableStatement:
-                    var exportedVariable = IsExported(variableStatement.Modifiers) ||
-                                           IsImplicitlyExported(variableStatement);
                     for (var declarationIndex = 0; declarationIndex < variableStatement.DeclarationList.Declarations.Count; declarationIndex++)
                     {
                         var declaration = variableStatement.DeclarationList.Declarations[declarationIndex];
@@ -1743,27 +1784,45 @@ internal sealed partial class ModuleBinder
                         CollectBoundIdentifierNames(declaration.Name, names);
                         for (var nameIndex = 0; nameIndex < names.Count; nameIndex++)
                         {
-                            AddValueExportDeclaration(names[nameIndex].Value, names[nameIndex].Span, exportedVariable);
+                            AddExportDeclaration(
+                                names[nameIndex].Value,
+                                names[nameIndex].Span,
+                                variableStatement.Modifiers,
+                                variableStatement,
+                                MergedDeclarationSpace.Value);
                         }
                     }
 
                     break;
                 case ModuleDeclarationSyntax { Keyword: not SyntaxKind.GlobalKeyword, Name: IdentifierNameSyntax namespaceName } moduleDeclaration
                     when NamespaceDeclarationSyntaxHelpers.GetModuleBlock(moduleDeclaration) is not null:
-                    AddValueExportDeclaration(
+                    var namespaceSpaces = MergedDeclarationSpace.Namespace;
+                    if (IsInstantiatedNamespaceDeclaration(moduleDeclaration))
+                    {
+                        namespaceSpaces |= MergedDeclarationSpace.Value;
+                    }
+
+                    AddExportDeclaration(
                         namespaceName.Value,
                         namespaceName.Span,
-                        IsExported(moduleDeclaration.Modifiers) || IsImplicitlyExported(moduleDeclaration));
+                        moduleDeclaration.Modifiers,
+                        moduleDeclaration,
+                        namespaceSpaces);
                     break;
             }
 
-            if (statement is ModuleDeclarationSyntax { Keyword: not SyntaxKind.GlobalKeyword } moduleBlockDeclaration &&
+            if (statement is ModuleDeclarationSyntax moduleBlockDeclaration &&
                 NamespaceDeclarationSyntaxHelpers.GetModuleBlock(moduleBlockDeclaration) is { } nestedBlock)
             {
                 var nestedAmbient = ambientContext ||
                                     (moduleBlockDeclaration.Modifiers & SyntaxModifiers.Declare) != 0 ||
                                     moduleBlockDeclaration.Name is LiteralExpressionSyntax;
-                CheckMergedValueExportConsistency(nestedBlock.Statements, nestedAmbient, implicitExportStatements: null);
+                CheckMergedValueExportConsistency(
+                    nestedBlock.Statements,
+                    nestedAmbient,
+                    implicitExportStatements: null,
+                    inGlobalAugmentation: inGlobalAugmentation ||
+                        moduleBlockDeclaration.Keyword == SyntaxKind.GlobalKeyword);
             }
         }
 
@@ -1775,22 +1834,111 @@ internal sealed partial class ModuleBinder
         foreach (var pair in groups)
         {
             var declarations = pair.Value;
-            var hasExported = false;
-            var hasLocal = false;
+            var exportedSpaces = MergedDeclarationSpace.None;
+            var nonExportedSpaces = MergedDeclarationSpace.None;
+            var defaultExportedSpaces = MergedDeclarationSpace.None;
+            var allFunctions = true;
+            var allTypeOnly = true;
+            MergedExportDeclaration? canonicalImplementation = null;
             for (var i = 0; i < declarations.Count; i++)
             {
-                hasExported |= declarations[i].Exported;
-                hasLocal |= !declarations[i].Exported;
+                var declaration = declarations[i];
+                allFunctions &= declaration.IsFunction;
+                allTypeOnly &= declaration.Spaces == MergedDeclarationSpace.Type;
+                if (declaration.IsFunction &&
+                    declaration.IsFunctionImplementation &&
+                    canonicalImplementation is null)
+                {
+                    canonicalImplementation = declaration;
+                }
+
+                if (declaration.Exported)
+                {
+                    if (declaration.DefaultExported)
+                    {
+                        defaultExportedSpaces |= declaration.Spaces;
+                    }
+                    else
+                    {
+                        exportedSpaces |= declaration.Spaces;
+                    }
+                }
+                else
+                {
+                    nonExportedSpaces |= declaration.Spaces;
+                }
             }
 
-            if (!hasExported || !hasLocal)
+            var nonDefaultExportedSpaces = exportedSpaces | nonExportedSpaces;
+            var exportLocalIntersection = exportedSpaces & nonExportedSpaces;
+            var defaultIntersection = defaultExportedSpaces & nonDefaultExportedSpaces;
+            if (allTypeOnly &&
+                defaultExportedSpaces == MergedDeclarationSpace.None &&
+                !inGlobalAugmentation)
             {
+                // Ordinary namespace/module type tables are already checked at registration;
+                // re-running the merged-space rule here would add TS2395 on the local-then-
+                // exported duplicate-alias form where the oracle reports only duplicate TS2300.
+                continue;
+            }
+
+            if (exportLocalIntersection == MergedDeclarationSpace.None &&
+                defaultIntersection == MergedDeclarationSpace.None)
+            {
+                continue;
+            }
+
+            if (allFunctions &&
+                defaultExportedSpaces == MergedDeclarationSpace.None &&
+                defaultIntersection == MergedDeclarationSpace.None)
+            {
+                var canonicalExported = (canonicalImplementation ?? declarations[0]).Exported;
+                for (var i = 0; i < declarations.Count; i++)
+                {
+                    var declaration = declarations[i];
+                    if (declaration.Exported == canonicalExported ||
+                        HasDiagnosticAt(2383, declaration.Span))
+                    {
+                        continue;
+                    }
+
+                    _module.Diagnostics.ReportError(
+                        _module.Source,
+                        declaration.Span,
+                        2383,
+                        DiagnosticMessages.Format(2383));
+                }
+
                 continue;
             }
 
             for (var i = 0; i < declarations.Count; i++)
             {
                 var declaration = declarations[i];
+                var defaultConflict =
+                    (declaration.Spaces & defaultIntersection) != MergedDeclarationSpace.None;
+                var exportLocalConflict =
+                    (declaration.Spaces & exportLocalIntersection) != MergedDeclarationSpace.None;
+                if (!defaultConflict && !exportLocalConflict)
+                {
+                    continue;
+                }
+
+                if (defaultConflict)
+                {
+                    if (HasDiagnosticAt(2652, declaration.Span))
+                    {
+                        continue;
+                    }
+
+                    _module.Diagnostics.ReportError(
+                        _module.Source,
+                        declaration.Span,
+                        2652,
+                        DiagnosticMessages.Format(2652, pair.Key));
+                    continue;
+                }
+
                 if (HasDiagnosticAt(2395, declaration.Span))
                 {
                     continue;
@@ -1809,16 +1957,56 @@ internal sealed partial class ModuleBinder
         bool IsImplicitlyExported(StatementSyntax declaration) =>
             implicitExportStatements?.Contains(declaration) ?? implicitlyExported;
 
-        void AddValueExportDeclaration(string name, TextSpan span, bool exported)
+        static bool HasExplicitExportModifier(IReadOnlyList<StatementSyntax> statements)
         {
-            groups ??= new Dictionary<string, List<(TextSpan Span, bool Exported)>>(StringComparer.Ordinal);
+            for (var i = 0; i < statements.Count; i++)
+            {
+                SyntaxModifiers modifiers = statements[i] switch
+                {
+                    FunctionDeclarationSyntax functionDeclaration => functionDeclaration.Modifiers,
+                    ClassDeclarationSyntax classDeclaration => classDeclaration.Modifiers,
+                    EnumDeclarationSyntax enumDeclaration => enumDeclaration.Modifiers,
+                    InterfaceDeclarationSyntax interfaceDeclaration => interfaceDeclaration.Modifiers,
+                    TypeAliasDeclarationSyntax typeAliasDeclaration => typeAliasDeclaration.Modifiers,
+                    VariableStatementSyntax variableStatement => variableStatement.Modifiers,
+                    ModuleDeclarationSyntax moduleDeclaration => moduleDeclaration.Modifiers,
+                    ImportEqualsDeclarationSyntax importEqualsDeclaration => importEqualsDeclaration.Modifiers,
+                    _ => SyntaxModifiers.None,
+                };
+                if (IsExported(modifiers))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        void AddExportDeclaration(
+            string name,
+            TextSpan span,
+            SyntaxModifiers modifiers,
+            StatementSyntax statement,
+            MergedDeclarationSpace spaces,
+            bool isFunction = false,
+            bool isFunctionImplementation = false)
+        {
+            var exported = IsExported(modifiers) || IsImplicitlyExported(statement);
+            var defaultExported = exported && IsDefaultExport(modifiers);
+            groups ??= new Dictionary<string, List<MergedExportDeclaration>>(StringComparer.Ordinal);
             if (!groups.TryGetValue(name, out var declarations))
             {
                 declarations = [];
                 groups[name] = declarations;
             }
 
-            declarations.Add((span, exported));
+            declarations.Add(new MergedExportDeclaration(
+                span,
+                exported,
+                defaultExported,
+                spaces,
+                isFunction,
+                isFunctionImplementation));
         }
     }
 
@@ -5351,9 +5539,12 @@ internal sealed partial class ModuleBinder
         {
             var existingFlags = SymbolFlagsAdapter.GetFlags(existing);
             var incomingFlags = SymbolFlagsAdapter.GetFlags(symbol);
-            var existingLocalWasExported = existingExportedType is not null &&
-                                           ReferenceEquals(existingExportedType, existing);
+            var existingLocalWasExported =
+                (existingExportedType is not null && ReferenceEquals(existingExportedType, existing)) ||
+                IsExportedTypeSymbol(existing);
             var mixedVisibility = existingLocalWasExported != isExported;
+            var defaultExportConflict = mixedVisibility &&
+                (IsDefaultExportedTypeSymbol(existing) || IsDefaultExportedTypeSymbol(symbol));
             if (SymbolFlagsAdapter.CanMerge(existingFlags, incomingFlags))
             {
                 if (mixedVisibility)
@@ -5363,7 +5554,11 @@ internal sealed partial class ModuleBinder
                     // and local declarations occupy separate tables; mixing them is diagnosed as
                     // TS2395. The local binding remains the first declaration and an exported
                     // incoming declaration is added by AddDeclarationExport at the call site.
-                    ReportTypeConflict(existing, symbol, span, existingFlags, incomingFlags, 2395);
+                    if (!defaultExportConflict)
+                    {
+                        ReportTypeConflict(existing, symbol, span, existingFlags, incomingFlags, 2395);
+                    }
+
                     if (isExported)
                     {
                         foreach (var declaration in GetTypeDeclarations(symbol))
@@ -5409,7 +5604,7 @@ internal sealed partial class ModuleBinder
                 }
             }
 
-            var conflictCode = mixedVisibility
+            var conflictCode = mixedVisibility && !defaultExportConflict
                 ? existingLocalWasExported
                     ? 2395
                     : NamespaceTypeConflictReporter.GetLocalExportConflictCode(existingFlags)
@@ -5438,6 +5633,15 @@ internal sealed partial class ModuleBinder
         }
 
         _module.Types[symbol.Name] = symbol;
+
+        static bool IsDefaultExportedTypeSymbol(TypeSymbol candidate) => candidate switch
+        {
+            InterfaceSymbol interfaceSymbol => IsDefaultExport(interfaceSymbol.Declaration.Modifiers),
+            TypeAliasSymbol typeAliasSymbol => IsDefaultExport(typeAliasSymbol.Declaration.Modifiers),
+            ClassSymbol classSymbol => IsDefaultExport(classSymbol.Declaration.Modifiers),
+            EnumSymbol enumSymbol => IsDefaultExport(enumSymbol.Declaration.Modifiers),
+            _ => false,
+        };
     }
 
     private bool IsExportedTypeSymbol(TypeSymbol symbol) => symbol switch
