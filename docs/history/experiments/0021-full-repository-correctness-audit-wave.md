@@ -95,13 +95,13 @@ and are not counted as passes.
 On quiet 3800X, detached bidirectional A/B (7 warmups, 15 samples) compared frozen AOT
 `3a149fb` with clean `74cf97b` using matching output digests and work-metric gates. The
 forward/reverse candidate-vs-baseline ratios were: `version` 1.012×/0.996×, `medium`
-1.030×/1.034×, `declarations` **1.221×/1.232×**, `huge-file` **1.095×/1.083×**; declarations
+1.030×/1.034×, `declarations` **1.221×/1.232×**, `huge-file` **1.095×/1.084×**; declarations
 sample ranges were disjoint and RSS increased about 4.8 MiB. This is a visible performance
 regression, not noise.
 
 An intermediate AOT built from `4b79324` isolated the source: `3a149fb` versus `4b79324`
 was neutral (`declarations` 1.006×/0.998×), while `4b79324` versus `74cf97b` already carried
-`declarations` 1.223×/1.209× and `huge-file` 1.098×/1.167×. The regression therefore
+`declarations` 1.223×/1.210× and `huge-file` 1.098×/1.167×. The regression therefore
 predates `01e9587`/`3a149fb` and lies in the `129e523`/`833ac5e` range. Rolling back that
 range would discard the full-audit correctness repairs, so the candidate keeps correctness
 first and remains held; performance regression is recorded as an open should-fix item.

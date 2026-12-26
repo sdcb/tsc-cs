@@ -103,11 +103,11 @@ remain unavailable, not counted as passes.
   `3a149fb` AOT SHA-256 `43044E7D…`; harness SHA-256 `AFE09879…`.
 - Detached WMI runner completed at 12:33:59 after hash checks and a 5% start CPU load.
   Forward/reverse candidate-vs-baseline medians: `version` 1.012×/0.996×, `medium`
-  1.030×/1.034×, `declarations` **1.221×/1.232×**, `huge-file` **1.095×/1.083×**.
+  1.030×/1.034×, `declarations` **1.221×/1.232×**, `huge-file` **1.095×/1.084×**.
   Output digests and work-metric gates matched; declarations sample ranges were disjoint.
 - A same-SDK AOT built from `4b79324` isolated the change: `3a149fb` vs `4b79324` was
   neutral (declarations 1.006×/0.998×), while `4b79324` vs `74cf97b` already showed
-  declarations 1.223×/1.209× and huge-file 1.098×/1.167×. The regression predates the two
+  declarations 1.223×/1.210× and huge-file 1.098×/1.167×. The regression predates the two
   continuation commits and lies in `129e523`/`833ac5e`. It was not rolled back because that
   would discard the correctness restoration; it remains a hold/backlog item.
 
