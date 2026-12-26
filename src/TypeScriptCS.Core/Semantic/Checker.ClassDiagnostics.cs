@@ -2252,6 +2252,7 @@ public sealed partial class Checker
                         argumentIndex,
                         call,
                         environment,
+                        namespacePath,
                         out var targetConstructor))
                 {
                     continue;
@@ -2456,6 +2457,7 @@ public sealed partial class Checker
         int argumentIndex,
         CallExpressionSyntax call,
         IReadOnlyDictionary<string, TsType> environment,
+        IReadOnlyList<string> namespacePath,
         out ConstructorType targetConstructor)
     {
         targetConstructor = null!;
@@ -2483,8 +2485,28 @@ public sealed partial class Checker
                 return false;
             }
 
+            var typeParameterIndex = -1;
+            for (var i = 0; i < typeParameters.Count; i++)
+            {
+                if (ReferenceEquals(typeParameters[i].Identity, parameterReference.Identity))
+                {
+                    typeParameterIndex = i;
+                    break;
+                }
+            }
+
             if (call.TypeArguments.Count > 0 && typeParameters.Count > 0)
             {
+                if (typeParameterIndex >= 0 &&
+                    typeParameterIndex < call.TypeArguments.Count &&
+                    TypeRelations.Materialize(
+                        _resolver.ResolveType(call.TypeArguments[typeParameterIndex], environment)).IsAny)
+                {
+                    // Provenance: internal/checker/checker.go checkTypeArguments/inferTypeArguments.
+                    // The instantiated parameter type is any, so the constructor constraint does not reject the argument.
+                    return false;
+                }
+
                 var mapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
                 for (var i = 0; i < typeParameters.Count && i < call.TypeArguments.Count; i++)
                 {
@@ -2492,6 +2514,19 @@ public sealed partial class Checker
                 }
 
                 constraint = TypeRelations.Substitute(constraint, mapping);
+            }
+            else if (typeParameterIndex >= 0 &&
+                     HasAnyInferenceForTypeParameter(
+                         parameters,
+                         parameterReference.Identity,
+                         call,
+                         argumentIndex,
+                         namespacePath))
+            {
+                // Provenance: internal/checker/checker.go inferTypeArguments and
+                // internal/checker/inference.go common-supertype selection. An any candidate
+                // widens the inferred constructor argument to any.
+                return false;
             }
 
             parameterType = constraint;
@@ -2504,6 +2539,55 @@ public sealed partial class Checker
 
         targetConstructor = constructor;
         return true;
+    }
+
+    private bool HasAnyInferenceForTypeParameter(
+        IReadOnlyList<ParameterType> parameters,
+        object identity,
+        CallExpressionSyntax call,
+        int excludedArgumentIndex,
+        IReadOnlyList<string> namespacePath)
+    {
+        for (var argumentIndex = 0; argumentIndex < call.Arguments.Count; argumentIndex++)
+        {
+            if (argumentIndex == excludedArgumentIndex || argumentIndex >= parameters.Count)
+            {
+                continue;
+            }
+
+            var parameter = parameters[argumentIndex];
+            var parameterType = parameter.Type;
+            if (parameter.IsRest && TypeRelations.Materialize(parameterType) is ArrayType arrayType)
+            {
+                parameterType = arrayType.ElementType;
+            }
+
+            if (TypeRelations.Materialize(parameterType) is not TypeParameterType candidate ||
+                !ReferenceEquals(candidate.Identity, identity))
+            {
+                continue;
+            }
+
+            var argument = call.Arguments[argumentIndex];
+            if (argument is SpreadElementSyntax ||
+                UnwrapHeritageParentheses(argument) is not IdentifierExpressionSyntax identifier ||
+                !TryLookupHeritageValue(identifier.Value, namespacePath, out var argumentValue))
+            {
+                continue;
+            }
+
+            if (!argumentValue.IsTypeResolved)
+            {
+                ResolveValueSymbolType(argumentValue, topLevel: false);
+            }
+
+            if (TypeRelations.Materialize(argumentValue.Type).IsAny)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static string FormatConstructorTypeDisplayName(ConstructorType constructor)
