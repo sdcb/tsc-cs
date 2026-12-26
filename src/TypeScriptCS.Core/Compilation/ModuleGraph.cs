@@ -311,12 +311,27 @@ internal sealed class ModuleGraph
             @"\bimport\s*\(\s*(?<q>['""])(?<spec>(?:\\.|(?!\k<q>).)*)\k<q>",
             RegexOptions.CultureInvariant))
         {
-            var rawSpecifier = match.Groups["spec"].Value;
+            var specifierGroup = match.Groups["spec"];
+            var rawSpecifier = specifierGroup.Value;
             var specifier = Unquote(rawSpecifier);
+            var quoteGroup = match.Groups["q"];
+            var specifierSpan = new TextSpan(
+                Encoding.UTF8.GetByteCount(importTypeText.AsSpan(0, quoteGroup.Index)),
+                Encoding.UTF8.GetByteCount(rawSpecifier) + 2);
             foreach (var mode in new[] { ModuleFormat.None, ModuleFormat.EsModule, ModuleFormat.CommonJs })
             {
                 var resolution = noResolve ? null : resolver.Resolve(filePath, specifier, mode);
-                if (resolution is not null && queued.Add(resolution.FilePath))
+                if (resolution is null)
+                {
+                    continue;
+                }
+
+                module.AddImportTypeReference(new ModuleImportTypeReference(
+                    rawSpecifier,
+                    specifier,
+                    specifierSpan,
+                    resolution.FilePath));
+                if (queued.Add(resolution.FilePath))
                 {
                     queue.Enqueue(resolution.FilePath);
                 }

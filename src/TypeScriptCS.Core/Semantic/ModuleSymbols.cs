@@ -7,6 +7,12 @@ namespace TypeScriptCS.Semantic;
 
 public sealed record ModuleImport(string Specifier, string? ResolvedPath, bool IsTypeOnly, TextSpan Span);
 
+internal sealed record ModuleImportTypeReference(
+    string RawSpecifier,
+    string Specifier,
+    TextSpan SpecifierSpan,
+    string ResolvedFilePath);
+
 internal enum ExportLookupStatus
 {
     Found,
@@ -64,6 +70,7 @@ internal sealed class SourceModule(
 
     private Dictionary<SyntaxNode, ModuleEdge>? _edges;
     private List<ModuleImport>? _imports;
+    private List<ModuleImportTypeReference>? _importTypeReferences;
 
     public string FilePath { get; } = filePath;
 
@@ -136,6 +143,25 @@ internal sealed class SourceModule(
 
     internal void AddImport(ModuleImport import) =>
         (_imports ??= new List<ModuleImport>(4)).Add(import);
+
+    public IReadOnlyList<ModuleImportTypeReference> ImportTypeReferences =>
+        _importTypeReferences ?? (IReadOnlyList<ModuleImportTypeReference>)Array.Empty<ModuleImportTypeReference>();
+
+    internal void AddImportTypeReference(ModuleImportTypeReference reference)
+    {
+        _importTypeReferences ??= new List<ModuleImportTypeReference>(4);
+        for (var i = 0; i < _importTypeReferences.Count; i++)
+        {
+            var existing = _importTypeReferences[i];
+            if (existing.SpecifierSpan.Start == reference.SpecifierSpan.Start &&
+                string.Equals(existing.ResolvedFilePath, reference.ResolvedFilePath, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+        }
+
+        _importTypeReferences.Add(reference);
+    }
 
     public ModuleBinder Binder { get; set; } = null!;
 

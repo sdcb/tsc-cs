@@ -710,21 +710,57 @@ public sealed partial class Compiler
             project.SourceFiles.Select(PathUtilities.GetFullPath),
             comparer);
         var inclusionReasons = new Dictionary<string, string>(comparer);
+        var importerOrder = new Dictionary<string, int>(comparer);
+        var importerRank = 0;
         foreach (var pair in project.FileInclusionReasons)
         {
-            inclusionReasons[PathUtilities.GetFullPath(pair.Key)] = pair.Value;
+            var normalizedInclusionPath = PathUtilities.GetFullPath(pair.Key);
+            inclusionReasons[normalizedInclusionPath] = pair.Value;
+            importerOrder.TryAdd(normalizedInclusionPath, importerRank++);
         }
 
-        var incomingImports = new Dictionary<string, (SourceModule Importer, ModuleEdge Edge)>(comparer);
+        var incomingImports = new Dictionary<string, List<(SourceModule Importer, string RawSpecifier, TextSpan SpecifierSpan)>>(comparer);
         foreach (var module in graph.Modules)
         {
             foreach (var edge in module.Edges.Values)
             {
                 if (edge.Resolution?.FilePath is { } resolvedPath)
                 {
-                    incomingImports.TryAdd(PathUtilities.GetFullPath(resolvedPath), (module, edge));
+                    var normalizedPath = PathUtilities.GetFullPath(resolvedPath);
+                    if (!incomingImports.TryGetValue(normalizedPath, out var importList))
+                    {
+                        incomingImports[normalizedPath] = importList = [];
+                    }
+
+                    importList.Add((module, edge.RawSpecifier, edge.SpecifierSpan));
                 }
             }
+
+            foreach (var reference in module.ImportTypeReferences)
+            {
+                var normalizedPath = PathUtilities.GetFullPath(reference.ResolvedFilePath);
+                if (!incomingImports.TryGetValue(normalizedPath, out var importList))
+                {
+                    incomingImports[normalizedPath] = importList = [];
+                }
+
+                importList.Add((module, reference.RawSpecifier, reference.SpecifierSpan));
+            }
+        }
+
+        foreach (var key in incomingImports.Keys.ToArray())
+        {
+            var orderedImports = incomingImports[key]
+                .Select((item, index) => (Item: item, Index: index))
+                .OrderBy(entry => importerOrder.TryGetValue(
+                    PathUtilities.GetFullPath(entry.Item.Importer.FilePath),
+                    out var rank)
+                    ? rank
+                    : int.MaxValue)
+                .ThenBy(static entry => entry.Index)
+                .Select(static entry => entry.Item)
+                .ToList();
+            incomingImports[key] = orderedImports;
         }
 
         foreach (var module in graph.Modules)
@@ -750,10 +786,13 @@ public sealed partial class Compiler
             var hasImport = incomingImports.TryGetValue(fullPath, out var incoming);
             if (hasImport)
             {
-                reasons.Add(DiagnosticMessages.Format(
-                    1393,
-                    incoming.Edge.RawSpecifier,
-                    PathUtilities.GetFullPath(incoming.Importer.FilePath).Replace('\\', '/')));
+                foreach (var import in incoming!)
+                {
+                    reasons.Add(DiagnosticMessages.Format(
+                        1393,
+                        import.RawSpecifier,
+                        PathUtilities.GetFullPath(import.Importer.FilePath).Replace('\\', '/')));
+                }
             }
 
             if (rootFiles.Contains(fullPath))
@@ -773,11 +812,12 @@ public sealed partial class Compiler
                 }
             }
 
-            if (hasImport)
+            if (hasImport && incoming is { Count: > 0 })
             {
+                var primaryImport = incoming[0];
                 located.Add(new PendingReferenceTypeDiagnostic(
-                    incoming.Importer,
-                    incoming.Edge.SpecifierSpan,
+                    primaryImport.Importer,
+                    primaryImport.SpecifierSpan,
                     6059,
                     message));
             }
