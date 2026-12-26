@@ -6525,7 +6525,7 @@ public sealed partial class Checker
                 {
                     var destructuringFlowUpdates = new List<DestructuringAssignmentFlowUpdate>();
                     var previousDefaultFlow = _destructuringDefaultFlowSnapshot;
-                    _destructuringDefaultFlowSnapshot ??= _flow.Clone();
+                    _destructuringDefaultFlowSnapshot = _flow.Clone();
                     try
                     {
                         CheckDestructuringAssignmentPattern(

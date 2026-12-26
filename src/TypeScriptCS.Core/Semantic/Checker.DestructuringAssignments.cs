@@ -24,14 +24,72 @@ public sealed partial class Checker
         // Default expressions are part of the destructuring RHS and observe the flow state
         // from before this pattern's target assignments, including earlier targets.
         var currentFlow = _flow;
-        _flow = _destructuringDefaultFlowSnapshot.Clone();
+        var beforeDefaultFlow = _destructuringDefaultFlowSnapshot;
+        _flow = beforeDefaultFlow.Clone();
         try
         {
-            return CheckExpression(expression);
+            var type = CheckExpression(expression);
+            MergeDefaultExpressionFlowEffects(currentFlow, beforeDefaultFlow, _flow);
+            return type;
         }
         finally
         {
             _flow = currentFlow;
+        }
+    }
+
+    private static void MergeDefaultExpressionFlowEffects(
+        FlowState target,
+        FlowState before,
+        FlowState after)
+    {
+        foreach (var pair in after.Assigned)
+        {
+            if (!before.Assigned.TryGetValue(pair.Key, out var previous) || previous != pair.Value)
+            {
+                target.Assigned[pair.Key] = pair.Value;
+            }
+        }
+
+        foreach (var pair in after.Narrowed)
+        {
+            if (!before.Narrowed.TryGetValue(pair.Key, out var previous) ||
+                (!ReferenceEquals(previous, pair.Value) && !FlowTypesMatch(previous, pair.Value)))
+            {
+                target.Narrowed[pair.Key] = pair.Value;
+            }
+        }
+
+        foreach (var pair in before.Narrowed)
+        {
+            if (!after.Narrowed.ContainsKey(pair.Key) &&
+                target.Narrowed.TryGetValue(pair.Key, out var current) &&
+                FlowTypesMatch(current, pair.Value))
+            {
+                target.Narrowed.Remove(pair.Key);
+            }
+        }
+
+        foreach (var pair in after.Paths)
+        {
+            var beforeHas = before.Paths.TryGetValue(pair.Key, out var previous);
+            var originChanged = before.Paths.IsAssigned(pair.Key) != after.Paths.IsAssigned(pair.Key);
+            if (!beforeHas ||
+                (!ReferenceEquals(previous, pair.Value) && !FlowTypesMatch(previous!, pair.Value)) ||
+                originChanged)
+            {
+                target.Paths.SetWithOrigin(pair.Key, pair.Value, after.Paths.IsAssigned(pair.Key));
+            }
+        }
+
+        foreach (var pair in before.Paths)
+        {
+            if (!after.Paths.ContainsKey(pair.Key) &&
+                target.Paths.TryGetValue(pair.Key, out var current) &&
+                FlowTypesMatch(current, pair.Value))
+            {
+                target.Paths.Remove(pair.Key);
+            }
         }
     }
 
@@ -84,7 +142,7 @@ public sealed partial class Checker
             ? CheckExpression(assignment.Right)
             : CheckExpressionWithContextPropagated(assignment.Right, contextualType).Type;
         var previousDefaultFlow = _destructuringDefaultFlowSnapshot;
-        _destructuringDefaultFlowSnapshot ??= _flow.Clone();
+        _destructuringDefaultFlowSnapshot = _flow.Clone();
         try
         {
             CheckDestructuringAssignmentPattern(assignment.Left, rightType, assignment.Right);

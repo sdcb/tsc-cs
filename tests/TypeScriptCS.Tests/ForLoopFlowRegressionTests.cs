@@ -386,6 +386,66 @@ public sealed class ForLoopFlowRegressionTests
             """));
     }
 
+    [Fact]
+    public void DefaultExpressionAssignmentsPreserveExternalAndPathFlowEffects()
+    {
+        var loop = CompileCheck("""
+            declare let a: number | string;
+            declare let c: number | string;
+            declare let d: number | string;
+            declare let some: number | string;
+            declare const rows: { x?: number; y?: number }[];
+            if (typeof c === "number") {
+              for ({ x: a = 1, y: d = (c = some) } of rows) {
+                c.toFixed();
+                d.toFixed();
+              }
+            }
+            """);
+        Assert.Equal([(8, 7, 2339), (9, 7, 2339)], loop.Select(static item => (item.Line, item.Column, item.Code)).ToArray());
+
+        var oneTime = Assert.Single(CompileCheck("""
+            declare let a: number | string;
+            declare let b: number | string;
+            declare let c: number | string;
+            declare let some: number | string;
+            declare const row: { x?: number; y?: number };
+            if (typeof c === "number") {
+              ({ x: a = 1, y: b = (c = some) } = row);
+              c.toFixed();
+            }
+            """));
+        Assert.Equal(2339, oneTime.Code);
+
+        var path = Assert.Single(CompileCheck("""
+            declare let a: number | string;
+            declare let b: number | string;
+            declare let holder: { c: number | string };
+            declare let some: number | string;
+            declare const rows: { x?: number; y?: number }[];
+            if (typeof holder.c === "number") {
+              for ({ x: a = 1, y: b = (holder.c = some) } of rows) {
+                holder.c.toFixed();
+              }
+            }
+            """));
+        Assert.Equal(2339, path.Code);
+
+        var call = Assert.Single(CompileCheck("""
+            declare function makeUnion(): number | string;
+            declare let a: number | string;
+            declare let b: number | string;
+            declare let c: number | string;
+            declare const rows: { x?: number; y?: number }[];
+            if (typeof c === "number") {
+              for ({ x: a = 1, y: b = (c = makeUnion()) } of rows) {
+                c.toFixed();
+              }
+            }
+            """));
+        Assert.Equal(2339, call.Code);
+    }
+
     private static (int Line, int Column, int Code, string Message)[] CompileCheck(string source) =>
         TestCompiler.CompileDiagnosticsWithPositions(source, sortByFile: false);
 }
