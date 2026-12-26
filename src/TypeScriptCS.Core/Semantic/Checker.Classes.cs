@@ -8762,29 +8762,42 @@ public sealed partial class Checker
             case InterfaceDeclarationSyntax interfaceDeclaration:
                 CheckReservedTypeName(interfaceDeclaration.Name, 2427);
                 CheckDecoratorsGrammar(interfaceDeclaration.Decorators, environment, namespacePath);
+                var isAmbientInterface =
+                    inAmbientContext ||
+                    (interfaceDeclaration.Modifiers & SyntaxModifiers.Declare) != 0;
                 var interfaceEnvironment = CheckTypeParametersGrammar(
                     interfaceDeclaration.TypeParameters,
                     environment,
-                    namespacePath);
+                    namespacePath,
+                    isAmbientInterface);
                 foreach (var extendedType in interfaceDeclaration.Extends)
                 {
-                    CheckTypeGrammar(extendedType, interfaceEnvironment, namespacePath);
+                    CheckTypeGrammar(extendedType, interfaceEnvironment, namespacePath, isAmbientInterface);
                 }
 
                 foreach (var member in interfaceDeclaration.Members)
                 {
-                    CheckTypeElementGrammar(member, interfaceEnvironment, namespacePath, isInterface: true);
+                    CheckTypeElementGrammar(
+                        member,
+                        interfaceEnvironment,
+                        namespacePath,
+                        isInterface: true,
+                        inAmbientContext: isAmbientInterface);
                 }
 
                 break;
             case TypeAliasDeclarationSyntax typeAlias:
                 CheckReservedTypeName(typeAlias.Name, 2457);
                 CheckDecoratorsGrammar(typeAlias.Decorators, environment, namespacePath);
+                var isAmbientTypeAlias =
+                    inAmbientContext ||
+                    (typeAlias.Modifiers & SyntaxModifiers.Declare) != 0;
                 var typeAliasEnvironment = CheckTypeParametersGrammar(
                     typeAlias.TypeParameters,
                     environment,
-                    namespacePath);
-                CheckTypeGrammar(typeAlias.Type, typeAliasEnvironment, namespacePath);
+                    namespacePath,
+                    isAmbientTypeAlias);
+                CheckTypeGrammar(typeAlias.Type, typeAliasEnvironment, namespacePath, isAmbientTypeAlias);
                 break;
             case EnumDeclarationSyntax enumDeclaration:
                 var isAmbientEnum =
@@ -9136,7 +9149,7 @@ public sealed partial class Checker
 
         if (declaration.Type is not null)
         {
-            CheckTypeGrammar(declaration.Type, environment, namespacePath);
+            CheckTypeGrammar(declaration.Type, environment, namespacePath, inAmbientContext);
         }
 
         if (declaration.Initializer is not null)
@@ -9339,7 +9352,8 @@ public sealed partial class Checker
     private IReadOnlyDictionary<string, TsType> CheckTypeParametersGrammar(
         IReadOnlyList<TypeParameterSyntax> typeParameters,
         IReadOnlyDictionary<string, TsType> outerEnvironment,
-        IReadOnlyList<string> namespacePath)
+        IReadOnlyList<string> namespacePath,
+        bool inAmbientContext = false)
     {
         if (typeParameters.Count == 0)
         {
@@ -9354,12 +9368,12 @@ public sealed partial class Checker
             CheckReservedTypeName(typeParameter.Name, 2368);
             if (typeParameter.Constraint is not null)
             {
-                CheckTypeGrammar(typeParameter.Constraint, environment, namespacePath);
+                CheckTypeGrammar(typeParameter.Constraint, environment, namespacePath, inAmbientContext);
             }
 
             if (typeParameter.Default is not null)
             {
-                CheckTypeGrammar(typeParameter.Default, environment, namespacePath);
+                CheckTypeGrammar(typeParameter.Default, environment, namespacePath, inAmbientContext);
                 seenDefault = true;
             }
             else if (seenDefault)
@@ -9387,12 +9401,13 @@ public sealed partial class Checker
         bool inAmbientContext = false)
     {
         CheckDecoratorsGrammar(declaration.Decorators, environment, namespacePath);
+        var isAmbientFunction =
+            inAmbientContext || (declaration.Modifiers & SyntaxModifiers.Declare) != 0;
         var functionEnvironment = CheckTypeParametersGrammar(
             declaration.TypeParameters,
             environment,
-            namespacePath);
-        var isAmbientFunction =
-            inAmbientContext || (declaration.Modifiers & SyntaxModifiers.Declare) != 0;
+            namespacePath,
+            isAmbientFunction);
         if (isAmbientFunction)
         {
             ReportAmbientAsyncDeclaration(
@@ -9415,7 +9430,7 @@ public sealed partial class Checker
         ReportUseStrictParameterListGrammar(declaration.Parameters, declaration.Body);
         if (declaration.ReturnType is not null)
         {
-            CheckTypeGrammar(declaration.ReturnType, functionEnvironment, namespacePath);
+            CheckTypeGrammar(declaration.ReturnType, functionEnvironment, namespacePath, isAmbientFunction);
         }
 
         if (Strict &&
@@ -9559,7 +9574,7 @@ public sealed partial class Checker
             CheckNameGrammar(parameter.Name, environment, namespacePath);
             if (parameter.Type is not null)
             {
-                CheckTypeGrammar(parameter.Type, environment, namespacePath);
+                CheckTypeGrammar(parameter.Type, environment, namespacePath, isAmbient);
             }
 
             if (parameter.Initializer is not null)
@@ -9746,7 +9761,11 @@ public sealed partial class Checker
     {
         CheckReservedTypeName(name, 2414);
         CheckDecoratorsGrammar(decorators, environment, namespacePath);
-        var classEnvironment = CheckTypeParametersGrammar(typeParameters, environment, namespacePath);
+        var classEnvironment = CheckTypeParametersGrammar(
+            typeParameters,
+            environment,
+            namespacePath,
+            inAmbientContext);
         foreach (var heritageClause in heritageClauses)
         {
             // Provenance: pinned typescript-go internal/checker/grammarchecks.go
@@ -9765,7 +9784,7 @@ public sealed partial class Checker
                 CheckExpressionGrammar(heritageType.Expression, classEnvironment, namespacePath);
                 foreach (var typeArgument in heritageType.TypeArguments)
                 {
-                    CheckTypeGrammar(typeArgument, classEnvironment, namespacePath);
+                    CheckTypeGrammar(typeArgument, classEnvironment, namespacePath, inAmbientContext);
                 }
             }
         }
@@ -9804,7 +9823,8 @@ public sealed partial class Checker
                 var constructorEnvironment = CheckTypeParametersGrammar(
                     constructorDeclaration.TypeParameters,
                     environment,
-                    namespacePath);
+                    namespacePath,
+                    inAmbientContext);
                 CheckParametersGrammar(
                     constructorDeclaration.Parameters,
                     hasBody: constructorDeclaration.Body is not null,
@@ -9816,7 +9836,11 @@ public sealed partial class Checker
                 ReportUseStrictParameterListGrammar(constructorDeclaration.Parameters, constructorDeclaration.Body);
                 if (constructorDeclaration.ReturnType is not null)
                 {
-                    CheckTypeGrammar(constructorDeclaration.ReturnType, constructorEnvironment, namespacePath);
+                    CheckTypeGrammar(
+                        constructorDeclaration.ReturnType,
+                        constructorEnvironment,
+                        namespacePath,
+                        inAmbientContext);
                 }
 
                 if (inAmbientContext && constructorDeclaration.Body is not null)
@@ -9850,7 +9874,8 @@ public sealed partial class Checker
                 var methodEnvironment = CheckTypeParametersGrammar(
                     methodDeclaration.TypeParameters,
                     environment,
-                    namespacePath);
+                    namespacePath,
+                    inAmbientContext);
                 if (inAmbientContext)
                 {
                     ReportAmbientAsyncDeclaration(
@@ -9874,7 +9899,11 @@ public sealed partial class Checker
                 ReportUseStrictParameterListGrammar(methodDeclaration.Parameters, methodDeclaration.Body);
                 if (methodDeclaration.ReturnType is not null)
                 {
-                    CheckTypeGrammar(methodDeclaration.ReturnType, methodEnvironment, namespacePath);
+                    CheckTypeGrammar(
+                        methodDeclaration.ReturnType,
+                        methodEnvironment,
+                        namespacePath,
+                        inAmbientContext);
                 }
 
                 if (methodDeclaration.Body is not null)
@@ -9906,7 +9935,7 @@ public sealed partial class Checker
                 ReportUseStrictParameterListGrammar(getterDeclaration.Parameters, getterDeclaration.Body);
                 if (getterDeclaration.ReturnType is not null)
                 {
-                    CheckTypeGrammar(getterDeclaration.ReturnType, environment, namespacePath);
+                    CheckTypeGrammar(getterDeclaration.ReturnType, environment, namespacePath, inAmbientContext);
                 }
 
                 if (inAmbientContext && getterDeclaration.Body is not null)
@@ -9944,7 +9973,7 @@ public sealed partial class Checker
                 ReportUseStrictParameterListGrammar(setterDeclaration.Parameters, setterDeclaration.Body);
                 if (setterDeclaration.ReturnType is not null)
                 {
-                    CheckTypeGrammar(setterDeclaration.ReturnType, environment, namespacePath);
+                    CheckTypeGrammar(setterDeclaration.ReturnType, environment, namespacePath, inAmbientContext);
                 }
 
                 if (inAmbientContext && setterDeclaration.Body is not null)
@@ -9973,7 +10002,7 @@ public sealed partial class Checker
 
                 if (propertyDeclaration.Type is not null)
                 {
-                    CheckTypeGrammar(propertyDeclaration.Type, environment, namespacePath);
+                    CheckTypeGrammar(propertyDeclaration.Type, environment, namespacePath, inAmbientContext);
                 }
 
                 if (propertyDeclaration.Initializer is not null)
@@ -10027,8 +10056,8 @@ public sealed partial class Checker
                     Report(indexSignature.Decorators[0].Span, 1206, DiagnosticMessages.Format(1206));
                 }
 
-                CheckTypeGrammar(indexSignature.KeyType, environment, namespacePath);
-                CheckTypeGrammar(indexSignature.ValueType, environment, namespacePath);
+                CheckTypeGrammar(indexSignature.KeyType, environment, namespacePath, inAmbientContext);
+                CheckTypeGrammar(indexSignature.ValueType, environment, namespacePath, inAmbientContext);
                 break;
         }
     }
@@ -10037,7 +10066,8 @@ public sealed partial class Checker
         TypeElementSyntax member,
         IReadOnlyDictionary<string, TsType> environment,
         IReadOnlyList<string> namespacePath,
-        bool isInterface = false)
+        bool isInterface = false,
+        bool inAmbientContext = false)
     {
         switch (member)
         {
@@ -10045,7 +10075,7 @@ public sealed partial class Checker
                 CheckNameGrammar(propertySignature.Name, environment, namespacePath);
                 if (propertySignature.Type is not null)
                 {
-                    CheckTypeGrammar(propertySignature.Type, environment, namespacePath);
+                    CheckTypeGrammar(propertySignature.Type, environment, namespacePath, inAmbientContext);
                 }
 
                 if (propertySignature.Initializer is not null)
@@ -10064,16 +10094,17 @@ public sealed partial class Checker
                 var methodEnvironment = CheckTypeParametersGrammar(
                     methodSignature.TypeParameters,
                     environment,
-                    namespacePath);
+                    namespacePath,
+                    inAmbientContext);
                 CheckParametersGrammar(
                     methodSignature.Parameters,
                     hasBody: false,
                     methodEnvironment,
                     namespacePath,
-                    isAmbient: IsSourceFileAmbientContext);
+                    isAmbient: inAmbientContext || IsSourceFileAmbientContext);
                 if (methodSignature.ReturnType is not null)
                 {
-                    CheckTypeGrammar(methodSignature.ReturnType, methodEnvironment, namespacePath);
+                    CheckTypeGrammar(methodSignature.ReturnType, methodEnvironment, namespacePath, inAmbientContext);
                 }
 
                 break;
@@ -10081,16 +10112,17 @@ public sealed partial class Checker
                 var callEnvironment = CheckTypeParametersGrammar(
                     callSignature.TypeParameters,
                     environment,
-                    namespacePath);
+                    namespacePath,
+                    inAmbientContext);
                 CheckParametersGrammar(
                     callSignature.Parameters,
                     hasBody: false,
                     callEnvironment,
                     namespacePath,
-                    isAmbient: IsSourceFileAmbientContext);
+                    isAmbient: inAmbientContext || IsSourceFileAmbientContext);
                 if (callSignature.ReturnType is not null)
                 {
-                    CheckTypeGrammar(callSignature.ReturnType, callEnvironment, namespacePath);
+                    CheckTypeGrammar(callSignature.ReturnType, callEnvironment, namespacePath, inAmbientContext);
                 }
 
                 break;
@@ -10098,23 +10130,24 @@ public sealed partial class Checker
                 var constructEnvironment = CheckTypeParametersGrammar(
                     constructSignature.TypeParameters,
                     environment,
-                    namespacePath);
+                    namespacePath,
+                    inAmbientContext);
                 CheckParametersGrammar(
                     constructSignature.Parameters,
                     hasBody: false,
                     constructEnvironment,
                     namespacePath,
                     isConstructor: true,
-                    isAmbient: IsSourceFileAmbientContext);
+                    isAmbient: inAmbientContext || IsSourceFileAmbientContext);
                 if (constructSignature.ReturnType is not null)
                 {
-                    CheckTypeGrammar(constructSignature.ReturnType, constructEnvironment, namespacePath);
+                    CheckTypeGrammar(constructSignature.ReturnType, constructEnvironment, namespacePath, inAmbientContext);
                 }
 
                 break;
             case IndexSignatureSyntax indexSignature:
-                CheckTypeGrammar(indexSignature.KeyType, environment, namespacePath);
-                CheckTypeGrammar(indexSignature.ValueType, environment, namespacePath);
+                CheckTypeGrammar(indexSignature.KeyType, environment, namespacePath, inAmbientContext);
+                CheckTypeGrammar(indexSignature.ValueType, environment, namespacePath, inAmbientContext);
                 break;
         }
     }
@@ -10122,7 +10155,8 @@ public sealed partial class Checker
     private void CheckTypeGrammar(
         TypeSyntax type,
         IReadOnlyDictionary<string, TsType> environment,
-        IReadOnlyList<string> namespacePath)
+        IReadOnlyList<string> namespacePath,
+        bool inAmbientContext = false)
     {
         switch (type)
         {
@@ -10133,64 +10167,69 @@ public sealed partial class Checker
                 CheckNameGrammar(typeReference.TypeName, environment, namespacePath);
                 foreach (var typeArgument in typeReference.TypeArguments)
                 {
-                    CheckTypeGrammar(typeArgument, environment, namespacePath);
+                    CheckTypeGrammar(typeArgument, environment, namespacePath, inAmbientContext);
                 }
 
                 break;
             case ArrayTypeSyntax arrayType:
-                CheckTypeGrammar(arrayType.ElementType, environment, namespacePath);
+                CheckTypeGrammar(arrayType.ElementType, environment, namespacePath, inAmbientContext);
                 break;
             case TupleTypeSyntax tupleType:
                 foreach (var element in tupleType.Elements)
                 {
-                    CheckTypeGrammar(element, environment, namespacePath);
+                    CheckTypeGrammar(element, environment, namespacePath, inAmbientContext);
                 }
 
                 break;
             case UnionTypeSyntax unionType:
                 foreach (var member in unionType.Types)
                 {
-                    CheckTypeGrammar(member, environment, namespacePath);
+                    CheckTypeGrammar(member, environment, namespacePath, inAmbientContext);
                 }
 
                 break;
             case IntersectionTypeSyntax intersectionType:
                 foreach (var member in intersectionType.Types)
                 {
-                    CheckTypeGrammar(member, environment, namespacePath);
+                    CheckTypeGrammar(member, environment, namespacePath, inAmbientContext);
                 }
 
                 break;
             case ParenthesizedTypeSyntax parenthesizedType:
-                CheckTypeGrammar(parenthesizedType.Type, environment, namespacePath);
+                CheckTypeGrammar(parenthesizedType.Type, environment, namespacePath, inAmbientContext);
                 break;
             case ObjectTypeSyntax objectType:
                 foreach (var member in objectType.Members)
                 {
-                    CheckTypeElementGrammar(member, environment, namespacePath);
+                    CheckTypeElementGrammar(
+                        member,
+                        environment,
+                        namespacePath,
+                        inAmbientContext: inAmbientContext);
                 }
 
                 break;
             case ConditionalTypeSyntax conditionalType:
-                CheckTypeGrammar(conditionalType.CheckType, environment, namespacePath);
-                CheckTypeGrammar(conditionalType.ExtendsType, environment, namespacePath);
+                CheckTypeGrammar(conditionalType.CheckType, environment, namespacePath, inAmbientContext);
+                CheckTypeGrammar(conditionalType.ExtendsType, environment, namespacePath, inAmbientContext);
                 CheckTypeGrammar(
                     conditionalType.TrueType,
                     _resolver.CreateConditionalTrueGrammarEnvironment(conditionalType, environment),
-                    namespacePath);
-                CheckTypeGrammar(conditionalType.FalseType, environment, namespacePath);
+                    namespacePath,
+                    inAmbientContext);
+                CheckTypeGrammar(conditionalType.FalseType, environment, namespacePath, inAmbientContext);
                 break;
             case InferTypeSyntax inferType:
                 CheckReservedTypeName(inferType.Name, 2368);
                 if (inferType.Constraint is not null)
                 {
-                    CheckTypeGrammar(inferType.Constraint, environment, namespacePath);
+                    CheckTypeGrammar(inferType.Constraint, environment, namespacePath, inAmbientContext);
                 }
 
                 break;
             case MappedTypeSyntax mappedType:
                 CheckReservedTypeName(mappedType.TypeParameterName, 2368);
-                CheckTypeGrammar(mappedType.Constraint, environment, namespacePath);
+                CheckTypeGrammar(mappedType.Constraint, environment, namespacePath, inAmbientContext);
                 var mappedEnvironment = new Dictionary<string, TsType>(environment, StringComparer.Ordinal)
                 {
                     [mappedType.TypeParameterName.Value] = new TypeParameterType(
@@ -10199,81 +10238,82 @@ public sealed partial class Checker
                 };
                 if (mappedType.NameType is not null)
                 {
-                    CheckTypeGrammar(mappedType.NameType, mappedEnvironment, namespacePath);
+                    CheckTypeGrammar(mappedType.NameType, mappedEnvironment, namespacePath, inAmbientContext);
                 }
 
                 if (mappedType.Type is not null)
                 {
-                    CheckTypeGrammar(mappedType.Type, mappedEnvironment, namespacePath);
+                    CheckTypeGrammar(mappedType.Type, mappedEnvironment, namespacePath, inAmbientContext);
                 }
 
                 break;
             case IndexedAccessTypeSyntax indexedAccessType:
-                CheckTypeGrammar(indexedAccessType.ObjectType, environment, namespacePath);
-                CheckTypeGrammar(indexedAccessType.IndexType, environment, namespacePath);
+                CheckTypeGrammar(indexedAccessType.ObjectType, environment, namespacePath, inAmbientContext);
+                CheckTypeGrammar(indexedAccessType.IndexType, environment, namespacePath, inAmbientContext);
                 break;
             case KeyOfTypeSyntax keyOfType:
-                CheckTypeGrammar(keyOfType.Type, environment, namespacePath);
+                CheckTypeGrammar(keyOfType.Type, environment, namespacePath, inAmbientContext);
                 break;
             case TypeOperatorSyntax typeOperator:
-                CheckTypeGrammar(typeOperator.Type, environment, namespacePath);
+                CheckTypeGrammar(typeOperator.Type, environment, namespacePath, inAmbientContext);
                 break;
             case TypeQuerySyntax typeQuery:
                 CheckNameGrammar(typeQuery.ExpressionName, environment, namespacePath);
                 foreach (var typeArgument in typeQuery.TypeArguments)
                 {
-                    CheckTypeGrammar(typeArgument, environment, namespacePath);
+                    CheckTypeGrammar(typeArgument, environment, namespacePath, inAmbientContext);
                 }
 
                 break;
             case TypePredicateSyntax { Type: { } predicateType }:
-                CheckTypeGrammar(predicateType, environment, namespacePath);
+                CheckTypeGrammar(predicateType, environment, namespacePath, inAmbientContext);
                 break;
             case FunctionTypeSyntax functionType:
                 var functionEnvironment = CheckTypeParametersGrammar(
                     functionType.TypeParameters,
                     environment,
-                    namespacePath);
+                    namespacePath,
+                    inAmbientContext);
                 CheckParametersGrammar(
                     functionType.Parameters,
                     hasBody: false,
                     functionEnvironment,
                     namespacePath,
                     isConstructor: functionType.IsConstructor,
-                    isAmbient: IsSourceFileAmbientContext);
+                    isAmbient: inAmbientContext || IsSourceFileAmbientContext);
                 if (functionType.ReturnType is not null)
                 {
-                    CheckTypeGrammar(functionType.ReturnType, functionEnvironment, namespacePath);
+                    CheckTypeGrammar(functionType.ReturnType, functionEnvironment, namespacePath, inAmbientContext);
                 }
 
                 break;
             case RestTypeSyntax restType:
-                CheckTypeGrammar(restType.Type, environment, namespacePath);
+                CheckTypeGrammar(restType.Type, environment, namespacePath, inAmbientContext);
                 break;
             case OptionalTypeSyntax optionalType:
-                CheckTypeGrammar(optionalType.Type, environment, namespacePath);
+                CheckTypeGrammar(optionalType.Type, environment, namespacePath, inAmbientContext);
                 break;
             case NamedTupleMemberSyntax namedTupleMember:
-                CheckTypeGrammar(namedTupleMember.Type, environment, namespacePath);
+                CheckTypeGrammar(namedTupleMember.Type, environment, namespacePath, inAmbientContext);
                 break;
             case ImportTypeSyntax importType:
                 CheckImportTypeEsmCjsMismatch(importType);
-                CheckTypeGrammar(importType.Argument, environment, namespacePath);
+                CheckTypeGrammar(importType.Argument, environment, namespacePath, inAmbientContext);
                 if (importType.Attributes is not null)
                 {
-                    CheckTypeGrammar(importType.Attributes, environment, namespacePath);
+                    CheckTypeGrammar(importType.Attributes, environment, namespacePath, inAmbientContext);
                 }
 
                 foreach (var typeArgument in importType.TypeArguments)
                 {
-                    CheckTypeGrammar(typeArgument, environment, namespacePath);
+                    CheckTypeGrammar(typeArgument, environment, namespacePath, inAmbientContext);
                 }
 
                 break;
             case TemplateLiteralTypeSyntax templateLiteralType:
                 foreach (var span in templateLiteralType.Spans)
                 {
-                    CheckTypeGrammar(span.Type, environment, namespacePath);
+                    CheckTypeGrammar(span.Type, environment, namespacePath, inAmbientContext);
                 }
 
                 break;

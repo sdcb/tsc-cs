@@ -101,6 +101,27 @@ public sealed class DeclarationBindingRestGrammarRegressionTests
     }
 
     [Fact]
+    public void NestedAmbientTypeContextsSuppressRestTrailingComma()
+    {
+        Assert.Empty(Compile("declare namespace N { interface I { m(...a: number[],): void; } }"));
+        Assert.Empty(Compile("declare interface I { m(...a: number[],): void; }"));
+        Assert.Empty(Compile("export {}; declare global { interface I { m(...a: number[],): void; } }"));
+        Assert.Empty(Compile("declare const f: (...a: number[],) => void;"));
+        Assert.Empty(Compile("declare const o: { m(...a: number[],): void };"));
+        Assert.Empty(Compile("declare const o: { (...a: number[],): void };"));
+        Assert.Empty(Compile("declare type T = (...a: number[],) => void;"));
+        Assert.Empty(Compile("declare module \"x\" { interface I { m(...a: number[],): void; } }"));
+        Assert.Empty(Compile("declare class C { m(): { f(...a: number[],): void }; }"));
+
+        Assert.Contains(
+            Compile("type T = { m(...a: number[],): void };"),
+            static diagnostic => diagnostic.Code == 1013);
+        Assert.Contains(
+            Compile("namespace N { interface I { m(...a: number[],): void; } }"),
+            static diagnostic => diagnostic.Code == 1013);
+    }
+
+    [Fact]
     public void DeclarationBindingRestPropertyAndInitializerBoundariesMatchOracle()
     {
         Assert.Equal(
