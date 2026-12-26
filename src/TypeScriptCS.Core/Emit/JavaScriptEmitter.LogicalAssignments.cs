@@ -144,7 +144,9 @@ public sealed partial class JavaScriptEmitter
         // Mirrors internal/transformers/estransforms/logicalassignment.go and
         // nullishcoalescing.go in the pinned typescript-go checkout. Parentheses around the
         // operand are removed before the synthetic assignment is formed, and non-copiable
-        // property/index receivers are cached in hoisted temporaries.
+        // property/index receivers are cached in hoisted temporaries. The transformer also
+        // rebuilds property/index access targets with NodeFlagsNone, dropping optional markers
+        // from the target link itself.
         var left = UnwrapParentheses(assignment.Left);
         var right = UnwrapParentheses(assignment.Right);
         var logicalOperator = assignment.OperatorToken switch
@@ -189,7 +191,18 @@ public sealed partial class JavaScriptEmitter
 
         WriteLogicalAssignmentTarget(left);
         _writer.Write(" = ");
-        WriteExpression(right);
+        if (right is BinaryExpressionSyntax { OperatorToken: SyntaxKind.CommaToken })
+        {
+            // The comma operator has lower precedence than assignment; unwrapping the
+            // source parentheses above must not let it escape the synthesized assignment.
+            _writer.Write('(');
+            WriteExpression(right);
+            _writer.Write(')');
+        }
+        else
+        {
+            WriteExpression(right);
+        }
         _writer.Write(')');
     }
 
@@ -199,12 +212,12 @@ public sealed partial class JavaScriptEmitter
         {
             case PropertyAccessExpressionSyntax access:
                 WriteLogicalConditionReceiver(access.Expression);
-                _writer.Write(access.IsOptional ? "?." : ".");
+                _writer.Write('.');
                 WriteIdentifier(access.Name);
                 break;
             case ElementAccessExpressionSyntax element:
                 WriteLogicalConditionReceiver(element.Expression);
-                _writer.Write(element.IsOptional ? "?.[" : "[");
+                _writer.Write('[');
                 WriteLogicalConditionIndex(element.ArgumentExpression);
                 _writer.Write(']');
                 break;
@@ -220,12 +233,12 @@ public sealed partial class JavaScriptEmitter
         {
             case PropertyAccessExpressionSyntax access:
                 WriteLogicalAssignmentReceiver(access.Expression);
-                _writer.Write(access.IsOptional ? "?." : ".");
+                _writer.Write('.');
                 WriteIdentifier(access.Name);
                 break;
             case ElementAccessExpressionSyntax element:
                 WriteLogicalAssignmentReceiver(element.Expression);
-                _writer.Write(element.IsOptional ? "?.[" : "[");
+                _writer.Write('[');
                 WriteLogicalAssignmentIndex(element.ArgumentExpression);
                 _writer.Write(']');
                 break;
@@ -467,35 +480,19 @@ public sealed partial class JavaScriptEmitter
                     if (property.Initializer is not null) VisitLogicalExpression(property.Initializer);
                     break;
                 case ConstructorDeclarationSyntax constructor:
-                    VisitLogicalInFunctionScope(constructor.Body, () =>
-                    {
-                        VisitLogicalParameters(constructor.Parameters);
-                        if (constructor.Body is not null) VisitLogicalStatement(constructor.Body);
-                    });
+                    VisitLogicalFunctionBody(constructor.Body, constructor.Parameters);
                     break;
                 case MethodDeclarationSyntax method:
                     VisitLogicalName(method.Name);
-                    VisitLogicalInFunctionScope(method.Body, () =>
-                    {
-                        VisitLogicalParameters(method.Parameters);
-                        if (method.Body is not null) VisitLogicalStatement(method.Body);
-                    });
+                    VisitLogicalFunctionBody(method.Body, method.Parameters);
                     break;
                 case GetAccessorDeclarationSyntax getter:
                     VisitLogicalName(getter.Name);
-                    VisitLogicalInFunctionScope(getter.Body, () =>
-                    {
-                        VisitLogicalParameters(getter.Parameters);
-                        if (getter.Body is not null) VisitLogicalStatement(getter.Body);
-                    });
+                    VisitLogicalFunctionBody(getter.Body, getter.Parameters);
                     break;
                 case SetAccessorDeclarationSyntax setter:
                     VisitLogicalName(setter.Name);
-                    VisitLogicalInFunctionScope(setter.Body, () =>
-                    {
-                        VisitLogicalParameters(setter.Parameters);
-                        if (setter.Body is not null) VisitLogicalStatement(setter.Body);
-                    });
+                    VisitLogicalFunctionBody(setter.Body, setter.Parameters);
                     break;
                 case ClassStaticBlockDeclarationSyntax staticBlock:
                     VisitLogicalInFunctionScope(staticBlock.Body, () => VisitLogicalStatement(staticBlock.Body));
@@ -563,6 +560,15 @@ public sealed partial class JavaScriptEmitter
         }
     }
 
+    private void VisitLogicalFunctionBody(BlockSyntax? body, IReadOnlyList<ParameterSyntax> parameters)
+    {
+        VisitLogicalInFunctionScope(body, () =>
+        {
+            VisitLogicalParameters(parameters);
+            if (body is not null) VisitLogicalStatement(body);
+        });
+    }
+
     private void VisitLogicalExpression(ExpressionSyntax expression)
     {
         switch (expression)
@@ -601,6 +607,18 @@ public sealed partial class JavaScriptEmitter
                             break;
                         case SpreadAssignmentSyntax spread:
                             VisitLogicalExpression(spread.Expression);
+                            break;
+                        case MethodDeclarationSyntax method:
+                            VisitLogicalName(method.Name);
+                            VisitLogicalFunctionBody(method.Body, method.Parameters);
+                            break;
+                        case GetAccessorDeclarationSyntax getter:
+                            VisitLogicalName(getter.Name);
+                            VisitLogicalFunctionBody(getter.Body, getter.Parameters);
+                            break;
+                        case SetAccessorDeclarationSyntax setter:
+                            VisitLogicalName(setter.Name);
+                            VisitLogicalFunctionBody(setter.Body, setter.Parameters);
                             break;
                     }
                 }

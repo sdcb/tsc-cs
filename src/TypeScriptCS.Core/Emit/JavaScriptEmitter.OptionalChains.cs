@@ -1218,7 +1218,11 @@ public sealed partial class JavaScriptEmitter
                 return new RawLegacy2020Ir(binary);
 
             case AssignmentExpressionSyntax assignment:
-                PlanOptionalExpression(assignment.Left);
+                if (!PlanOptionalLogicalAssignmentTarget(assignment))
+                {
+                    PlanOptionalExpression(assignment.Left);
+                }
+
                 PlanOptionalExpression(assignment.Right);
                 return new RawLegacy2020Ir(assignment);
 
@@ -1384,6 +1388,33 @@ public sealed partial class JavaScriptEmitter
                     PlanOptionalFunction(setter.Parameters, setter.Body, null);
                     break;
             }
+        }
+    }
+
+    private bool PlanOptionalLogicalAssignmentTarget(AssignmentExpressionSyntax assignment)
+    {
+        if (IsTargetAtLeast(2021) ||
+            assignment.OperatorToken is not (
+                SyntaxKind.AmpersandAmpersandEqualsToken or
+                SyntaxKind.BarBarEqualsToken or
+                SyntaxKind.QuestionQuestionEqualsToken))
+        {
+            return false;
+        }
+
+        // logicalassignment.go rebuilds the target access with NodeFlagsNone before the
+        // optional-chain pass, so only its receiver and computed index keep optional links.
+        switch (UnwrapParentheses(assignment.Left))
+        {
+            case PropertyAccessExpressionSyntax access:
+                PlanOptionalExpression(access.Expression);
+                return true;
+            case ElementAccessExpressionSyntax element:
+                PlanOptionalExpression(element.Expression);
+                PlanOptionalExpression(element.ArgumentExpression);
+                return true;
+            default:
+                return false;
         }
     }
 
