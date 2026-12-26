@@ -53,7 +53,7 @@ public sealed class LitConditionalLibraryRegressionTests
     {
         const string source = """
             interface TrustedTypePolicyOptions {
-              createHTML?: ((input: string, ...arguments: any[]) => string) | undefined;
+              createHTML?: ((input: string, ...rest: any[]) => string) | undefined;
             }
 
             type FnNames = keyof TrustedTypePolicyOptions;
@@ -82,7 +82,7 @@ public sealed class LitConditionalLibraryRegressionTests
     {
         const string source = """
             interface TrustedTypePolicyOptions {
-              createHTML?: ((input: string, ...arguments: any[]) => string) | undefined;
+              createHTML?: ((input: string, ...rest: any[]) => string) | undefined;
             }
 
             type FnNames = keyof TrustedTypePolicyOptions;

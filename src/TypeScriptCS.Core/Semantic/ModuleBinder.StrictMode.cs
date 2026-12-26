@@ -142,9 +142,6 @@ internal sealed partial class ModuleBinder
         return new StrictModeBindingContext(strict, ambient, context.InClass);
     }
 
-    private static bool ShouldVisitStrictModeTypes(StrictModeBindingContext context) =>
-        context.Strict || !context.Ambient;
-
     private static void PushStatement(
         Stack<StrictModeWorkItem> stack,
         StatementSyntax statement,
@@ -171,20 +168,15 @@ internal sealed partial class ModuleBinder
     private static void PushType(
         Stack<StrictModeWorkItem> stack,
         TypeSyntax type,
-        StrictModeBindingContext context)
-    {
-        if (ShouldVisitStrictModeTypes(context))
-        {
-            stack.Push(new StrictModeWorkItem(type, context, StrictModeWorkKind.Type));
-        }
-    }
+        StrictModeBindingContext context) =>
+        stack.Push(new StrictModeWorkItem(type, context, StrictModeWorkKind.Type));
 
     private static void PushTypes(
         Stack<StrictModeWorkItem> stack,
         IReadOnlyList<TypeSyntax>? types,
         StrictModeBindingContext context)
     {
-        if (types is null || !ShouldVisitStrictModeTypes(context))
+        if (types is null)
         {
             return;
         }
@@ -206,7 +198,7 @@ internal sealed partial class ModuleBinder
         IReadOnlyList<TypeParameterSyntax>? typeParameters,
         StrictModeBindingContext context)
     {
-        if (typeParameters is null || !ShouldVisitStrictModeTypes(context))
+        if (typeParameters is null)
         {
             return;
         }
@@ -369,7 +361,7 @@ internal sealed partial class ModuleBinder
         TextSpan span,
         StrictModeBindingContext context)
     {
-        if (!context.Strict || !IsEvalOrArgumentsIdentifier(source, span, out var identifierText))
+        if (!IsEvalOrArgumentsIdentifier(source, span, out var identifierText))
         {
             return;
         }
@@ -709,6 +701,11 @@ internal sealed partial class ModuleBinder
                 return;
             case ImportEqualsDeclarationSyntax importEqualsDeclaration:
                 PushDecorators(stack, importEqualsDeclaration, context);
+                if (importEqualsDeclaration.ModuleReference is ExternalModuleReferenceSyntax externalReference)
+                {
+                    PushExpression(stack, externalReference.Expression, context);
+                }
+
                 return;
             case NamespaceExportDeclarationSyntax namespaceExportDeclaration:
                 PushDecorators(stack, namespaceExportDeclaration, context);
@@ -730,14 +727,6 @@ internal sealed partial class ModuleBinder
         Stack<StrictModeWorkItem> stack)
     {
         var interfaceContext = ApplyDeclareModifier(context, declaration.Modifiers);
-        if (interfaceContext.Ambient && !interfaceContext.Strict)
-        {
-            // Ambient non-strict declaration files contain no checking expressions or
-            // parameters that can fire; skipping interface bodies keeps library binding
-            // overhead small while preserving strict/class/declare overrides.
-            return;
-        }
-
         for (var i = declaration.Members.Count - 1; i >= 0; i--)
         {
             stack.Push(new StrictModeWorkItem(
@@ -746,15 +735,12 @@ internal sealed partial class ModuleBinder
                 StrictModeWorkKind.TypeElement));
         }
 
-        if (ShouldVisitStrictModeTypes(interfaceContext))
+        for (var i = declaration.Extends.Count - 1; i >= 0; i--)
         {
-            for (var i = declaration.Extends.Count - 1; i >= 0; i--)
-            {
-                PushType(stack, declaration.Extends[i], interfaceContext);
-            }
-
-            PushTypeParameters(stack, declaration.TypeParameters, interfaceContext);
+            PushType(stack, declaration.Extends[i], interfaceContext);
         }
+
+        PushTypeParameters(stack, declaration.TypeParameters, interfaceContext);
     }
 
     private static void ProcessStrictModeTypeAliasDeclaration(
@@ -763,11 +749,6 @@ internal sealed partial class ModuleBinder
         Stack<StrictModeWorkItem> stack)
     {
         var aliasContext = ApplyDeclareModifier(context, declaration.Modifiers);
-        if (!ShouldVisitStrictModeTypes(aliasContext))
-        {
-            return;
-        }
-
         PushType(stack, declaration.Type, aliasContext);
         PushTypeParameters(stack, declaration.TypeParameters, aliasContext);
     }
@@ -978,11 +959,8 @@ internal sealed partial class ModuleBinder
                     CheckStrictModeEvalOrArguments(index.ParameterName, indexContext);
                 }
 
-                if (ShouldVisitStrictModeTypes(indexContext))
-                {
-                    PushType(stack, index.ValueType, indexContext);
-                    PushType(stack, index.KeyType, indexContext);
-                }
+                PushType(stack, index.ValueType, indexContext);
+                PushType(stack, index.KeyType, indexContext);
 
                 return;
         }
@@ -1087,11 +1065,8 @@ internal sealed partial class ModuleBinder
                     CheckStrictModeEvalOrArguments(indexSignature.ParameterName, indexContext);
                 }
 
-                if (ShouldVisitStrictModeTypes(indexContext))
-                {
-                    PushType(stack, indexSignature.ValueType, indexContext);
-                    PushType(stack, indexSignature.KeyType, indexContext);
-                }
+                PushType(stack, indexSignature.ValueType, indexContext);
+                PushType(stack, indexSignature.KeyType, indexContext);
 
                 return;
         }
@@ -1102,11 +1077,6 @@ internal sealed partial class ModuleBinder
         StrictModeBindingContext context,
         Stack<StrictModeWorkItem> stack)
     {
-        if (!ShouldVisitStrictModeTypes(context))
-        {
-            return;
-        }
-
         switch (type)
         {
             case KeywordTypeSyntax:
@@ -1290,8 +1260,7 @@ internal sealed partial class ModuleBinder
                 return;
             case PrefixUnaryExpressionSyntax prefixUnary:
                 if (prefixUnary.OperatorToken is SyntaxKind.PlusPlusToken or SyntaxKind.MinusMinusToken &&
-                    prefixUnary.Operand is IdentifierExpressionSyntax prefixIdentifier &&
-                    context.Strict)
+                    prefixUnary.Operand is IdentifierExpressionSyntax prefixIdentifier)
                 {
                     CheckStrictModeEvalOrArguments(prefixIdentifier, context);
                 }
@@ -1299,7 +1268,7 @@ internal sealed partial class ModuleBinder
                 PushExpression(stack, prefixUnary.Operand, context);
                 return;
             case PostfixUnaryExpressionSyntax postfixUnary:
-                if (postfixUnary.Operand is IdentifierExpressionSyntax postfixIdentifier && context.Strict)
+                if (postfixUnary.Operand is IdentifierExpressionSyntax postfixIdentifier)
                 {
                     CheckStrictModeEvalOrArguments(postfixIdentifier, context);
                 }
@@ -1311,7 +1280,7 @@ internal sealed partial class ModuleBinder
                 PushExpression(stack, binary.Left, context);
                 return;
             case AssignmentExpressionSyntax assignment:
-                if (assignment.Left is IdentifierExpressionSyntax assignmentIdentifier && context.Strict)
+                if (assignment.Left is IdentifierExpressionSyntax assignmentIdentifier)
                 {
                     CheckStrictModeEvalOrArguments(assignmentIdentifier, context);
                 }

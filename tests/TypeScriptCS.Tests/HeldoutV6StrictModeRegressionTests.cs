@@ -21,7 +21,7 @@ public sealed class HeldoutV6StrictModeRegressionTests
     }
 
     [Fact]
-    public void PreservesSloppyModeBindingsOutsideStrictContexts()
+    public void ReportsEvalAndArgumentsBindingsWithoutUseStrictDirective()
     {
         var diagnostics = CompileStrictModeDiagnostics("""
             var v = function f(eval) {
@@ -33,7 +33,58 @@ public sealed class HeldoutV6StrictModeRegressionTests
             var obj = { set value(eval) {} };
             """);
 
-        Assert.Empty(diagnostics);
+        Assert.Equal(
+            [
+                (1, 20, 1100, "Invalid use of 'eval' in strict mode."),
+                (4, 18, 1100, "Invalid use of 'arguments' in strict mode."),
+                (4, 28, 1100, "Invalid use of 'arguments' in strict mode."),
+                (7, 23, 1100, "Invalid use of 'eval' in strict mode."),
+            ],
+            diagnostics);
+    }
+
+    [Fact]
+    public void ReportsEvalAndArgumentsInAmbientTypeBindingPatterns()
+    {
+        var diagnostics = CompileStrictModeDiagnostics("""
+            declare interface I { m({eval}: { eval: any }): void; }
+            declare var x: { m({eval}: { eval: any }): void };
+            declare var f: ({eval}: { eval: any }) => void;
+            declare interface AmbientIdentifierControl { m(eval: any): void; }
+            """);
+
+        Assert.Equal(
+            [
+                (1, 26, 1100, "Invalid use of 'eval' in strict mode."),
+                (2, 21, 1100, "Invalid use of 'eval' in strict mode."),
+                (3, 18, 1100, "Invalid use of 'eval' in strict mode."),
+            ],
+            diagnostics);
+
+        var moduleDiagnostics = CompileStrictModeDiagnostics("""
+            export {};
+            declare interface I { m({eval}: { eval: any }): void; }
+            """);
+        Assert.Equal(
+            [(2, 26, 1215, "Invalid use of 'eval'. Modules are automatically in strict mode.")],
+            moduleDiagnostics);
+    }
+
+    [Fact]
+    public void ReportsStrictModeDiagnosticsInsideImportEqualsRequireExpressions()
+    {
+        var diagnostics = CompileStrictModeDiagnostics("""
+            export {}; import x = require(eval = "m");
+            export {}; import y = require(arguments++);
+            export {}; import z = require(eval.m);
+            """);
+
+        Assert.Equal(
+            [
+                (1, 31, 1215, "Invalid use of 'eval'. Modules are automatically in strict mode."),
+                (2, 31, 1215, "Invalid use of 'arguments'. Modules are automatically in strict mode."),
+            ],
+            diagnostics);
     }
 
     [Fact]

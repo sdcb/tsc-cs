@@ -3649,7 +3649,7 @@ public sealed partial class Checker
         {
             Report(declaration.ReturnType.Span, 1064, DiagnosticMessages.Format(1064, parameters.ReturnType.DisplayName));
         }
-        if (Strict)
+        if (NoImplicitAny)
         {
             var contextualParameterIndex = 0;
             for (var i = 0; i < declaration.Parameters.Count; i++)
@@ -3664,9 +3664,32 @@ public sealed partial class Checker
                     contextualParameterIndex++;
                 }
 
-                if (!isThisParameter && parameterSyntax.Type is null && parameterSyntax.Initializer is null && !hasContextualParameter && parameterSyntax.Name is IdentifierNameSyntax parameterName)
+                if (!isThisParameter &&
+                    parameterSyntax.Type is null &&
+                    parameterSyntax.Initializer is null &&
+                    !hasContextualParameter)
                 {
-                    Report(parameterSyntax.Span, 7006, DiagnosticMessages.Format(7006, parameterName.Value, "any"));
+                    if (parameterSyntax.Name is IdentifierNameSyntax parameterName)
+                    {
+                        if (parameterSyntax.IsRest)
+                        {
+                            Report(
+                                parameterSyntax.Span,
+                                7019,
+                                DiagnosticMessages.Format(7019, parameterName.Value));
+                        }
+                        else
+                        {
+                            Report(
+                                parameterSyntax.Span,
+                                7006,
+                                DiagnosticMessages.Format(7006, parameterName.Value, "any"));
+                        }
+                    }
+                    else
+                    {
+                        ReportImplicitAnyBindingPattern(parameterSyntax.Name);
+                    }
                 }
             }
         }
@@ -27418,7 +27441,7 @@ public sealed partial class Checker
                 typePredicate: mappedPredicate);
         }
 
-        if (Strict)
+        if (NoImplicitAny)
         {
             for (var i = 0; i < arrow.Parameters.Count; i++)
             {
@@ -27428,9 +27451,29 @@ public sealed partial class Checker
                     (i < contextualType.Parameters.Count ||
                      parameter.IsRest && i == arrow.Parameters.Count - 1) ||
                     contextualParameters is not null && i < contextualParameters.Count;
-                if (parameter.Type is null && parameter.Initializer is null && !hasContextualParameter && parameter.Name is IdentifierNameSyntax parameterName)
+                if (parameter.Type is null && parameter.Initializer is null && !hasContextualParameter)
                 {
-                    Report(parameter.Span, 7006, DiagnosticMessages.Format(7006, parameterName.Value, "any"));
+                    if (parameter.Name is IdentifierNameSyntax parameterName)
+                    {
+                        if (parameter.IsRest)
+                        {
+                            Report(
+                                parameter.Span,
+                                7019,
+                                DiagnosticMessages.Format(7019, parameterName.Value));
+                        }
+                        else
+                        {
+                            Report(
+                                parameter.Span,
+                                7006,
+                                DiagnosticMessages.Format(7006, parameterName.Value, "any"));
+                        }
+                    }
+                    else
+                    {
+                        ReportImplicitAnyBindingPattern(parameter.Name);
+                    }
                 }
             }
         }
@@ -28179,6 +28222,54 @@ public sealed partial class Checker
                     }
 
                     CollectParameterBindingNames(element.Name, names);
+                }
+
+                break;
+        }
+    }
+
+    private void ReportImplicitAnyBindingPattern(NameSyntax name)
+    {
+        var names = new List<(string Name, TextSpan Span)>();
+        CollectImplicitAnyBindingPatternNames(name, names);
+        foreach (var (bindingName, bindingSpan) in names)
+        {
+            Report(bindingSpan, 7031, DiagnosticMessages.Format(7031, bindingName, "any"));
+        }
+    }
+
+    private static void CollectImplicitAnyBindingPatternNames(
+        NameSyntax name,
+        List<(string Name, TextSpan Span)> names)
+    {
+        switch (name)
+        {
+            case IdentifierNameSyntax identifier:
+                names.Add((identifier.Value, identifier.Span));
+                break;
+            case ObjectBindingPatternSyntax objectPattern:
+                foreach (var element in objectPattern.Elements)
+                {
+                    if (element.IsRest || element.Initializer is not null)
+                    {
+                        continue;
+                    }
+
+                    CollectImplicitAnyBindingPatternNames(element.Name, names);
+                }
+
+                break;
+            case ArrayBindingPatternSyntax arrayPattern:
+                foreach (var element in arrayPattern.Elements)
+                {
+                    if (IsOmittedArrayBindingElement(element) ||
+                        element.IsRest ||
+                        element.Initializer is not null)
+                    {
+                        continue;
+                    }
+
+                    CollectImplicitAnyBindingPatternNames(element.Name, names);
                 }
 
                 break;
