@@ -286,12 +286,14 @@ public sealed class BindingElementSyntax(
 public sealed class ObjectBindingPatternSyntax(
     SourceText source,
     TextSpan span,
-    IReadOnlyList<BindingElementSyntax> elements)
+    IReadOnlyList<BindingElementSyntax> elements,
+    TextSpan? trailingCommaSpan = null)
     : NameSyntax(SyntaxKind.ObjectBindingPattern, source, span)
 {
     private string? _decodedText;
 
     public IReadOnlyList<BindingElementSyntax> Elements { get; } = elements;
+    public TextSpan? TrailingCommaSpan { get; } = trailingCommaSpan;
     public override string Text => Value;
     public override string Value => _decodedText ??= Source.ToString(Span);
 }
@@ -299,12 +301,14 @@ public sealed class ObjectBindingPatternSyntax(
 public sealed class ArrayBindingPatternSyntax(
     SourceText source,
     TextSpan span,
-    IReadOnlyList<BindingElementSyntax> elements)
+    IReadOnlyList<BindingElementSyntax> elements,
+    TextSpan? trailingCommaSpan = null)
     : NameSyntax(SyntaxKind.ArrayBindingPattern, source, span)
 {
     private string? _decodedText;
 
     public IReadOnlyList<BindingElementSyntax> Elements { get; } = elements;
+    public TextSpan? TrailingCommaSpan { get; } = trailingCommaSpan;
     public override string Text => Value;
     public override string Value => _decodedText ??= Source.ToString(Span);
 }

@@ -7056,50 +7056,59 @@ public sealed class Parser
         var start = _current.Start;
         NextToken();
         var elements = new SyntaxListBuilder<BindingElementSyntax>();
+        TextSpan? trailingCommaSpan = null;
         while (!At(SyntaxKind.CloseBraceToken) && !At(SyntaxKind.EndOfFileToken))
         {
             var before = _current.Start;
             var elementStart = _current.Start;
-            if (Take(SyntaxKind.DotDotDotToken))
+            trailingCommaSpan = null;
+
+            // Mirrors internal/parser/parser.go parseObjectBindingElement: rest elements use
+            // the same property-name/colon/initializer grammar as ordinary binding elements.
+            // The checker owns TS2462/TS2566/TS1186 diagnostics for the invalid rest forms.
+            var isRest = Take(SyntaxKind.DotDotDotToken);
+            var tokenIsBindingIdentifier = IsIdentifierToken(_current.Kind);
+            var first = ParsePropertyName();
+            NameSyntax? propertyName = null;
+            NameSyntax name;
+            if (tokenIsBindingIdentifier &&
+                first is IdentifierNameSyntax identifier &&
+                !At(SyntaxKind.ColonToken))
             {
-                var restName = ParseBindingNameOrPattern("binding element");
-                elements.Add(new BindingElementSyntax(_source, SpanFrom(elementStart), null, restName, true, null));
+                name = identifier;
+                if (_awaitContext && identifier.Value == "await")
+                {
+                    RecordReservedAwaitIdentifier(identifier.Span);
+                }
+            }
+            else if (Take(SyntaxKind.ColonToken))
+            {
+                propertyName = first;
+                name = ParseBindingNameOrPattern("Identifier");
             }
             else
             {
-                var tokenIsBindingIdentifier = IsIdentifierToken(_current.Kind);
-                var first = ParsePropertyName();
-                NameSyntax? propertyName = null;
-                NameSyntax name;
-                if (Take(SyntaxKind.ColonToken))
-                {
-                    propertyName = first;
-                    name = ParseBindingNameOrPattern("Identifier");
-                }
-                else if (tokenIsBindingIdentifier && first is IdentifierNameSyntax identifier)
-                {
-                    name = identifier;
-                    if (_awaitContext && identifier.Value == "await")
-                    {
-                        RecordReservedAwaitIdentifier(identifier.Span);
-                    }
-                }
-                else
-                {
-                    _diagnostics.ReportError(_source, _current.Span, 1005, "':' expected.");
-                    name = new IdentifierNameSyntax(_source, new TextSpan(first.Span.Start, 0));
-                }
-
-                ExpressionSyntax? initializer = null;
-                if (Take(SyntaxKind.EqualsToken))
-                {
-                    initializer = ParseAssignmentExpression();
-                }
-
-                elements.Add(new BindingElementSyntax(_source, SpanFrom(elementStart), propertyName, name, false, initializer));
+                _diagnostics.ReportError(_source, _current.Span, 1005, "':' expected.");
+                name = new IdentifierNameSyntax(_source, new TextSpan(first.Span.Start, 0));
             }
 
-            if (!Take(SyntaxKind.CommaToken) && !At(SyntaxKind.CloseBraceToken) && !At(SyntaxKind.EndOfFileToken))
+            ExpressionSyntax? initializer = null;
+            if (Take(SyntaxKind.EqualsToken))
+            {
+                initializer = ParseAssignmentExpression();
+            }
+
+            elements.Add(new BindingElementSyntax(_source, SpanFrom(elementStart), propertyName, name, isRest, initializer));
+
+            if (At(SyntaxKind.CommaToken))
+            {
+                var comma = ConsumeToken();
+                if (At(SyntaxKind.CloseBraceToken) || At(SyntaxKind.EndOfFileToken))
+                {
+                    trailingCommaSpan = comma.Span;
+                }
+            }
+            else if (!At(SyntaxKind.CloseBraceToken) && !At(SyntaxKind.EndOfFileToken))
             {
                 _diagnostics.ReportError(_source, new TextSpan(_current.Start, 0), 1005, "',' expected.");
                 if (_current.Start == before)
@@ -7110,7 +7119,7 @@ public sealed class Parser
         }
 
         Expect(SyntaxKind.CloseBraceToken, 1005, "'}' expected.");
-        return new ObjectBindingPatternSyntax(_source, SpanFrom(start), elements.ToList());
+        return new ObjectBindingPatternSyntax(_source, SpanFrom(start), elements.ToList(), trailingCommaSpan);
     }
 
     private ArrayBindingPatternSyntax ParseArrayBindingPattern()
@@ -7118,6 +7127,7 @@ public sealed class Parser
         var start = _current.Start;
         NextToken();
         var elements = new SyntaxListBuilder<BindingElementSyntax>();
+        TextSpan? trailingCommaSpan = null;
         while (!At(SyntaxKind.CloseBracketToken) && !At(SyntaxKind.EndOfFileToken))
         {
             var before = _current.Start;
@@ -7125,20 +7135,34 @@ public sealed class Parser
             {
                 var comma = ConsumeToken();
                 elements.Add(new BindingElementSyntax(_source, comma.Span, null, new IdentifierNameSyntax(_source, comma.Span), false, null));
+                if (At(SyntaxKind.CloseBracketToken) || At(SyntaxKind.EndOfFileToken))
+                {
+                    trailingCommaSpan = comma.Span;
+                }
+
                 continue;
             }
 
+            trailingCommaSpan = null;
             var elementStart = _current.Start;
             var isRest = Take(SyntaxKind.DotDotDotToken);
             var name = ParseBindingNameOrPattern("Identifier");
             ExpressionSyntax? initializer = null;
-            if (!isRest && Take(SyntaxKind.EqualsToken))
+            if (Take(SyntaxKind.EqualsToken))
             {
                 initializer = ParseAssignmentExpression();
             }
 
             elements.Add(new BindingElementSyntax(_source, SpanFrom(elementStart), null, name, isRest, initializer));
-            if (!Take(SyntaxKind.CommaToken) && !At(SyntaxKind.CloseBracketToken) && !At(SyntaxKind.EndOfFileToken))
+            if (At(SyntaxKind.CommaToken))
+            {
+                var comma = ConsumeToken();
+                if (At(SyntaxKind.CloseBracketToken) || At(SyntaxKind.EndOfFileToken))
+                {
+                    trailingCommaSpan = comma.Span;
+                }
+            }
+            else if (!At(SyntaxKind.CloseBracketToken) && !At(SyntaxKind.EndOfFileToken))
             {
                 _diagnostics.ReportError(_source, new TextSpan(_current.Start, 0), 1005, "',' expected.");
                 if (_current.Start == before)
@@ -7149,7 +7173,7 @@ public sealed class Parser
         }
 
         Expect(SyntaxKind.CloseBracketToken, 1005, "']' expected.");
-        return new ArrayBindingPatternSyntax(_source, SpanFrom(start), elements.ToList());
+        return new ArrayBindingPatternSyntax(_source, SpanFrom(start), elements.ToList(), trailingCommaSpan);
     }
 
     private bool LooksLikeJsxElementStart()

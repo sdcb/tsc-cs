@@ -9222,18 +9222,10 @@ public sealed partial class Checker
         switch (name)
         {
             case ObjectBindingPatternSyntax objectPattern:
-                foreach (var element in objectPattern.Elements)
-                {
-                    CheckBindingElementGrammar(element, environment, namespacePath);
-                }
-
+                CheckBindingElementsGrammar(objectPattern.Elements, objectPattern.TrailingCommaSpan, environment, namespacePath);
                 break;
             case ArrayBindingPatternSyntax arrayPattern:
-                foreach (var element in arrayPattern.Elements)
-                {
-                    CheckBindingElementGrammar(element, environment, namespacePath);
-                }
-
+                CheckBindingElementsGrammar(arrayPattern.Elements, arrayPattern.TrailingCommaSpan, environment, namespacePath);
                 break;
             case ComputedPropertyNameSyntax computedName:
                 CheckExpressionGrammar(computedName.Expression, environment, namespacePath);
@@ -9244,11 +9236,61 @@ public sealed partial class Checker
         }
     }
 
-    private void CheckBindingElementGrammar(
-        BindingElementSyntax element,
+    private void CheckBindingElementsGrammar(
+        IReadOnlyList<BindingElementSyntax> elements,
+        TextSpan? trailingCommaSpan,
         IReadOnlyDictionary<string, TsType> environment,
         IReadOnlyList<string> namespacePath)
     {
+        for (var index = 0; index < elements.Count; index++)
+        {
+            CheckBindingElementGrammar(
+                elements[index],
+                isLast: index == elements.Count - 1,
+                trailingCommaSpan,
+                environment,
+                namespacePath);
+        }
+    }
+
+    private void CheckBindingElementGrammar(
+        BindingElementSyntax element,
+        bool isLast,
+        TextSpan? trailingCommaSpan,
+        IReadOnlyDictionary<string, TsType> environment,
+        IReadOnlyList<string> namespacePath)
+    {
+        if (element.IsRest)
+        {
+            // Provenance: pinned typescript-go internal/checker/grammarchecks.go
+            // checkGrammarBindingElement (1518-1536). grammarErrorOnNode maps a binding
+            // element to its binding name via scanner.GetErrorRangeForNode, so TS2462 and
+            // TS2566 start at element.Name rather than the leading `...`.
+            if (!isLast)
+            {
+                Report(element.Name.Span, 2462, DiagnosticMessages.Format(2462));
+            }
+            else
+            {
+                if (trailingCommaSpan is { } commaSpan)
+                {
+                    Report(commaSpan, 1013, DiagnosticMessages.Format(1013));
+                }
+
+                if (element.PropertyName is not null)
+                {
+                    Report(element.Name.Span, 2566, DiagnosticMessages.Format(2566));
+                }
+                else if (element.Initializer is not null)
+                {
+                    Report(
+                        GetBindingElementInitializerEqualsSpan(element.Name, element.Initializer),
+                        1186,
+                        DiagnosticMessages.Format(1186));
+                }
+            }
+        }
+
         if (element.PropertyName is not null)
         {
             CheckNameGrammar(element.PropertyName, environment, namespacePath);
@@ -9260,6 +9302,16 @@ public sealed partial class Checker
             CheckExpressionGrammar(element.Initializer, environment, namespacePath);
         }
     }
+
+    private static TextSpan GetBindingElementInitializerEqualsSpan(
+        NameSyntax name,
+        ExpressionSyntax initializer) =>
+        new(
+            TypeScriptCS.Emit.SourceMap.SourceMapRanges.SkipTrivia(
+                name.Source,
+                name.Span.End,
+                initializer.Span.Start),
+            1);
 
     private IReadOnlyDictionary<string, TsType> CheckTypeParametersGrammar(
         IReadOnlyList<TypeParameterSyntax> typeParameters,
