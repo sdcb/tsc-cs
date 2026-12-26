@@ -1,5 +1,9 @@
 using TypeScriptCS.Compilation;
+using TypeScriptCS.Diagnostics;
+using TypeScriptCS.Emit;
 using TypeScriptCS.Project;
+using TypeScriptCS.Syntax;
+using TypeScriptCS.Text;
 
 namespace TypeScriptCS.Tests;
 
@@ -46,6 +50,39 @@ public sealed class DeclarationEmitterResidualRegressionTests
                 null,
                 "export default 2;\n",
                 "index.ts"));
+    }
+
+    [Fact]
+    public void NormalizesBindingPatternDeclarationsAndRestOnlyArrayTypes()
+    {
+        static string EmitDeclaration(string source)
+        {
+            var diagnostics = new DiagnosticBag();
+            var syntax = Parser.ParseSourceFile(SourceText.FromString(source, "index.ts"), diagnostics);
+            return new DeclarationEmitter().Emit(syntax);
+        }
+
+        Assert.Equal(
+            "export declare const [...a,]: number[];\n",
+            EmitDeclaration("export const [...a,] = [1, 2];\n"));
+        Assert.Equal(
+            "export declare const a: number[][];\n",
+            EmitDeclaration("export const [...a = []] = [[1]];\n"));
+        Assert.Equal(
+            "export declare const y: {};\n",
+            EmitDeclaration("export const { ...x: y = 1 } = {};\n"));
+        Assert.Equal(
+            "export declare const { x: [a, ...rest] }: {\n" +
+            "    x: [number, number, number];\n" +
+            "};\n",
+            EmitDeclaration("export const { x: [a, ...rest] } = { x: [1, 2, 3] };\n"));
+
+        Assert.Equal(
+            "export declare const [...a]: number[];\n",
+            EmitDeclaration("export const [...a] = [1, 2];\n"));
+        Assert.Equal(
+            "export declare const [b, ...rest]: [number, number, number];\n",
+            EmitDeclaration("export const [b, ...rest] = [1, 2, 3];\n"));
     }
 
     private static string EmitIndex(string? depSource, string indexSource, params string[] files)

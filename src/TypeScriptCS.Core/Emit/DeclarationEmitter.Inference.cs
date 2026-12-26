@@ -77,10 +77,15 @@ public sealed partial class DeclarationEmitter
                 : new SyntaxDeclaredType(declaration.Type);
         }
 
-        if (declaration.Name is ArrayBindingPatternSyntax)
+        if (declaration.Name is ArrayBindingPatternSyntax arrayBindingPattern)
         {
             if (declaration.Initializer is ArrayLiteralExpressionSyntax arrayLiteral)
             {
+                if (arrayBindingPattern.Elements.Count == 1 && arrayBindingPattern.Elements[0].IsRest)
+                {
+                    return InferArrayLiteralType(arrayLiteral, scope);
+                }
+
                 return InferArrayBindingLiteralType(arrayLiteral, scope);
             }
 
@@ -91,9 +96,11 @@ public sealed partial class DeclarationEmitter
 
         if (declaration.Name is ObjectBindingPatternSyntax)
         {
-            return declaration.Initializer is not null
-                ? InferExpressionType(declaration.Initializer, scope)
-                : new KeywordDeclaredType("any");
+            return declaration.Initializer is ObjectLiteralExpressionSyntax objectLiteral
+                ? InferObjectLiteralType(objectLiteral, scope, (ObjectBindingPatternSyntax)declaration.Name)
+                : declaration.Initializer is not null
+                    ? InferExpressionType(declaration.Initializer, scope)
+                    : new KeywordDeclaredType("any");
         }
 
         if (declaration.Name is not IdentifierNameSyntax)
@@ -107,6 +114,26 @@ public sealed partial class DeclarationEmitter
         }
 
         return new KeywordDeclaredType("any");
+    }
+
+    private DeclaredType InferExpressionTypeForBindingPattern(
+        ExpressionSyntax expression,
+        NameSyntax bindingName,
+        InferenceScope? scope)
+    {
+        if (bindingName is ArrayBindingPatternSyntax &&
+            expression is ArrayLiteralExpressionSyntax arrayLiteral)
+        {
+            return InferArrayBindingLiteralType(arrayLiteral, scope);
+        }
+
+        if (bindingName is ObjectBindingPatternSyntax objectPattern &&
+            expression is ObjectLiteralExpressionSyntax objectLiteral)
+        {
+            return InferObjectLiteralType(objectLiteral, scope, objectPattern);
+        }
+
+        return InferExpressionType(expression, scope);
     }
 
     private DeclaredType ConvertExternalDeclarationType(
@@ -1356,10 +1383,28 @@ public sealed partial class DeclarationEmitter
         return new PromiseDeclaredType(type);
     }
 
-    private ObjectDeclaredType InferObjectLiteralType(ObjectLiteralExpressionSyntax literal, InferenceScope? scope)
+    private ObjectDeclaredType InferObjectLiteralType(
+        ObjectLiteralExpressionSyntax literal,
+        InferenceScope? scope,
+        ObjectBindingPatternSyntax? bindingPattern = null)
     {
         var properties = new List<DeclaredProperty>();
         Dictionary<string, List<DeclaredType>>? dynamicIndexValues = null;
+        Dictionary<string, NameSyntax>? bindingNamesByProperty = null;
+        if (bindingPattern is not null)
+        {
+            bindingNamesByProperty = new Dictionary<string, NameSyntax>(StringComparer.Ordinal);
+            foreach (var bindingElement in bindingPattern.Elements)
+            {
+                if (bindingElement.IsRest)
+                {
+                    continue;
+                }
+
+                bindingNamesByProperty[GetBindingElementPropertyName(bindingElement, scope)] = bindingElement.Name;
+            }
+        }
+
         foreach (var element in literal.Properties)
         {
             switch (element)
@@ -1371,7 +1416,10 @@ public sealed partial class DeclarationEmitter
                         properties.Add(new DeclaredProperty(
                             staticPropertyName,
                             Optional: false,
-                            InferExpressionType(property.Initializer, scope)));
+                            bindingNamesByProperty is not null &&
+                            bindingNamesByProperty.TryGetValue(staticPropertyName, out var staticBindingName)
+                                ? InferExpressionTypeForBindingPattern(property.Initializer, staticBindingName, scope)
+                                : InferExpressionType(property.Initializer, scope)));
                         break;
                     }
 
@@ -1386,10 +1434,14 @@ public sealed partial class DeclarationEmitter
                         break;
                     }
 
+                    var propertyName = property.Name.Source.ToString(property.Name.Span);
                     properties.Add(new DeclaredProperty(
-                        property.Name.Source.ToString(property.Name.Span),
+                        propertyName,
                         Optional: false,
-                        InferExpressionType(property.Initializer, scope),
+                        bindingNamesByProperty is not null &&
+                        bindingNamesByProperty.TryGetValue(propertyName, out var propertyBindingName)
+                            ? InferExpressionTypeForBindingPattern(property.Initializer, propertyBindingName, scope)
+                            : InferExpressionType(property.Initializer, scope),
                         property.Name));
                     break;
                 case ShorthandPropertyAssignmentSyntax shorthand:

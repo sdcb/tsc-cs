@@ -1309,25 +1309,93 @@ public sealed partial class DeclarationEmitter
                 statement.Modifiers));
         EnterNode(statement.DeclarationList);
         var declarationKind = statement.DeclarationList.IsUsing ? "const" : statement.DeclarationList.DeclarationKind.GetText();
-        _writer.Write(declarationKind);
-        _writer.Write(' ');
+        var hasPatternInitializers = false;
         for (var i = firstDeclarationIndex; i < declarations.Count; i++)
         {
             var declaration = declarations[i];
-            var isFirstDeclaration = i == firstDeclarationIndex;
-            if (!isFirstDeclaration && !IntroducesBindingName(declaration.Name))
+            if (declaration.Name is ObjectBindingPatternSyntax or ArrayBindingPatternSyntax &&
+                HasAnyBindingInitializers(declaration.Name))
             {
-                continue;
+                hasPatternInitializers = true;
+                break;
+            }
+        }
+
+        List<(VariableDeclarationSyntax Declaration, NameSyntax Name, DeclaredType? Inferred, bool EmitOriginal)>? emissionItems = null;
+        if (hasPatternInitializers)
+        {
+            emissionItems = [];
+            for (var i = firstDeclarationIndex; i < declarations.Count; i++)
+            {
+                var declaration = declarations[i];
+                if (declaration.Name is ObjectBindingPatternSyntax or ArrayBindingPatternSyntax &&
+                    HasAnyBindingInitializers(declaration.Name))
+                {
+                    var patternType = InferVariableDeclarationType(declaration, scope: null);
+                    var identifiers = new List<IdentifierNameSyntax>();
+                    CollectBindingPatternIdentifiers(declaration.Name, identifiers);
+                    if (identifiers.Count == 0)
+                    {
+                        continue;
+                    }
+
+                    var bindingScope = new InferenceScope
+                    {
+                        SourceFile = SourceFileForNode(declaration) ?? _sourceFile,
+                    };
+                    BindBindingPatternLocals(declaration.Name, patternType, bindingScope);
+                    foreach (var identifier in identifiers)
+                    {
+                        var identifierType = bindingScope.Locals.TryGetValue(identifier.Value, out var resolved)
+                            ? resolved
+                            : new KeywordDeclaredType("any");
+                        emissionItems.Add((declaration, identifier, identifierType, false));
+                    }
+                }
+                else if (IntroducesBindingName(declaration.Name))
+                {
+                    emissionItems.Add((declaration, declaration.Name, null, true));
+                }
+            }
+        }
+
+        _writer.Write(declarationKind);
+        _writer.Write(' ');
+        var emissionCount = emissionItems?.Count ?? declarations.Count - firstDeclarationIndex;
+        var wroteDeclaration = false;
+        for (var i = 0; i < emissionCount; i++)
+        {
+            VariableDeclarationSyntax declaration;
+            NameSyntax name;
+            DeclaredType? flattenedType;
+            bool emitOriginal;
+            if (emissionItems is null)
+            {
+                declaration = declarations[firstDeclarationIndex + i];
+                if (!IntroducesBindingName(declaration.Name))
+                {
+                    continue;
+                }
+
+                name = declaration.Name;
+                flattenedType = null;
+                emitOriginal = true;
+            }
+            else
+            {
+                (declaration, name, flattenedType, emitOriginal) = emissionItems[i];
             }
 
-            if (!isFirstDeclaration)
+            if (wroteDeclaration)
             {
                 _writer.Write(", ");
             }
 
+            wroteDeclaration = true;
             EnterNode(declaration);
-            WriteBindingName(declaration.Name);
-            if (declaration.Type is null &&
+            WriteBindingName(name);
+            if (emitOriginal &&
+                declaration.Type is null &&
                 declarationKind == "const" &&
                 declaration.Initializer is not null &&
                 TryGetConstantLiteralText(declaration.Initializer, scope: null, out var literalText))
@@ -1339,7 +1407,7 @@ public sealed partial class DeclarationEmitter
             }
 
             var explicitType = declaration.Type;
-            if (explicitType is not null)
+            if (emitOriginal && explicitType is not null)
             {
                 ReportVariableDeclarationPrivateNames(declaration, _currentDeclarationScope);
                 _writer.Write(": ");
@@ -1348,11 +1416,12 @@ public sealed partial class DeclarationEmitter
                 continue;
             }
 
-            var inferred = InferVariableDeclarationType(declaration, scope: null);
-            var isConstUniqueSymbol = declarationKind == "const" &&
+            var inferred = flattenedType ?? InferVariableDeclarationType(declaration, scope: null);
+            var isConstUniqueSymbol = emitOriginal &&
+                                      declarationKind == "const" &&
                                       declaration.Initializer is CallExpressionSyntax symbolCall &&
                                       IsGlobalSymbolFactoryCall(symbolCall, scope: null);
-            if (declaration.Name is IdentifierNameSyntax identifierName)
+            if (name is IdentifierNameSyntax identifierName)
             {
                 var exportedVariableName = (_sourceFile.IsExternalModule &&
                                            (statement.Modifiers & SyntaxModifiers.Export) != 0)
@@ -1364,8 +1433,8 @@ public sealed partial class DeclarationEmitter
             _writer.Write(": ");
             var previousDiagnosticContext = _diagnosticContext;
             _diagnosticContext = new DeclarationDiagnosticContext(
-                declaration.Name is IdentifierNameSyntax identifier ? identifier.Value : declaration.Name.Source.ToString(declaration.Name.Span),
-                declaration.Name.Span);
+                name is IdentifierNameSyntax identifier ? identifier.Value : name.Source.ToString(name.Span),
+                name.Span);
             try
             {
                 if (isConstUniqueSymbol)
@@ -1388,6 +1457,88 @@ public sealed partial class DeclarationEmitter
         _writer.Write(';');
         ExitNode(statement);
         _writer.WriteLine();
+    }
+
+    private static bool HasAnyBindingInitializers(NameSyntax name, int depth = 0)
+    {
+        if (depth > 64)
+        {
+            return false;
+        }
+
+        switch (name)
+        {
+            case ObjectBindingPatternSyntax objectPattern:
+                foreach (var element in objectPattern.Elements)
+                {
+                    if (element.Initializer is not null ||
+                        HasAnyBindingInitializers(element.Name, depth + 1))
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            case ArrayBindingPatternSyntax arrayPattern:
+                foreach (var element in arrayPattern.Elements)
+                {
+                    if (DeclaredBindingPattern.IsOmittedArrayElement(element))
+                    {
+                        continue;
+                    }
+
+                    if (element.Initializer is not null ||
+                        HasAnyBindingInitializers(element.Name, depth + 1))
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            default:
+                return false;
+        }
+    }
+
+    private static void CollectBindingPatternIdentifiers(
+        NameSyntax name,
+        List<IdentifierNameSyntax> identifiers,
+        int depth = 0)
+    {
+        if (depth > 64)
+        {
+            return;
+        }
+
+        switch (name)
+        {
+            case IdentifierNameSyntax identifier:
+                if (identifier.Value.Length > 0)
+                {
+                    identifiers.Add(identifier);
+                }
+
+                break;
+            case ObjectBindingPatternSyntax objectPattern:
+                foreach (var element in objectPattern.Elements)
+                {
+                    CollectBindingPatternIdentifiers(element.Name, identifiers, depth + 1);
+                }
+
+                break;
+            case ArrayBindingPatternSyntax arrayPattern:
+                foreach (var element in arrayPattern.Elements)
+                {
+                    if (DeclaredBindingPattern.IsOmittedArrayElement(element))
+                    {
+                        continue;
+                    }
+
+                    CollectBindingPatternIdentifiers(element.Name, identifiers, depth + 1);
+                }
+
+                break;
+        }
     }
 
     private static bool IntroducesBindingName(NameSyntax name)
