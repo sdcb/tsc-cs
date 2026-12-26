@@ -199,6 +199,86 @@ public sealed class EnumEmitterWaveTests
     }
 
     [Fact]
+    public void FoldsOnlyEntityNameQualifiedConstants()
+    {
+        const string source = """
+            namespace N { export const X = 1; }
+            enum Direct { A = N.X, B }
+            enum Element { A = N["X"], B }
+            enum ParenthesizedReceiver { A = (N).X, B }
+            enum ParenthesizedInitializer { A = (N.X), B }
+            """ + "\n";
+
+        var javaScript = EmitJavaScript(source);
+
+        Assert.Contains("Direct[Direct[\"A\"] = 1] = \"A\";", javaScript);
+        Assert.Contains("Direct[Direct[\"B\"] = 2] = \"B\";", javaScript);
+        Assert.Contains("Element[Element[\"A\"] = N[\"X\"]] = \"A\";", javaScript);
+        Assert.Contains("Element[Element[\"B\"] = void 0] = \"B\";", javaScript);
+        Assert.Contains("ParenthesizedReceiver[ParenthesizedReceiver[\"A\"] = (N).X] = \"A\";", javaScript);
+        Assert.Contains("ParenthesizedReceiver[ParenthesizedReceiver[\"B\"] = void 0] = \"B\";", javaScript);
+        Assert.Contains("ParenthesizedInitializer[ParenthesizedInitializer[\"A\"] = 1] = \"A\";", javaScript);
+        Assert.Contains("ParenthesizedInitializer[ParenthesizedInitializer[\"B\"] = 2] = \"B\";", javaScript);
+    }
+
+    [Fact]
+    public void PreservesEnumRootElementAccessAndConstEnumValues()
+    {
+        const string source = """
+            namespace N { export const X = 1; }
+            const enum Invalid { A = N["X"], B }
+            const enum Root { X = 7 }
+            const enum FromRoot { Y = Root["X"], Z }
+            console.log(FromRoot.Y, FromRoot.Z);
+            """ + "\n";
+        var diagnostics = new DiagnosticBag();
+        var file = Parser.ParseSourceFile(SourceText.FromString(source, "index.ts"), diagnostics);
+        Assert.Empty(diagnostics.Diagnostics);
+
+        var javaScript = new JavaScriptEmitter(new JavaScriptEmitOptions { PreserveConstEnums = true }).Emit(file);
+
+        Assert.Contains("Invalid[Invalid[\"A\"] = N[\"X\"]] = \"A\";", javaScript);
+        Assert.Contains("Invalid[Invalid[\"B\"] = void 0] = \"B\";", javaScript);
+        Assert.Contains("FromRoot[FromRoot[\"Y\"] = 7] = \"Y\";", javaScript);
+        Assert.Contains("FromRoot[FromRoot[\"Z\"] = 8] = \"Z\";", javaScript);
+        Assert.Contains("console.log(7 /* FromRoot.Y */, 8 /* FromRoot.Z */);", javaScript);
+    }
+
+    [Fact]
+    public void PreservesImportNamespaceElementAccessUnderIsolatedModules()
+    {
+        const string source = """
+            import * as N from "./m";
+            enum E { A = N["X"], B }
+            console.log(E.A, E.B);
+            """ + "\n";
+        var directory = Path.Combine(
+            Path.GetTempPath(),
+            "typescriptcs-enum-entity-name-isolated",
+            Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            File.WriteAllText(
+                Path.Combine(directory, "tsconfig.json"),
+                "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"commonjs\",\"isolatedModules\":true},\"files\":[\"index.ts\"]}");
+            File.WriteAllText(Path.Combine(directory, "index.ts"), source);
+            File.WriteAllText(Path.Combine(directory, "m.ts"), "export const X = 1;\n");
+
+            var result = Compiler.CompileProject(ProjectLoader.Load(directory));
+            Assert.Contains(result.Diagnostics, diagnostic => diagnostic.Code == 1061);
+            Assert.DoesNotContain(result.Diagnostics, diagnostic => diagnostic.Code == 18056);
+            var output = File.ReadAllText(result.EmittedFiles.Single(path => path.EndsWith("index.js", StringComparison.Ordinal)));
+            Assert.Contains("E[E[\"A\"] = N[\"X\"]] = \"A\";", output);
+            Assert.Contains("E[E[\"B\"] = void 0] = \"B\";", output);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
     public void KeepsLeadingDocCommentsOnEnumMembers()
     {
         const string source = """

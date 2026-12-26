@@ -42,7 +42,8 @@ internal static class EnumConstantEvaluator
         string? currentEnumName = null,
         Func<string, ExpressionSyntax?>? resolveConstInitializer = null,
         HashSet<string>? activeConstNames = null,
-        Func<string, EnumConstantValue?>? resolveQualifiedConstant = null)
+        Func<string, EnumConstantValue?>? resolveQualifiedConstant = null,
+        IReadOnlySet<string>? enumRootPaths = null)
     {
         switch (expression)
         {
@@ -54,7 +55,8 @@ internal static class EnumConstantEvaluator
                     currentEnumName,
                     resolveConstInitializer,
                     activeConstNames,
-                    resolveQualifiedConstant);
+                    resolveQualifiedConstant,
+                    enumRootPaths);
             case LiteralExpressionSyntax literal when literal.Kind == SyntaxKind.NumericLiteralExpression:
                 if (TryParseNumber(literal.Source.ToString(literal.Span), out var number))
                 {
@@ -75,7 +77,8 @@ internal static class EnumConstantEvaluator
                         currentEnumName,
                         resolveConstInitializer,
                         activeConstNames,
-                        resolveQualifiedConstant))
+                        resolveQualifiedConstant,
+                        enumRootPaths))
                 {
                     value = EnumConstantValue.FromString(templateValue);
                     return true;
@@ -92,11 +95,25 @@ internal static class EnumConstantEvaluator
                      qualifiedMember.IsKnown:
                 value = qualifiedMember;
                 return true;
-            case PropertyAccessExpressionSyntax or ElementAccessExpressionSyntax:
-                if (TryGetDottedConstantPath(expression, out var qualifiedPath) &&
+            case PropertyAccessExpressionSyntax { IsOptional: false } access:
+                if (TryGetEntityNamePath(access, out var qualifiedPath) &&
                     resolveQualifiedConstant?.Invoke(qualifiedPath) is { IsKnown: true } qualifiedValue)
                 {
                     value = qualifiedValue;
+                    return true;
+                }
+
+                break;
+            case ElementAccessExpressionSyntax { IsOptional: false } element when
+                element.ArgumentExpression is LiteralExpressionSyntax
+                {
+                    Kind: SyntaxKind.StringLiteralExpression or SyntaxKind.NoSubstitutionTemplateLiteral,
+                } argument &&
+                TryGetEntityNamePath(element.Expression, out var enumRootPath) &&
+                enumRootPaths?.Contains(enumRootPath) == true:
+                if (resolveQualifiedConstant?.Invoke(enumRootPath + "." + argument.CookedValue) is { IsKnown: true } elementValue)
+                {
+                    value = elementValue;
                     return true;
                 }
 
@@ -122,7 +139,8 @@ internal static class EnumConstantEvaluator
                                     currentEnumName,
                                     resolveConstInitializer,
                                     activeConstNames,
-                                    resolveQualifiedConstant))
+                                    resolveQualifiedConstant,
+                                    enumRootPaths))
                             {
                                 return true;
                             }
@@ -151,7 +169,8 @@ internal static class EnumConstantEvaluator
                         currentEnumName,
                         resolveConstInitializer,
                         activeConstNames,
-                        resolveQualifiedConstant) &&
+                        resolveQualifiedConstant,
+                        enumRootPaths) &&
                     operand.Kind == EnumConstantValueKind.Number)
                 {
                     switch (prefix.OperatorToken)
@@ -177,7 +196,8 @@ internal static class EnumConstantEvaluator
                         currentEnumName,
                         resolveConstInitializer,
                         activeConstNames,
-                        resolveQualifiedConstant))
+                        resolveQualifiedConstant,
+                        enumRootPaths))
                 {
                     return true;
                 }
@@ -195,7 +215,8 @@ internal static class EnumConstantEvaluator
         string? currentEnumName = null,
         Func<string, ExpressionSyntax?>? resolveConstInitializer = null,
         HashSet<string>? activeConstNames = null,
-        Func<string, EnumConstantValue?>? resolveQualifiedConstant = null)
+        Func<string, EnumConstantValue?>? resolveQualifiedConstant = null,
+        IReadOnlySet<string>? enumRootPaths = null)
     {
         if (TryEvaluate(
                 expression,
@@ -204,7 +225,8 @@ internal static class EnumConstantEvaluator
                 currentEnumName,
                 resolveConstInitializer,
                 activeConstNames,
-                resolveQualifiedConstant) &&
+                resolveQualifiedConstant,
+                enumRootPaths) &&
             value.IsKnown)
         {
             return value.IsString;
@@ -218,7 +240,8 @@ internal static class EnumConstantEvaluator
                 currentEnumName,
                 resolveConstInitializer,
                 activeConstNames,
-                resolveQualifiedConstant),
+                resolveQualifiedConstant,
+                enumRootPaths),
             LiteralExpressionSyntax { Kind: SyntaxKind.StringLiteralExpression or SyntaxKind.NoSubstitutionTemplateLiteral } => true,
             TemplateExpressionSyntax => true,
             IdentifierExpressionSyntax identifier when previousMembers.TryGetValue(identifier.Value, out var member) => member.IsString,
@@ -231,14 +254,16 @@ internal static class EnumConstantEvaluator
                     currentEnumName,
                     resolveConstInitializer,
                     activeConstNames,
-                    resolveQualifiedConstant) ||
+                    resolveQualifiedConstant,
+                    enumRootPaths) ||
                 IsStringExpression(
                     binary.Right,
                     previousMembers,
                     currentEnumName,
                     resolveConstInitializer,
                     activeConstNames,
-                    resolveQualifiedConstant),
+                    resolveQualifiedConstant,
+                    enumRootPaths),
             _ => false,
         };
 
@@ -261,7 +286,8 @@ internal static class EnumConstantEvaluator
                     currentEnumName,
                     resolveConstInitializer,
                     activeConstNames,
-                    qualifiedResolver);
+                    qualifiedResolver,
+                    enumRootPaths);
             }
             finally
             {
@@ -329,7 +355,8 @@ internal static class EnumConstantEvaluator
         string? currentEnumName,
         Func<string, ExpressionSyntax?>? resolveConstInitializer,
         HashSet<string>? activeConstNames,
-        Func<string, EnumConstantValue?>? resolveQualifiedConstant)
+        Func<string, EnumConstantValue?>? resolveQualifiedConstant,
+        IReadOnlySet<string>? enumRootPaths)
     {
         if (!TryEvaluate(
                 binary.Left,
@@ -338,7 +365,8 @@ internal static class EnumConstantEvaluator
                 currentEnumName,
                 resolveConstInitializer,
                 activeConstNames,
-                resolveQualifiedConstant) ||
+                resolveQualifiedConstant,
+                enumRootPaths) ||
             !TryEvaluate(
                 binary.Right,
                 previousMembers,
@@ -346,7 +374,8 @@ internal static class EnumConstantEvaluator
                 currentEnumName,
                 resolveConstInitializer,
                 activeConstNames,
-                resolveQualifiedConstant) ||
+                resolveQualifiedConstant,
+                enumRootPaths) ||
             !left.IsKnown || !right.IsKnown)
         {
             value = EnumConstantValue.Unknown;
@@ -407,7 +436,8 @@ internal static class EnumConstantEvaluator
         string? currentEnumName,
         Func<string, ExpressionSyntax?>? resolveConstInitializer,
         HashSet<string>? activeConstNames,
-        Func<string, EnumConstantValue?>? resolveQualifiedConstant)
+        Func<string, EnumConstantValue?>? resolveQualifiedConstant,
+        IReadOnlySet<string>? enumRootPaths)
     {
         var builder = new StringBuilder();
         builder.Append(DecodeTemplateSegment(template.Head.RawText));
@@ -420,7 +450,8 @@ internal static class EnumConstantEvaluator
                     currentEnumName,
                     resolveConstInitializer,
                     activeConstNames,
-                    resolveQualifiedConstant) ||
+                    resolveQualifiedConstant,
+                    enumRootPaths) ||
                 !substitution.IsKnown)
             {
                 value = string.Empty;
@@ -453,34 +484,26 @@ internal static class EnumConstantEvaluator
         return decoded.IsValid ? decoded.Value : raw.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
     }
 
-    private static bool TryGetDottedConstantPath(ExpressionSyntax expression, out string path)
+    // Provenance: pinned typescript-go internal/evaluator/evaluator.go NewEvaluator
+    // and internal/ast/utilities.go IsEntityNameExpressionEx. Only a direct
+    // identifier/property-access chain is an entity name; parentheses inside the
+    // receiver and intermediate element accesses break the chain. Element access
+    // is handled separately for enum roots to mirror Checker.evaluateEntity.
+    private static bool TryGetEntityNamePath(ExpressionSyntax expression, out string path)
     {
-        while (expression is ParenthesizedExpressionSyntax parenthesized)
-        {
-            expression = parenthesized.Expression;
-        }
-
         switch (expression)
         {
             case IdentifierExpressionSyntax identifier:
                 path = identifier.Value;
                 return true;
             case PropertyAccessExpressionSyntax { IsOptional: false } access:
-                if (TryGetDottedConstantPath(access.Expression, out var receiverPath))
+                if (TryGetEntityNamePath(access.Expression, out var receiverPath))
                 {
                     path = receiverPath + "." + access.Name.Value;
                     return true;
                 }
 
                 break;
-            case ElementAccessExpressionSyntax { IsOptional: false } element when
-                element.ArgumentExpression is LiteralExpressionSyntax
-                {
-                    Kind: SyntaxKind.StringLiteralExpression or SyntaxKind.NoSubstitutionTemplateLiteral,
-                } argument &&
-                TryGetDottedConstantPath(element.Expression, out var elementReceiverPath):
-                path = elementReceiverPath + "." + argument.CookedValue;
-                return true;
         }
 
         path = string.Empty;

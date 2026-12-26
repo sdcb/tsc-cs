@@ -52,6 +52,10 @@ public sealed partial class JavaScriptEmitter
         IReadOnlySet<string> AllMemberNames,
         IReadOnlyDictionary<string, EnumConstantValue> MemberValues);
 
+    private sealed record PreparedEnumExports(
+        Dictionary<string, EnumConstantValue> Constants,
+        HashSet<string> EnumRoots);
+
     public JavaScriptEmitter()
         : this(new JavaScriptEmitOptions())
     {
@@ -1835,11 +1839,12 @@ public sealed partial class JavaScriptEmitter
         return decoded.IsValid ? decoded.Value : UnquoteEnumName(name.Text);
     }
 
-    private Dictionary<string, EnumConstantValue> PrepareEnumDeclarationFeatures(
+    private PreparedEnumExports PrepareEnumDeclarationFeatures(
         IReadOnlyList<StatementSyntax> statements,
         Dictionary<string, ExpressionSyntax>? inheritedConstInitializers = null,
         Dictionary<string, EnumConstantValue>? inheritedQualifiedConstants = null,
-        string namespacePrefix = "")
+        string namespacePrefix = "",
+        HashSet<string>? inheritedEnumRoots = null)
     {
         var visibleConstInitializers = inheritedConstInitializers is null
             ? new Dictionary<string, ExpressionSyntax>(StringComparer.Ordinal)
@@ -1848,6 +1853,10 @@ public sealed partial class JavaScriptEmitter
             ? new Dictionary<string, EnumConstantValue>(StringComparer.Ordinal)
             : new Dictionary<string, EnumConstantValue>(inheritedQualifiedConstants, StringComparer.Ordinal);
         var exportedConstants = new Dictionary<string, EnumConstantValue>(StringComparer.Ordinal);
+        var enumRootPaths = inheritedEnumRoots is null
+            ? new HashSet<string>(StringComparer.Ordinal)
+            : new HashSet<string>(inheritedEnumRoots, StringComparer.Ordinal);
+        var exportedEnumRoots = new HashSet<string>(StringComparer.Ordinal);
         ExpressionSyntax? ResolveVisibleConst(string name) =>
             visibleConstInitializers.TryGetValue(name, out var initializer) ? initializer : null;
         EnumConstantValue? ResolveQualifiedConstant(string path) =>
@@ -1883,6 +1892,17 @@ public sealed partial class JavaScriptEmitter
                 case EnumDeclarationSyntax enumDeclaration:
                 {
                     var name = enumDeclaration.Name.Value;
+                    enumRootPaths.Add(name);
+                    if (namespacePrefix.Length > 0)
+                    {
+                        var fullRootPath = namespacePrefix + name;
+                        enumRootPaths.Add(fullRootPath);
+                        if ((enumDeclaration.Modifiers & SyntaxModifiers.Export) != 0)
+                        {
+                            exportedEnumRoots.Add(fullRootPath);
+                        }
+                    }
+
                     var hasPrevious = state.TryGetValue(name, out var previous);
                     var initialValues = hasPrevious
                         ? new Dictionary<string, EnumConstantValue>(previous.Values, StringComparer.Ordinal)
@@ -1902,7 +1922,8 @@ public sealed partial class JavaScriptEmitter
                                 name,
                                 ResolveVisibleConst,
                                 activeConstNames: null,
-                                ResolveQualifiedConstant);
+                                ResolveQualifiedConstant,
+                                enumRootPaths);
                         }
                         else if (!memberHasPrevious)
                         {
@@ -1956,7 +1977,8 @@ public sealed partial class JavaScriptEmitter
                         exportedConstants,
                         namespacePrefix,
                         ResolveVisibleConst,
-                        ResolveQualifiedConstant);
+                        ResolveQualifiedConstant,
+                        enumRootPaths);
                     break;
                 case ModuleDeclarationSyntax moduleDeclaration:
                 {
@@ -1964,8 +1986,9 @@ public sealed partial class JavaScriptEmitter
                         moduleDeclaration,
                         visibleConstInitializers,
                         qualifiedConstants,
-                        namespacePrefix);
-                    foreach (var nestedExport in nestedExports)
+                        namespacePrefix,
+                        enumRootPaths);
+                    foreach (var nestedExport in nestedExports.Constants)
                     {
                         qualifiedConstants[nestedExport.Key] = nestedExport.Value;
                         if (namespacePrefix.Length > 0 &&
@@ -1981,35 +2004,59 @@ public sealed partial class JavaScriptEmitter
                         }
                     }
 
+                    foreach (var nestedRoot in nestedExports.EnumRoots)
+                    {
+                        enumRootPaths.Add(nestedRoot);
+                        if (namespacePrefix.Length > 0 &&
+                            nestedRoot.StartsWith(namespacePrefix, StringComparison.Ordinal))
+                        {
+                            enumRootPaths.Add(nestedRoot[namespacePrefix.Length..]);
+                        }
+
+                        if (namespacePrefix.Length > 0 &&
+                            (moduleDeclaration.Modifiers & SyntaxModifiers.Export) != 0)
+                        {
+                            exportedEnumRoots.Add(nestedRoot);
+                        }
+                    }
+
                     break;
                 }
                 case BlockSyntax block:
                     PrepareEnumNestedStatementList(
                         block.Statements,
                         visibleConstInitializers,
-                        qualifiedConstants);
+                        qualifiedConstants,
+                        enumRootPaths);
                     break;
                 case FunctionDeclarationSyntax { Body: { } functionBody } functionDeclaration:
                     PrepareEnumFunctionBody(
                         functionDeclaration.Parameters,
                         functionBody,
                         visibleConstInitializers,
-                        qualifiedConstants);
+                        qualifiedConstants,
+                        enumRootPaths);
                     break;
                 case ClassDeclarationSyntax classDeclaration:
-                    PrepareEnumClassDeclarations(classDeclaration, visibleConstInitializers, qualifiedConstants);
+                    PrepareEnumClassDeclarations(
+                        classDeclaration,
+                        visibleConstInitializers,
+                        qualifiedConstants,
+                        enumRootPaths);
                     break;
                 case IfStatementSyntax ifStatement:
                     PrepareEnumNestedStatement(
                         ifStatement.ThenStatement,
                         visibleConstInitializers,
-                        qualifiedConstants);
+                        qualifiedConstants,
+                        enumRootPaths);
                     if (ifStatement.ElseStatement is not null)
                     {
                         PrepareEnumNestedStatement(
                             ifStatement.ElseStatement,
                             visibleConstInitializers,
-                            qualifiedConstants);
+                            qualifiedConstants,
+                            enumRootPaths);
                     }
 
                     break;
@@ -2017,13 +2064,15 @@ public sealed partial class JavaScriptEmitter
                     PrepareEnumNestedStatement(
                         whileStatement.Statement,
                         visibleConstInitializers,
-                        qualifiedConstants);
+                        qualifiedConstants,
+                        enumRootPaths);
                     break;
                 case DoStatementSyntax doStatement:
                     PrepareEnumNestedStatement(
                         doStatement.Statement,
                         visibleConstInitializers,
-                        qualifiedConstants);
+                        qualifiedConstants,
+                        enumRootPaths);
                     break;
                 case ForStatementSyntax forStatement:
                 {
@@ -2033,6 +2082,7 @@ public sealed partial class JavaScriptEmitter
                     var forQualified = new Dictionary<string, EnumConstantValue>(
                         qualifiedConstants,
                         StringComparer.Ordinal);
+                    var forEnumRoots = new HashSet<string>(enumRootPaths, StringComparer.Ordinal);
                     if (forStatement.InitializerDeclaration is { } forDeclarationList)
                     {
                         PrepareEnumConstVariableDeclarationList(
@@ -2044,10 +2094,11 @@ public sealed partial class JavaScriptEmitter
                             name => forVisible.TryGetValue(name, out var initializer) ? initializer : null,
                             path => forQualified.TryGetValue(path, out var constant) && constant.IsKnown
                                 ? constant
-                                : null);
+                                : null,
+                            forEnumRoots);
                     }
 
-                    PrepareEnumNestedStatement(forStatement.Statement, forVisible, forQualified);
+                    PrepareEnumNestedStatement(forStatement.Statement, forVisible, forQualified, forEnumRoots);
                     break;
                 }
                 case ForInStatementSyntax forInStatement:
@@ -2056,7 +2107,7 @@ public sealed partial class JavaScriptEmitter
                         visibleConstInitializers,
                         StringComparer.Ordinal);
                     ShadowEnumInitializerDeclaration(forVisible, forInStatement.InitializerDeclaration);
-                    PrepareEnumNestedStatement(forInStatement.Statement, forVisible, qualifiedConstants);
+                    PrepareEnumNestedStatement(forInStatement.Statement, forVisible, qualifiedConstants, enumRootPaths);
                     break;
                 }
                 case ForOfStatementSyntax forOfStatement:
@@ -2065,20 +2116,22 @@ public sealed partial class JavaScriptEmitter
                         visibleConstInitializers,
                         StringComparer.Ordinal);
                     ShadowEnumInitializerDeclaration(forVisible, forOfStatement.InitializerDeclaration);
-                    PrepareEnumNestedStatement(forOfStatement.Statement, forVisible, qualifiedConstants);
+                    PrepareEnumNestedStatement(forOfStatement.Statement, forVisible, qualifiedConstants, enumRootPaths);
                     break;
                 }
                 case LabeledStatementSyntax labeledStatement:
                     PrepareEnumNestedStatement(
                         labeledStatement.Statement,
                         visibleConstInitializers,
-                        qualifiedConstants);
+                        qualifiedConstants,
+                        enumRootPaths);
                     break;
                 case WithStatementSyntax withStatement:
                     PrepareEnumNestedStatement(
                         withStatement.Statement,
                         visibleConstInitializers,
-                        qualifiedConstants);
+                        qualifiedConstants,
+                        enumRootPaths);
                     break;
                 case SwitchStatementSyntax switchStatement:
                     foreach (var clause in switchStatement.Clauses)
@@ -2086,7 +2139,8 @@ public sealed partial class JavaScriptEmitter
                         PrepareEnumNestedStatementList(
                             clause.Statements,
                             visibleConstInitializers,
-                            qualifiedConstants);
+                            qualifiedConstants,
+                            enumRootPaths);
                     }
 
                     break;
@@ -2094,13 +2148,15 @@ public sealed partial class JavaScriptEmitter
                     PrepareEnumNestedStatementList(
                         tryStatement.TryBlock.Statements,
                         visibleConstInitializers,
-                        qualifiedConstants);
+                        qualifiedConstants,
+                        enumRootPaths);
                     if (tryStatement.CatchClause is { } catchClause)
                     {
                         PrepareEnumNestedStatementList(
                             catchClause.Block.Statements,
                             visibleConstInitializers,
-                            qualifiedConstants);
+                            qualifiedConstants,
+                            enumRootPaths);
                     }
 
                     if (tryStatement.FinallyBlock is { } finallyBlock)
@@ -2108,14 +2164,15 @@ public sealed partial class JavaScriptEmitter
                         PrepareEnumNestedStatementList(
                             finallyBlock.Statements,
                             visibleConstInitializers,
-                            qualifiedConstants);
+                            qualifiedConstants,
+                            enumRootPaths);
                     }
 
                     break;
             }
         }
 
-        return exportedConstants;
+        return new PreparedEnumExports(exportedConstants, exportedEnumRoots);
     }
 
     private void PrepareConstEnumValues(IReadOnlyList<StatementSyntax> statements)
@@ -2144,11 +2201,12 @@ public sealed partial class JavaScriptEmitter
         }
     }
 
-    private Dictionary<string, EnumConstantValue> PrepareEnumModuleDeclaration(
+    private PreparedEnumExports PrepareEnumModuleDeclaration(
         ModuleDeclarationSyntax declaration,
         Dictionary<string, ExpressionSyntax> visibleConstInitializers,
         Dictionary<string, EnumConstantValue> qualifiedConstants,
-        string namespacePrefix)
+        string namespacePrefix,
+        HashSet<string> enumRootPaths)
     {
         var name = declaration.Name is IdentifierNameSyntax identifier ? identifier.Value : string.Empty;
         var nestedPrefix = name.Length == 0
@@ -2160,7 +2218,8 @@ public sealed partial class JavaScriptEmitter
                 moduleBlock.Statements,
                 new Dictionary<string, ExpressionSyntax>(visibleConstInitializers, StringComparer.Ordinal),
                 new Dictionary<string, EnumConstantValue>(qualifiedConstants, StringComparer.Ordinal),
-                nestedPrefix);
+                nestedPrefix,
+                enumRootPaths);
         }
 
         if (declaration.Body is ModuleDeclarationSyntax nested)
@@ -2169,10 +2228,13 @@ public sealed partial class JavaScriptEmitter
                 nested,
                 new Dictionary<string, ExpressionSyntax>(visibleConstInitializers, StringComparer.Ordinal),
                 new Dictionary<string, EnumConstantValue>(qualifiedConstants, StringComparer.Ordinal),
-                nestedPrefix);
+                nestedPrefix,
+                enumRootPaths);
         }
 
-        return new Dictionary<string, EnumConstantValue>(StringComparer.Ordinal);
+        return new PreparedEnumExports(
+            new Dictionary<string, EnumConstantValue>(StringComparer.Ordinal),
+            new HashSet<string>(StringComparer.Ordinal));
     }
 
     private void PrepareEnumConstVariableStatement(
@@ -2182,7 +2244,8 @@ public sealed partial class JavaScriptEmitter
         Dictionary<string, EnumConstantValue> exportedConstants,
         string namespacePrefix,
         Func<string, ExpressionSyntax?> resolveConstInitializer,
-        Func<string, EnumConstantValue?> resolveQualifiedConstant)
+        Func<string, EnumConstantValue?> resolveQualifiedConstant,
+        HashSet<string> enumRootPaths)
     {
         PrepareEnumConstVariableDeclarationList(
             variableStatement.DeclarationList,
@@ -2192,6 +2255,7 @@ public sealed partial class JavaScriptEmitter
             namespacePrefix,
             resolveConstInitializer,
             resolveQualifiedConstant,
+            enumRootPaths,
             (variableStatement.Modifiers & SyntaxModifiers.Export) != 0);
     }
 
@@ -2203,6 +2267,7 @@ public sealed partial class JavaScriptEmitter
         string namespacePrefix,
         Func<string, ExpressionSyntax?> resolveConstInitializer,
         Func<string, EnumConstantValue?> resolveQualifiedConstant,
+        HashSet<string> enumRootPaths,
         bool isExported = false)
     {
         var isConst = declarationList.DeclarationKind == SyntaxKind.ConstKeyword;
@@ -2236,7 +2301,8 @@ public sealed partial class JavaScriptEmitter
                     currentEnumName: null,
                     resolveConstInitializer,
                     activeConstNames: null,
-                    resolveQualifiedConstant) &&
+                    resolveQualifiedConstant,
+                    enumRootPaths) &&
                 value.IsKnown)
             {
                 var path = namespacePrefix + identifier.Value;
@@ -2253,7 +2319,8 @@ public sealed partial class JavaScriptEmitter
         IReadOnlyList<ParameterSyntax> parameters,
         BlockSyntax body,
         Dictionary<string, ExpressionSyntax> visibleConstInitializers,
-        Dictionary<string, EnumConstantValue> qualifiedConstants)
+        Dictionary<string, EnumConstantValue> qualifiedConstants,
+        HashSet<string> enumRootPaths)
     {
         var functionVisible = new Dictionary<string, ExpressionSyntax>(
             visibleConstInitializers,
@@ -2272,13 +2339,15 @@ public sealed partial class JavaScriptEmitter
         PrepareEnumDeclarationFeatures(
             body.Statements,
             functionVisible,
-            new Dictionary<string, EnumConstantValue>(qualifiedConstants, StringComparer.Ordinal));
+            new Dictionary<string, EnumConstantValue>(qualifiedConstants, StringComparer.Ordinal),
+            inheritedEnumRoots: new HashSet<string>(enumRootPaths, StringComparer.Ordinal));
     }
 
     private void PrepareEnumClassDeclarations(
         ClassDeclarationSyntax declaration,
         Dictionary<string, ExpressionSyntax> visibleConstInitializers,
-        Dictionary<string, EnumConstantValue> qualifiedConstants)
+        Dictionary<string, EnumConstantValue> qualifiedConstants,
+        HashSet<string> enumRootPaths)
     {
         foreach (var member in declaration.Members)
         {
@@ -2289,34 +2358,39 @@ public sealed partial class JavaScriptEmitter
                         constructor.Parameters,
                         constructorBody,
                         visibleConstInitializers,
-                        qualifiedConstants);
+                        qualifiedConstants,
+                        enumRootPaths);
                     break;
                 case MethodDeclarationSyntax { Body: { } methodBody } method:
                     PrepareEnumFunctionBody(
                         method.Parameters,
                         methodBody,
                         visibleConstInitializers,
-                        qualifiedConstants);
+                        qualifiedConstants,
+                        enumRootPaths);
                     break;
                 case GetAccessorDeclarationSyntax { Body: { } getterBody } getter:
                     PrepareEnumFunctionBody(
                         getter.Parameters,
                         getterBody,
                         visibleConstInitializers,
-                        qualifiedConstants);
+                        qualifiedConstants,
+                        enumRootPaths);
                     break;
                 case SetAccessorDeclarationSyntax { Body: { } setterBody } setter:
                     PrepareEnumFunctionBody(
                         setter.Parameters,
                         setterBody,
                         visibleConstInitializers,
-                        qualifiedConstants);
+                        qualifiedConstants,
+                        enumRootPaths);
                     break;
                 case ClassStaticBlockDeclarationSyntax staticBlock:
                     PrepareEnumNestedStatementList(
                         staticBlock.Body.Statements,
                         visibleConstInitializers,
-                        qualifiedConstants);
+                        qualifiedConstants,
+                        enumRootPaths);
                     break;
             }
         }
@@ -2325,26 +2399,29 @@ public sealed partial class JavaScriptEmitter
     private void PrepareEnumNestedStatement(
         StatementSyntax statement,
         Dictionary<string, ExpressionSyntax> visibleConstInitializers,
-        Dictionary<string, EnumConstantValue> qualifiedConstants)
+        Dictionary<string, EnumConstantValue> qualifiedConstants,
+        HashSet<string> enumRootPaths)
     {
         if (statement is BlockSyntax block)
         {
-            PrepareEnumNestedStatementList(block.Statements, visibleConstInitializers, qualifiedConstants);
+            PrepareEnumNestedStatementList(block.Statements, visibleConstInitializers, qualifiedConstants, enumRootPaths);
             return;
         }
 
-        PrepareEnumNestedStatementList([statement], visibleConstInitializers, qualifiedConstants);
+        PrepareEnumNestedStatementList([statement], visibleConstInitializers, qualifiedConstants, enumRootPaths);
     }
 
     private void PrepareEnumNestedStatementList(
         IReadOnlyList<StatementSyntax> statements,
         Dictionary<string, ExpressionSyntax> visibleConstInitializers,
-        Dictionary<string, EnumConstantValue> qualifiedConstants)
+        Dictionary<string, EnumConstantValue> qualifiedConstants,
+        HashSet<string> enumRootPaths)
     {
         PrepareEnumDeclarationFeatures(
             statements,
             new Dictionary<string, ExpressionSyntax>(visibleConstInitializers, StringComparer.Ordinal),
-            new Dictionary<string, EnumConstantValue>(qualifiedConstants, StringComparer.Ordinal));
+            new Dictionary<string, EnumConstantValue>(qualifiedConstants, StringComparer.Ordinal),
+            inheritedEnumRoots: new HashSet<string>(enumRootPaths, StringComparer.Ordinal));
     }
 
     private static void ShadowEnumInitializerDeclaration(
