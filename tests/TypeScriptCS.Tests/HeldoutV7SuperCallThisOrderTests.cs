@@ -43,4 +43,69 @@ public sealed class HeldoutV7SuperCallThisOrderTests
 
         Assert.Empty(TestCompiler.CompileDiagnostics(source, target: "es2015"));
     }
+
+    [Fact]
+    public void EvaluatesForInAndForOfRightHandSideBeforeTargetAndBindingDefaults()
+    {
+        Assert.Empty(TestCompiler.CompileDiagnosticsWithPositions("""
+            class Base { }
+            class Derived extends Base {
+                x!: any;
+                constructor() {
+                    for (this.x of [super()]) {}
+                    this;
+                }
+            }
+            """, target: "es2015"));
+
+        Assert.Empty(TestCompiler.CompileDiagnosticsWithPositions("""
+            class Base { }
+            class Derived extends Base {
+                x!: string;
+                constructor() {
+                    for (this.x in (super(), { a: 1 })) {}
+                    this;
+                }
+            }
+            """, target: "es2015"));
+
+        Assert.Empty(TestCompiler.CompileDiagnosticsWithPositions("""
+            class Base { }
+            class Derived extends Base {
+                x!: number;
+                constructor() {
+                    for (const [y = this.x] of (super(), [[] as (number | undefined)[][]])) {}
+                    this;
+                }
+            }
+            """, target: "es2015"));
+
+        Assert.Equal(
+            [17009],
+            TestCompiler.CompileDiagnosticsWithPositions("""
+                class Base { }
+                class Derived extends Base {
+                    x!: any;
+                    constructor() {
+                        for (const [y = super()] of [[this as any]]) {}
+                    }
+                }
+                """, target: "es2015")
+                .Select(static diagnostic => diagnostic.Code).ToArray());
+
+        Assert.Equal(
+            [17009],
+            TestCompiler.CompileDiagnosticsWithPositions("""
+                class Base { }
+                class Derived extends Base {
+                    x!: any;
+                    constructor() {
+                        for (this.x of [] as any[]) {}
+                        super();
+                    }
+                }
+                """, target: "es2015")
+                .Select(static diagnostic => diagnostic.Code).ToArray());
+
+    }
 }

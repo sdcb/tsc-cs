@@ -82,22 +82,22 @@ public sealed partial class Checker
 
                 return afterInitializer;
             case ForInStatementSyntax forInStatement:
+                var afterForInExpression = AnalyzeSuperCallExpression(forInStatement.Expression, superCalled);
                 var afterForInInitializer = forInStatement.InitializerDeclaration is { } forInDeclaration
-                    ? AnalyzeSuperCallVariableList(forInDeclaration, superCalled)
+                    ? AnalyzeSuperCallVariableList(forInDeclaration, afterForInExpression)
                     : forInStatement.InitializerExpression is { } forInExpression
-                        ? AnalyzeSuperCallExpression(forInExpression, superCalled)
-                        : superCalled;
-                var afterForInExpression = AnalyzeSuperCallExpression(forInStatement.Expression, afterForInInitializer);
-                _ = AnalyzeSuperCallStatement(forInStatement.Statement, afterForInExpression);
+                        ? AnalyzeSuperCallExpression(forInExpression, afterForInExpression)
+                        : afterForInExpression;
+                _ = AnalyzeSuperCallStatement(forInStatement.Statement, afterForInInitializer);
                 return afterForInExpression;
             case ForOfStatementSyntax forOfStatement:
+                var afterForOfExpression = AnalyzeSuperCallExpression(forOfStatement.Expression, superCalled);
                 var afterForOfInitializer = forOfStatement.InitializerDeclaration is { } forOfDeclaration
-                    ? AnalyzeSuperCallVariableList(forOfDeclaration, superCalled)
+                    ? AnalyzeSuperCallVariableList(forOfDeclaration, afterForOfExpression)
                     : forOfStatement.InitializerExpression is { } forOfExpression
-                        ? AnalyzeSuperCallExpression(forOfExpression, superCalled)
-                        : superCalled;
-                var afterForOfExpression = AnalyzeSuperCallExpression(forOfStatement.Expression, afterForOfInitializer);
-                _ = AnalyzeSuperCallStatement(forOfStatement.Statement, afterForOfExpression);
+                        ? AnalyzeSuperCallExpression(forOfExpression, afterForOfExpression)
+                        : afterForOfExpression;
+                _ = AnalyzeSuperCallStatement(forOfStatement.Statement, afterForOfInitializer);
                 return afterForOfExpression;
             case DoStatementSyntax doStatement:
                 var afterBody = AnalyzeSuperCallStatement(doStatement.Statement, superCalled);
