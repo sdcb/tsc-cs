@@ -55,6 +55,7 @@ internal sealed class PackageJsonLookup
     {
         AllowTrailingCommas = true,
         CommentHandling = JsonCommentHandling.Skip,
+        MaxDepth = 1024,
     };
 
     private readonly ConcurrentDictionary<string, PackageJsonInfo> _cache = new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);

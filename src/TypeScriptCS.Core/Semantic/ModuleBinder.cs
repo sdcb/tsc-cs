@@ -2408,7 +2408,7 @@ internal sealed partial class ModuleBinder
         try
         {
             using var document = JsonDocument.Parse(
-                File.ReadAllBytes(_module.FilePath),
+                SourceTextDecoder.DecodeBytes(File.ReadAllBytes(_module.FilePath)),
                 new JsonDocumentOptions
                 {
                     AllowTrailingCommas = true,

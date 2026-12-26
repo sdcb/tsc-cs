@@ -2,6 +2,7 @@ using TypeScriptCS.Compilation;
 using TypeScriptCS.Diagnostics;
 using TypeScriptCS.Project;
 using TypeScriptCS.Text;
+using System.Text;
 
 namespace TypeScriptCS.Tests;
 
@@ -241,6 +242,24 @@ public sealed class NodeNextJsonModuleRegressionTests
                 1328,
                 "Property value can only be string literal, numeric literal, 'true', 'false', 'null', object literal or array literal.")],
             CompileProject(config, ("data.json", "[1,,2]")));
+    }
+
+    [Fact]
+    public void BomPrefixedJsonModulePreservesTypeChecking()
+    {
+        const string config = """
+            { "compilerOptions": { "module": "esnext", "moduleResolution": "bundler", "resolveJsonModule": true, "strict": true, "noEmit": true }, "files": ["main.ts"] }
+            """;
+        using var project = TemporaryProject.Create(
+            config,
+            ("main.ts", "import data from \"./data.json\"; export const n: number = data.x;\n"),
+            ("data.json", "{\"x\":\"bad\"}"));
+        byte[] payload = [0xEF, 0xBB, 0xBF, .. Encoding.UTF8.GetBytes("{\"x\":\"bad\"}")];
+        File.WriteAllBytes(Path.Combine(project.Directory, "data.json"), payload);
+
+        var result = Compiler.CompileProject(ProjectLoader.Load(project.Directory), emit: false);
+
+        Assert.Contains(result.Diagnostics, static diagnostic => diagnostic.Code == 2322);
     }
 
     private static string CreateConfig(string moduleKind, string filesJson) => $$"""

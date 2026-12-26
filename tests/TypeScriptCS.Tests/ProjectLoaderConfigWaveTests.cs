@@ -783,6 +783,23 @@ public sealed class ProjectLoaderConfigWaveTests
         Assert.Equal($"Option '{option}' can only be specified on command line.", diagnostic.Message);
     }
 
+    [Fact]
+    public void DeepPackageJsonPreservesTypeModuleScope()
+    {
+        string nested = new string('[', 70) + "0" + new string(']', 70);
+        using var project = TemporaryProject.Create(
+            ("package.json", $$"""{ "deep": {{nested}}, "type": "module" }"""),
+            ("tsconfig.json", """
+                { "compilerOptions": { "module": "nodenext", "moduleResolution": "nodenext", "outDir": "out", "skipLibCheck": true }, "files": ["main.ts"] }
+                """),
+            ("main.ts", "export const x = 1;\n"));
+
+        var result = Compiler.CompileProject(ProjectLoader.Load(project.Directory));
+
+        Assert.False(result.HasErrors);
+        Assert.Equal("export const x = 1;\n", File.ReadAllText(Path.Combine(project.Directory, "out", "main.js")));
+    }
+
     private sealed class TemporaryProject : IDisposable
     {
         private TemporaryProject(string directory)

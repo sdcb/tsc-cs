@@ -12,6 +12,7 @@ public static partial class ProjectLoader
     {
         AllowTrailingCommas = true,
         CommentHandling = JsonCommentHandling.Skip,
+        MaxDepth = 1024,
     };
 
     public static CompilerProject Load(string path) => Load(path, applyCommandLine: null);

@@ -22,6 +22,7 @@ public static class ModuleFormatHelpers
     {
         AllowTrailingCommas = true,
         CommentHandling = JsonCommentHandling.Skip,
+        MaxDepth = 1024,
     };
 
     public static ModuleFormat GetImpliedNodeFormatForFile(string filePath, string? packageJsonType)
