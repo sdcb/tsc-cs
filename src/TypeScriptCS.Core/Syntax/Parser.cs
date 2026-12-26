@@ -983,6 +983,11 @@ public sealed class Parser
                         return ReportModifierError(span, 1044, "static");
                     }
 
+                    if (nodeKind == SyntaxKind.Parameter)
+                    {
+                        return ReportModifierError(span, 1090, "static");
+                    }
+
                     if ((flags & SyntaxModifiers.Abstract) != 0)
                     {
                         return ReportModifierError(span, 1243, "static", "abstract");
@@ -1066,6 +1071,11 @@ public sealed class Parser
                         return ReportModifierError(span, 1031, "export");
                     }
 
+                    if (nodeKind == SyntaxKind.Parameter)
+                    {
+                        return ReportModifierError(span, 1090, "export");
+                    }
+
                     flags |= SyntaxModifiers.Export;
                     break;
                 case SyntaxKind.DefaultKeyword:
@@ -1101,6 +1111,11 @@ public sealed class Parser
                     if (parentKind == ModifierParentKind.ClassLike && nodeKind != SyntaxKind.PropertyDeclaration)
                     {
                         return ReportModifierError(span, 1031, "declare");
+                    }
+
+                    if (nodeKind == SyntaxKind.Parameter)
+                    {
+                        return ReportModifierError(span, 1090, "declare");
                     }
 
                     if (isPrivateIdentifierMember)
@@ -1182,6 +1197,11 @@ public sealed class Parser
                         return ReportModifierError(span, 1040, "async");
                     }
 
+                    if (nodeKind == SyntaxKind.Parameter)
+                    {
+                        return ReportModifierError(span, 1090, "async");
+                    }
+
                     if ((flags & SyntaxModifiers.Abstract) != 0)
                     {
                         return ReportModifierError(span, 1243, "async", "abstract");
@@ -1189,6 +1209,15 @@ public sealed class Parser
 
                     flags |= SyntaxModifiers.Async;
                     lastAsync = span;
+                    break;
+                case SyntaxKind.InKeyword:
+                case SyntaxKind.OutKeyword:
+                    if (nodeKind != SyntaxKind.TypeParameter)
+                    {
+                        return ReportModifierError(span, 1274, ModifierTokenText(kind));
+                    }
+
+                    flags |= kind == SyntaxKind.InKeyword ? SyntaxModifiers.In : SyntaxModifiers.Out;
                     break;
             }
         }
@@ -1789,8 +1818,18 @@ public sealed class Parser
     private ParameterSyntax ParseParameter()
     {
         var start = _current.Start;
-        var parsedModifiers = ParseParameterModifiers();
+        var parsedModifiers = ParseParameterModifiers(out var modifierNodes);
         var modifiers = parsedModifiers.Modifiers;
+        if (!At(SyntaxKind.ThisKeyword))
+        {
+            ValidateModifierGrammar(
+                SyntaxKind.Parameter,
+                in modifierNodes,
+                ModifierParentKind.Parameter,
+                isNamespaceContainer: false,
+                isAbstractClass: false,
+                isPrivateIdentifierMember: false);
+        }
 
         // Mirrors parseParameterEx in pinned typescript-go
         // 89d5d5b2849a0db0957065889ca58536fa6d2e4a: `this` is only a this-parameter
@@ -2548,12 +2587,13 @@ public sealed class Parser
         _ => SyntaxModifiers.None,
     };
 
-    private ModifierParseResult ParseParameterModifiers()
+    private ModifierParseResult ParseParameterModifiers(out ParsedModifierList modifierNodes)
     {
         // Provenance: mirrors parseModifiersEx(allowDecorators: true,
         // permitConstAsModifier: false, stopOnStartOfClassStaticBlock: false) in pinned
         // typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a.
         var modifiers = SyntaxModifiers.None;
+        modifierNodes = default;
         List<DecoratorSyntax>? decorators = null;
         TextSpan? firstElementSpan = null;
         var hasLeadingModifier = false;
@@ -2586,6 +2626,7 @@ public sealed class Parser
 
             var modifierSpan = _current.Span;
             modifiers |= ConsumeModifier(modifier);
+            modifierNodes.Add(new ParsedModifier(modifierKind, modifier, modifierSpan));
             firstElementSpan ??= modifierSpan;
             if (modifierKind == SyntaxKind.StaticKeyword)
             {
@@ -8245,6 +8286,7 @@ public sealed class Parser
         ModuleOrSource,
         ClassLike,
         TypeMember,
+        Parameter,
     }
 
     private readonly record struct ModifierParseResult(
