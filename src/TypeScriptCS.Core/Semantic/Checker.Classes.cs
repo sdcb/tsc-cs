@@ -1572,8 +1572,9 @@ public sealed partial class Checker
                     {
                         if (ambient)
                         {
-                            if (nested is ClassDeclarationSyntax)
+                            if (nested is ClassDeclarationSyntax ambientClass)
                             {
+                                CheckClassMemberImplicitAny(ambientClass, inAmbientContext: true);
                                 continue;
                             }
 
@@ -3223,14 +3224,18 @@ public sealed partial class Checker
         IReadOnlyList<string> NamespacePath,
         ObjectType? ValueType);
 
-    private static void CheckAmbientClassDeclarationStatement(StatementSyntax statement)
+    private void CheckAmbientClassDeclarationStatement(StatementSyntax statement)
     {
         // Ambient namespaces inherit the declare modifier for all nested declarations.
         if (statement is ModuleDeclarationSyntax { ModuleBlock: { } block })
         {
             foreach (var nested in block.Statements)
             {
-                if (nested is ModuleDeclarationSyntax)
+                if (nested is ClassDeclarationSyntax classDeclaration)
+                {
+                    CheckClassMemberImplicitAny(classDeclaration, inAmbientContext: true);
+                }
+                else if (nested is ModuleDeclarationSyntax)
                 {
                     CheckAmbientClassDeclarationStatement(nested);
                 }
@@ -3948,13 +3953,14 @@ public sealed partial class Checker
     private void CheckClassMemberImplicitAny(ClassDeclarationSyntax declaration, bool inAmbientContext)
     {
         if (!Strict ||
-            inAmbientContext ||
             _module?.IsDeclarationFile == true ||
-            _sourceFile.Source.FilePath.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase) ||
-            (declaration.Modifiers & SyntaxModifiers.Declare) != 0)
+            _sourceFile.Source.FilePath.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase))
         {
             return;
         }
+
+        var isAmbientDeclaration = inAmbientContext ||
+            (declaration.Modifiers & SyntaxModifiers.Declare) != 0;
 
         // Provenance: pinned typescript-go internal/checker/checker.go
         // getTypeForVariableLikeDeclaration / checkPropertyDeclaration and
@@ -3980,6 +3986,13 @@ public sealed partial class Checker
 
         foreach (var property in propertyDeclarations)
         {
+            if (isAmbientDeclaration &&
+                ((property.Modifiers & SyntaxModifiers.Private) != 0 ||
+                 property.Name.Value.StartsWith('#')))
+            {
+                continue;
+            }
+
             if (property.Type is not null ||
                 property.Initializer is not null)
             {
