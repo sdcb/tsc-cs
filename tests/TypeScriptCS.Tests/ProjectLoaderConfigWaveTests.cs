@@ -236,6 +236,280 @@ public sealed class ProjectLoaderConfigWaveTests
     }
 
     [Fact]
+    public void ExtendsPrefersPackageFieldAndExportsBeforeDefaultConfig()
+    {
+        using var fieldProject = TemporaryProject.Create(
+            [
+                ("node_modules/cfg/package.json", """
+                    { "name": "cfg", "tsconfig": "./field.json" }
+                    """),
+                ("node_modules/cfg/field.json", """
+                    { "compilerOptions": { "strict": false, "target": "es2021" } }
+                    """),
+                ("node_modules/cfg/tsconfig.json", """
+                    { "compilerOptions": { "strict": true, "target": "es2022" } }
+                    """),
+                ("tsconfig.json", """
+                    { "extends": "cfg", "compilerOptions": { "noEmit": true }, "files": ["main.ts"] }
+                    """),
+                ("main.ts", "export const value = 1;\n"),
+            ]);
+
+        var fieldLoaded = ProjectLoader.Load(fieldProject.Directory);
+
+        Assert.False(fieldLoaded.Options.EffectiveStrict);
+        Assert.Equal("es2021", fieldLoaded.Options.Target);
+
+        using var exportsProject = TemporaryProject.Create(
+            [
+                ("node_modules/cfg/package.json", """
+                    { "name": "cfg", "exports": "./export.json", "tsconfig": "./field.json" }
+                    """),
+                ("node_modules/cfg/export.json", """
+                    { "compilerOptions": { "strict": false, "target": "esnext" } }
+                    """),
+                ("node_modules/cfg/field.json", """
+                    { "compilerOptions": { "strict": true, "target": "es2021" } }
+                    """),
+                ("node_modules/cfg/tsconfig.json", """
+                    { "compilerOptions": { "strict": true, "target": "es2022" } }
+                    """),
+                ("tsconfig.json", """
+                    { "extends": "cfg", "compilerOptions": { "noEmit": true }, "files": ["main.ts"] }
+                    """),
+                ("main.ts", "export const value = 1;\n"),
+            ]);
+
+        var exportsLoaded = ProjectLoader.Load(exportsProject.Directory);
+
+        Assert.False(exportsLoaded.Options.EffectiveStrict);
+        Assert.Equal("esnext", exportsLoaded.Options.Target);
+    }
+
+    [Fact]
+    public void ExtendsActivePackageExportsMismatchBlocksFieldAndDefaultFallbacks()
+    {
+        using var project = TemporaryProject.Create(
+            [
+                ("node_modules/cfg/package.json", """
+                    { "name": "cfg", "exports": { "./other": "./other.json" }, "tsconfig": "./field.json" }
+                    """),
+                ("node_modules/cfg/other.json", """
+                    { "compilerOptions": { "strict": true, "target": "es2023" } }
+                    """),
+                ("node_modules/cfg/field.json", """
+                    { "compilerOptions": { "strict": false, "target": "es2021" } }
+                    """),
+                ("node_modules/cfg/tsconfig.json", """
+                    { "compilerOptions": { "strict": false, "target": "es2022" } }
+                    """),
+                ("tsconfig.json", """
+                    { "extends": "cfg", "compilerOptions": { "noEmit": true }, "files": ["main.ts"] }
+                    """),
+                ("main.ts", "export const value = 1;\n"),
+            ]);
+
+        var loaded = ProjectLoader.Load(project.Directory);
+
+        Assert.NotEmpty(loaded.ConfigDiagnostics);
+        Assert.NotEqual("es2021", loaded.Options.Target);
+        Assert.NotEqual("es2022", loaded.Options.Target);
+        Assert.NotEqual("es2023", loaded.Options.Target);
+    }
+
+    [Fact]
+    public void ExtendsPackageTsconfigFieldFallsBackToDefaultAndRequiresLowercaseJson()
+    {
+        using var missingFieldProject = TemporaryProject.Create(
+            [
+                ("node_modules/cfg/package.json", """
+                    { "name": "cfg", "tsconfig": "./missing.json" }
+                    """),
+                ("node_modules/cfg/tsconfig.json", """
+                    { "compilerOptions": { "strict": true, "target": "es2022" } }
+                    """),
+                ("tsconfig.json", """
+                    { "extends": "cfg", "compilerOptions": { "noEmit": true }, "files": ["main.ts"] }
+                    """),
+                ("main.ts", "export const value = 1;\n"),
+            ]);
+
+        var missingFieldLoaded = ProjectLoader.Load(missingFieldProject.Directory);
+
+        Assert.True(missingFieldLoaded.Options.EffectiveStrict);
+        Assert.Equal("es2022", missingFieldLoaded.Options.Target);
+
+        using var uppercaseFieldProject = TemporaryProject.Create(
+            [
+                ("node_modules/cfg/package.json", """
+                    { "name": "cfg", "tsconfig": "./BASE.JSON" }
+                    """),
+                ("node_modules/cfg/BASE.JSON", """
+                    { "compilerOptions": { "strict": false, "target": "es2021" } }
+                    """),
+                ("node_modules/cfg/tsconfig.json", """
+                    { "compilerOptions": { "strict": true, "target": "es2022" } }
+                    """),
+                ("tsconfig.json", """
+                    { "extends": "cfg", "compilerOptions": { "noEmit": true }, "files": ["main.ts"] }
+                    """),
+                ("main.ts", "export const value = 1;\n"),
+            ]);
+
+        var uppercaseFieldLoaded = ProjectLoader.Load(uppercaseFieldProject.Directory);
+
+        Assert.True(uppercaseFieldLoaded.Options.EffectiveStrict);
+        Assert.Equal("es2022", uppercaseFieldLoaded.Options.Target);
+    }
+
+    [Fact]
+    public void ExtendsPackageTsconfigResolvesExtensionlessAndDirectoryTargets()
+    {
+        using var extensionlessProject = TemporaryProject.Create(
+            [
+                ("node_modules/cfg/package.json", """
+                    { "name": "cfg", "tsconfig": "./field" }
+                    """),
+                ("node_modules/cfg/field.json", """
+                    { "compilerOptions": { "strict": false, "target": "es2021" } }
+                    """),
+                ("tsconfig.json", """
+                    { "extends": "cfg", "compilerOptions": { "noEmit": true }, "files": ["main.ts"] }
+                    """),
+                ("main.ts", "export const value = 1;\n"),
+            ]);
+
+        Assert.Equal("es2021", ProjectLoader.Load(extensionlessProject.Directory).Options.Target);
+
+        using var directoryProject = TemporaryProject.Create(
+            [
+                ("node_modules/cfg/package.json", """
+                    { "name": "cfg", "tsconfig": "./config" }
+                    """),
+                ("node_modules/cfg/config/tsconfig.json", """
+                    { "compilerOptions": { "strict": false, "target": "es2022" } }
+                    """),
+                ("tsconfig.json", """
+                    { "extends": "cfg", "compilerOptions": { "noEmit": true }, "files": ["main.ts"] }
+                    """),
+                ("main.ts", "export const value = 1;\n"),
+            ]);
+
+        Assert.Equal("es2022", ProjectLoader.Load(directoryProject.Directory).Options.Target);
+    }
+
+    [Fact]
+    public void ExtendsPackageConfigIgnoresMainAndUsesSubpathPackageConfig()
+    {
+        using var mainOnlyProject = TemporaryProject.Create(
+            [
+                ("node_modules/cfg/package.json", """
+                    { "name": "cfg", "main": "./main.json" }
+                    """),
+                ("node_modules/cfg/main.json", """
+                    { "compilerOptions": { "target": "es2021" } }
+                    """),
+                ("tsconfig.json", """
+                    { "extends": "cfg", "compilerOptions": { "noEmit": true }, "files": ["main.ts"] }
+                    """),
+                ("main.ts", "export const value = 1;\n"),
+            ]);
+
+        var mainOnlyLoaded = ProjectLoader.Load(mainOnlyProject.Directory);
+        Assert.NotEmpty(mainOnlyLoaded.ConfigDiagnostics);
+        Assert.NotEqual("es2021", mainOnlyLoaded.Options.Target);
+
+        using var subpathProject = TemporaryProject.Create(
+            [
+                ("node_modules/cfg/package.json", """
+                    { "name": "cfg", "tsconfig": "./root-field.json" }
+                    """),
+                ("node_modules/cfg/root-field.json", """
+                    { "compilerOptions": { "target": "es2021" } }
+                    """),
+                ("node_modules/cfg/sub/package.json", """
+                    { "name": "cfg-sub", "tsconfig": "./nested.json" }
+                    """),
+                ("node_modules/cfg/sub/nested.json", """
+                    { "compilerOptions": { "strict": false, "target": "es2022" } }
+                    """),
+                ("node_modules/cfg/sub/tsconfig.json", """
+                    { "compilerOptions": { "strict": false, "target": "es2023" } }
+                    """),
+                ("tsconfig.json", """
+                    { "extends": "cfg/sub", "compilerOptions": { "noEmit": true }, "files": ["main.ts"] }
+                    """),
+                ("main.ts", "export const value = 1;\n"),
+            ]);
+
+        Assert.Equal("es2022", ProjectLoader.Load(subpathProject.Directory).Options.Target);
+    }
+
+    [Fact]
+    public void ExtendsPackageExportsSupportsConfigConditionsArraysAndSiblingPriority()
+    {
+        using var conditionsProject = TemporaryProject.Create(
+            [
+                ("node_modules/cfg/package.json", """
+                    { "name": "cfg", "exports": { "require": "./req.json", "types": "./types.json", "default": "./default.json" } }
+                    """),
+                ("node_modules/cfg/req.json", """
+                    { "compilerOptions": { "target": "es2021" } }
+                    """),
+                ("node_modules/cfg/types.json", """
+                    { "compilerOptions": { "target": "es2022" } }
+                    """),
+                ("node_modules/cfg/default.json", """
+                    { "compilerOptions": { "target": "es2023" } }
+                    """),
+                ("tsconfig.json", """
+                    { "extends": "cfg", "compilerOptions": { "noEmit": true }, "files": ["main.ts"] }
+                    """),
+                ("main.ts", "export const value = 1;\n"),
+            ]);
+
+        Assert.Equal("es2021", ProjectLoader.Load(conditionsProject.Directory).Options.Target);
+
+        using var arrayProject = TemporaryProject.Create(
+            [
+                ("node_modules/cfg/package.json", """
+                    { "name": "cfg", "exports": ["./missing.json", "./second.json"] }
+                    """),
+                ("node_modules/cfg/second.json", """
+                    { "compilerOptions": { "target": "es2023" } }
+                    """),
+                ("tsconfig.json", """
+                    { "extends": "cfg", "compilerOptions": { "noEmit": true }, "files": ["main.ts"] }
+                    """),
+                ("main.ts", "export const value = 1;\n"),
+            ]);
+
+        Assert.Equal("es2023", ProjectLoader.Load(arrayProject.Directory).Options.Target);
+
+        using var siblingProject = TemporaryProject.Create(
+            [
+                ("node_modules/cfg.json", """
+                    { "compilerOptions": { "target": "esnext" } }
+                    """),
+                ("node_modules/cfg/package.json", """
+                    { "name": "cfg", "tsconfig": "./field.json" }
+                    """),
+                ("node_modules/cfg/field.json", """
+                    { "compilerOptions": { "target": "es2021" } }
+                    """),
+                ("node_modules/cfg/tsconfig.json", """
+                    { "compilerOptions": { "target": "es2022" } }
+                    """),
+                ("tsconfig.json", """
+                    { "extends": "cfg", "compilerOptions": { "noEmit": true }, "files": ["main.ts"] }
+                    """),
+                ("main.ts", "export const value = 1;\n"),
+            ]);
+
+        Assert.Equal("esnext", ProjectLoader.Load(siblingProject.Directory).Options.Target);
+    }
+
+    [Fact]
     public void GlobMatchingHonorsHiddenFilesRunesAndExcludeTraversal()
     {
         using var hidden = TemporaryProject.Create(

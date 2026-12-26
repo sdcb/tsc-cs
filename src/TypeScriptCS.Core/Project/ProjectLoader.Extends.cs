@@ -8,6 +8,13 @@ public static partial class ProjectLoader
 {
     private sealed record ConfigOptionLayer(string Directory, JsonElement? CompilerOptions);
 
+    private readonly record struct ConfigLookupResult(string? Path, bool StopSearching)
+    {
+        public static ConfigLookupResult NotFound => new(null, false);
+        public static ConfigLookupResult Unresolved => new(null, true);
+        public static ConfigLookupResult Resolved(string path) => new(path, true);
+    }
+
     private sealed class EffectiveConfig
     {
         public required string Directory { get; init; }
@@ -411,6 +418,14 @@ public static partial class ProjectLoader
             }
         }
 
+        var segments = normalized.Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries);
+        if (segments.Length == 0)
+        {
+            return null;
+        }
+
+        var lookupSpec = string.Join(Path.DirectorySeparatorChar, segments);
+
         for (var directory = new DirectoryInfo(configDirectory); directory is not null; directory = directory.Parent)
         {
             var nodeModules = Path.Combine(directory.FullName, "node_modules");
@@ -419,17 +434,16 @@ public static partial class ProjectLoader
                 continue;
             }
 
-            var candidate = Path.Combine(nodeModules, normalized);
-            var resolved = ResolveConfigCandidate(candidate);
-            if (resolved is not null)
+            var candidate = Path.Combine(nodeModules, lookupSpec);
+            var resolution = ResolveNodeModulesExtends(candidate, segments);
+            if (resolution.Path is not null)
             {
-                return resolved;
+                return resolution.Path;
             }
 
-            resolved = ResolvePackageJsonExtends(candidate, normalized);
-            if (resolved is not null)
+            if (resolution.StopSearching)
             {
-                return resolved;
+                return null;
             }
         }
 
@@ -460,74 +474,350 @@ public static partial class ProjectLoader
         return null;
     }
 
-    private static string? ResolvePackageJsonExtends(string candidate, string normalizedSpec)
+    // Provenance: pinned typescript-go internal/module/resolver.go resolveConfig,
+    // loadModuleFromSpecificNodeModulesDirectory, getPackageFile, and loadModuleFromExports.
+    // Config lookup uses extensionsJson: an active exports map owns package resolution, otherwise
+    // the package tsconfig field (or nested package directory field) is tried before the default
+    // <candidate>/tsconfig.json. main is not consulted for config lookups.
+    private static ConfigLookupResult ResolveNodeModulesExtends(string candidate, IReadOnlyList<string> segments)
     {
-        var segments = normalizedSpec.Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries);
-        if (segments.Length == 0)
-        {
-            return null;
-        }
-
         var packageSegmentCount = segments[0].StartsWith('@') ? 2 : 1;
-        if (segments.Length < packageSegmentCount)
+        if (segments.Count < packageSegmentCount)
         {
-            return null;
+            return ConfigLookupResult.NotFound;
         }
 
         var packageDirectory = candidate;
         var subpathParts = segments.Skip(packageSegmentCount).ToArray();
-        for (var index = segments.Length - 1; index >= packageSegmentCount; index--)
+        for (var index = segments.Count - 1; index >= packageSegmentCount; index--)
         {
             packageDirectory = Path.GetDirectoryName(packageDirectory)!;
         }
 
         var packageJsonPath = Path.Combine(packageDirectory, "package.json");
-        if (!File.Exists(packageJsonPath))
+        using var packageDocument = TryReadPackageJson(packageJsonPath);
+        var hasPackageRoot = packageDocument is not null &&
+            packageDocument.RootElement.ValueKind == JsonValueKind.Object;
+        var packageRoot = hasPackageRoot ? packageDocument!.RootElement : default;
+        if (hasPackageRoot &&
+            packageRoot.TryGetProperty("exports", out var exports) &&
+            IsActiveConfigExports(exports))
         {
-            return null;
+            var subpath = subpathParts.Length == 0 ? "." : "./" + string.Join('/', subpathParts);
+            return ResolveConfigExports(packageDirectory, exports, subpath);
         }
 
+        var fileCandidate = ResolveBareConfigFile(candidate);
+        if (fileCandidate is not null)
+        {
+            return ConfigLookupResult.Resolved(fileCandidate);
+        }
+
+        string? tsconfigPath;
+        if (subpathParts.Length == 0)
+        {
+            tsconfigPath = ReadPackageTsconfigField(packageRoot);
+        }
+        else
+        {
+            using var nestedDocument = TryReadPackageJson(Path.Combine(candidate, "package.json"));
+            tsconfigPath = nestedDocument is not null &&
+                nestedDocument.RootElement.ValueKind == JsonValueKind.Object
+                ? ReadPackageTsconfigField(nestedDocument.RootElement)
+                : null;
+        }
+
+        if (tsconfigPath is not null)
+        {
+            var fieldCandidate = ResolvePackageConfigFieldTarget(candidate, tsconfigPath);
+            if (fieldCandidate is not null)
+            {
+                return ConfigLookupResult.Resolved(fieldCandidate);
+            }
+        }
+
+        var defaultCandidate = ResolveDefaultConfig(candidate);
+        if (defaultCandidate is not null)
+        {
+            return ConfigLookupResult.Resolved(defaultCandidate);
+        }
+
+        return ConfigLookupResult.NotFound;
+    }
+
+    private static JsonDocument? TryReadPackageJson(string path)
+    {
         try
         {
-            using var document = JsonDocument.Parse(File.ReadAllBytes(packageJsonPath), JsonOptions);
-            var root = document.RootElement;
-            var target = subpathParts.Length == 0 ? "." : "./" + string.Join('/', subpathParts);
-            if (root.TryGetProperty("exports", out var exports))
-            {
-                if (exports.ValueKind == JsonValueKind.String && target == ".")
-                {
-                    return ResolveConfigCandidate(Path.GetFullPath(Path.Combine(packageDirectory, exports.GetString()!)));
-                }
-
-                if (exports.ValueKind == JsonValueKind.Object &&
-                    exports.TryGetProperty(target, out var mapped) &&
-                    mapped.ValueKind == JsonValueKind.String)
-                {
-                    return ResolveConfigCandidate(Path.GetFullPath(Path.Combine(packageDirectory, mapped.GetString()!)));
-                }
-            }
-
-            if (subpathParts.Length == 0 &&
-                root.TryGetProperty("tsconfig", out var tsconfig) &&
-                tsconfig.ValueKind == JsonValueKind.String &&
-                tsconfig.GetString() is { Length: > 0 } tsconfigPath)
-            {
-                return ResolveConfigCandidate(Path.GetFullPath(Path.Combine(packageDirectory, tsconfigPath)));
-            }
-
-            if (subpathParts.Length == 0 &&
-                root.TryGetProperty("main", out var main) &&
-                main.ValueKind == JsonValueKind.String)
-            {
-                return ResolveConfigCandidate(Path.GetFullPath(Path.Combine(packageDirectory, main.GetString()!)));
-            }
+            return File.Exists(path)
+                ? JsonDocument.Parse(File.ReadAllBytes(path), JsonOptions)
+                : null;
         }
-        catch (Exception exception) when (exception is JsonException or IOException or ArgumentException)
+        catch (Exception exception) when (
+            exception is IOException or UnauthorizedAccessException or JsonException or ArgumentException or NotSupportedException)
         {
             return null;
+        }
+    }
+
+    private static string? ResolveBareConfigFile(string candidate)
+    {
+        if (candidate.EndsWith(".json", StringComparison.Ordinal) && File.Exists(candidate))
+        {
+            return Path.GetFullPath(candidate);
+        }
+
+        var withExtension = candidate + ".json";
+        return File.Exists(withExtension) ? Path.GetFullPath(withExtension) : null;
+    }
+
+    private static string? ReadPackageTsconfigField(JsonElement root)
+    {
+        if (root.ValueKind != JsonValueKind.Object ||
+            !root.TryGetProperty("tsconfig", out var tsconfig) ||
+            tsconfig.ValueKind != JsonValueKind.String)
+        {
+            return null;
+        }
+
+        var value = tsconfig.GetString();
+        return string.IsNullOrEmpty(value) ? null : value;
+    }
+
+    private static string? ResolvePackageConfigFieldTarget(string packageDirectory, string targetText)
+    {
+        string targetPath;
+        try
+        {
+            var normalized = targetText.Replace('/', Path.DirectorySeparatorChar).Replace('\\', Path.DirectorySeparatorChar);
+            targetPath = Path.GetFullPath(Path.Combine(packageDirectory, normalized));
+        }
+        catch (Exception exception) when (
+            exception is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return null;
+        }
+
+        var root = Path.GetPathRoot(targetPath);
+        var trimmedTarget = root is not null && targetPath.Equals(root, StringComparison.OrdinalIgnoreCase)
+            ? targetPath
+            : targetPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        if (trimmedTarget.EndsWith(".json", StringComparison.Ordinal) && File.Exists(trimmedTarget))
+        {
+            return trimmedTarget;
+        }
+
+        var withExtension = trimmedTarget + ".json";
+        if (File.Exists(withExtension))
+        {
+            return withExtension;
+        }
+
+        if (Directory.Exists(trimmedTarget))
+        {
+            var defaultConfig = Path.Combine(trimmedTarget, "tsconfig.json");
+            if (File.Exists(defaultConfig))
+            {
+                return defaultConfig;
+            }
         }
 
         return null;
+    }
+
+    private static string? ResolveDefaultConfig(string candidateDirectory)
+    {
+        try
+        {
+            if (!Directory.Exists(candidateDirectory))
+            {
+                return null;
+            }
+
+            var tsconfig = Path.Combine(candidateDirectory, "tsconfig.json");
+            return File.Exists(tsconfig) ? Path.GetFullPath(tsconfig) : null;
+        }
+        catch (Exception exception) when (
+            exception is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return null;
+        }
+    }
+
+    private static bool IsActiveConfigExports(JsonElement exports) => exports.ValueKind switch
+    {
+        JsonValueKind.String => exports.GetString() is { Length: > 0 },
+        JsonValueKind.Number => !exports.TryGetDouble(out var value) || value != 0,
+        JsonValueKind.True or JsonValueKind.Object or JsonValueKind.Array => true,
+        _ => false,
+    };
+
+    private enum ConfigExportsObjectKind
+    {
+        Conditions,
+        Subpaths,
+        Imports,
+        Invalid,
+    }
+
+    private static ConfigExportsObjectKind ClassifyConfigExportsObject(JsonElement value)
+    {
+        var seenDot = false;
+        var seenHash = false;
+        var seenOther = false;
+        foreach (var property in value.EnumerateObject())
+        {
+            if (property.Name.Length == 0)
+            {
+                continue;
+            }
+
+            switch (property.Name[0])
+            {
+                case '.':
+                    seenDot = true;
+                    break;
+                case '#':
+                    seenHash = true;
+                    break;
+                default:
+                    seenOther = true;
+                    break;
+            }
+
+            if (seenOther && (seenDot || seenHash))
+            {
+                return ConfigExportsObjectKind.Invalid;
+            }
+        }
+
+        if (seenDot)
+        {
+            return ConfigExportsObjectKind.Subpaths;
+        }
+
+        return seenHash ? ConfigExportsObjectKind.Imports : ConfigExportsObjectKind.Conditions;
+    }
+
+    private static ConfigLookupResult ResolveConfigExports(
+        string packageDirectory,
+        JsonElement exports,
+        string subpath)
+    {
+        if (subpath == ".")
+        {
+            JsonElement mainExport;
+            switch (exports.ValueKind)
+            {
+                case JsonValueKind.String:
+                case JsonValueKind.Array:
+                    mainExport = exports;
+                    break;
+                case JsonValueKind.Object:
+                    var kind = ClassifyConfigExportsObject(exports);
+                    if (kind == ConfigExportsObjectKind.Conditions)
+                    {
+                        mainExport = exports;
+                    }
+                    else if (kind == ConfigExportsObjectKind.Subpaths &&
+                             exports.TryGetProperty(".", out var rootExport))
+                    {
+                        mainExport = rootExport;
+                    }
+                    else
+                    {
+                        return ConfigLookupResult.NotFound;
+                    }
+
+                    break;
+                default:
+                    return ConfigLookupResult.NotFound;
+            }
+
+            return ResolveConfigExportsTarget(packageDirectory, mainExport, "", false);
+        }
+
+        if (exports.ValueKind != JsonValueKind.Object ||
+            ClassifyConfigExportsObject(exports) != ConfigExportsObjectKind.Subpaths)
+        {
+            return ConfigLookupResult.NotFound;
+        }
+
+        return exports.TryGetProperty(subpath, out var exactExport)
+            ? ResolveConfigExportsTarget(packageDirectory, exactExport, "", false)
+            : ConfigLookupResult.NotFound;
+    }
+
+    private static ConfigLookupResult ResolveConfigExportsTarget(
+        string packageDirectory,
+        JsonElement target,
+        string subpath,
+        bool isPattern)
+    {
+        switch (target.ValueKind)
+        {
+            case JsonValueKind.String:
+                var targetString = target.GetString();
+                if (string.IsNullOrEmpty(targetString) ||
+                    !targetString.StartsWith("./", StringComparison.Ordinal) ||
+                    (!isPattern && subpath.Length > 0 && !targetString.EndsWith('/', StringComparison.Ordinal)))
+                {
+                    return ConfigLookupResult.NotFound;
+                }
+
+                var expanded = isPattern
+                    ? targetString.Replace("*", subpath, StringComparison.Ordinal)
+                    : targetString + subpath;
+                string fullPath;
+                try
+                {
+                    var relative = expanded.Replace('/', Path.DirectorySeparatorChar).Replace('\\', Path.DirectorySeparatorChar);
+                    fullPath = Path.GetFullPath(Path.Combine(packageDirectory, relative));
+                }
+                catch (Exception exception) when (
+                    exception is ArgumentException or NotSupportedException or PathTooLongException)
+                {
+                    return ConfigLookupResult.NotFound;
+                }
+
+                return fullPath.EndsWith(".json", StringComparison.Ordinal) && File.Exists(fullPath)
+                    ? ConfigLookupResult.Resolved(fullPath)
+                    : ConfigLookupResult.NotFound;
+            case JsonValueKind.Array:
+                if (target.GetArrayLength() == 0)
+                {
+                    return ConfigLookupResult.NotFound;
+                }
+
+                foreach (var item in target.EnumerateArray())
+                {
+                    var result = ResolveConfigExportsTarget(packageDirectory, item, subpath, isPattern);
+                    if (result.Path is not null || result.StopSearching)
+                    {
+                        return result;
+                    }
+                }
+
+                return ConfigLookupResult.NotFound;
+            case JsonValueKind.Object:
+                foreach (var property in target.EnumerateObject())
+                {
+                    if (property.Name is "default" or "require" or "types" or "node")
+                    {
+                        var result = ResolveConfigExportsTarget(packageDirectory, property.Value, subpath, isPattern);
+                        if (result.Path is not null || result.StopSearching)
+                        {
+                            return result;
+                        }
+                    }
+                }
+
+                return ConfigLookupResult.NotFound;
+            case JsonValueKind.Null:
+                return ConfigLookupResult.Unresolved;
+            default:
+                return ConfigLookupResult.NotFound;
+        }
     }
 
     private static void ApplyCompilerOptions(
