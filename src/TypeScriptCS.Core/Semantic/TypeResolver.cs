@@ -14131,6 +14131,26 @@ public sealed class TypeResolver
                 }
 
                 break;
+            case TypeQuerySyntax query:
+                foreach (var argument in query.TypeArguments)
+                {
+                    CollectInferTypes(argument, inferTypes);
+                }
+
+                break;
+            case ImportTypeSyntax importType:
+                CollectInferTypes(importType.Argument, inferTypes);
+                if (importType.Attributes is not null)
+                {
+                    CollectInferTypes(importType.Attributes, inferTypes);
+                }
+
+                foreach (var argument in importType.TypeArguments)
+                {
+                    CollectInferTypes(argument, inferTypes);
+                }
+
+                break;
             case FunctionTypeSyntax function:
                 foreach (var parameter in function.Parameters)
                 {
@@ -14454,43 +14474,12 @@ public sealed class TypeResolver
         IReadOnlyList<FunctionType> existing,
         IReadOnlyList<FunctionType> incoming)
     {
-        var all = existing.Concat(incoming).ToArray();
-        if (all.Any(HasTypePredicateSignature))
-        {
-            return true;
-        }
-
-        // Uniform generic families (for example Array.from) remain overload sets. Preserve
-        // declaration order for non-void mixed families when their constrained generic
-        // parameters or multi-argument accumulator parameters (for example Array.reduce)
-        // distinguish the generic overload from a broad fallback. A fixed generic overload
-        // followed by a non-generic rest catch-all (for example Object.assign) also remains
-        // an overload set so inference keeps the fixed signatures alongside the catch-all.
-        // Void families retain their established last-signature fallback because DOM
-        // event-listener heritage depends on that public signature.
-        if (all.All(static signature => signature.TypeParameters.Count > 0))
-        {
-            return true;
-        }
-
-        if (all.Any(static signature => signature.TypeParameters.Count > 0))
-        {
-            // Void generic/string method families (notably DOM event listener overloads)
-            // are overridden throughout interface hierarchies whose non-generic fallback
-            // carries the stable public signature. Keep their established last-signature
-            // behavior; their generic parameters only refine callback typing.
-            return !all.All(static signature =>
-                TypeRelations.Materialize(signature.ReturnType) is PrimitiveType { DisplayName: "void" });
-        }
-
-        if (all.Any(static signature =>
-                signature.Parameters.Any(static parameter => parameter.IsRest)))
-        {
-            return false;
-        }
-
-        // Non-generic overloads may differ in arity and parameter shapes (for example
-        // ReadableStream.getReader). Preserve declaration order for all non-rest families.
+        _ = existing;
+        _ = incoming;
+        // Provenance: pinned typescript-go internal/checker/checker.go getSignaturesOfSymbol
+        // retains every overload declaration in declaration order, including non-generic rest
+        // families and mixed generic/void families. Dropping those signatures here makes the
+        // first overload invisible before call resolution.
         return true;
     }
 

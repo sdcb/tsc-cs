@@ -38,7 +38,9 @@ public sealed class TsPatternResidualWaveTests
             const concatenated: string[] = mutableStrings.concat(readonlyStrings);
             """));
 
-        Assert.Equal([2345, 2322], Codes(CompileCheck("""
+        // Preserving both Array.concat overloads matches tsgo's generic overload-set failure
+        // (TS2769) instead of the former single-signature TS2345 diagnostic.
+        Assert.Equal([2769, 2322], Codes(CompileCheck("""
             declare const readonlyNumbers: readonly number[];
             declare const mutableStrings: string[];
             mutableStrings.concat(readonlyNumbers);

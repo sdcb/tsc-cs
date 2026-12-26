@@ -13953,10 +13953,29 @@ public sealed partial class Checker
                 }
 
                 target = TypeRelations.Materialize(target);
-                if (!AcceptsOptionalUndefinedArgument(parameter, pair.Value, target) &&
-                    !IsAssignableToConsideringUnconstrainedTypeParameter(pair.Value, target) &&
-                    !AreKnownIdentical(pair.Value, target) &&
-                    !IsGenericFunctionAssignableToTarget(pair.Value, target))
+                var argumentType = pair.Value;
+                if (UnwrapParentheses(arguments[pair.Key]) is TemplateExpressionSyntax templateArgument &&
+                    IsTemplateLiteralContextualType(target))
+                {
+                    // Provenance: pinned typescript-go internal/checker/checker.go
+                    // checkTemplateExpression derives a template literal type from the candidate's
+                    // contextual parameter type. Recheck that contextual form so overload selection
+                    // does not reject the only candidate that can accept the template expression.
+                    _diagnosticSuppressionDepth++;
+                    try
+                    {
+                        argumentType = CheckTemplateExpression(templateArgument, target);
+                    }
+                    finally
+                    {
+                        _diagnosticSuppressionDepth--;
+                    }
+                }
+
+                if (!AcceptsOptionalUndefinedArgument(parameter, argumentType, target) &&
+                    !IsAssignableToConsideringUnconstrainedTypeParameter(argumentType, target) &&
+                    !AreKnownIdentical(argumentType, target) &&
+                    !IsGenericFunctionAssignableToTarget(argumentType, target))
                 {
                     return false;
                 }
