@@ -16,7 +16,7 @@ function Assert-PinnedCheckout([string]$Path, [string]$ExpectedCommit, [string]$
     if ($LASTEXITCODE -ne 0 -or ([string]$head).Trim() -ne $ExpectedCommit) {
         throw "$Label checkout is $head; upstream.lock.json requires $ExpectedCommit."
     }
-    $status = & git -C $Path status --porcelain --untracked-files=no 2>$null
+    $status = & git -C $Path status --porcelain --untracked-files=normal 2>$null
     if ($LASTEXITCODE -ne 0 -or $status) {
         throw "$Label worktree is dirty; diagnostic evidence requires clean pinned inputs."
     }
@@ -26,7 +26,7 @@ $repoHead = & git -C $repoRoot rev-parse HEAD 2>$null
 if ($LASTEXITCODE -ne 0 -or -not $repoHead) {
     throw 'Unable to read repository Git HEAD.'
 }
-$repoStatus = & git -C $repoRoot status --porcelain --untracked-files=no 2>$null
+$repoStatus = & git -C $repoRoot status --porcelain --untracked-files=normal 2>$null
 if ($LASTEXITCODE -ne 0 -or $repoStatus) {
     throw 'Repository worktree is dirty; diagnostic evidence requires a clean tree.'
 }

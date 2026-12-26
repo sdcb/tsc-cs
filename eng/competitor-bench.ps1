@@ -4,7 +4,7 @@
 Reproducible, black-box benchmark runner for tscs and local Rust/Go TypeScript compilers.
 
 .DESCRIPTION
-Runs the pinned tscs AOT, tsgo, tsc-rs 0.9.0, and tsrs 7.1.0 binaries through an
+Runs the selected tscs candidate, tsgo, tsc-rs 0.9.0, and tsrs 7.1.0 binaries through an
 interleaved multi-tool schedule, with explicit N/A mode reporting, quiet-machine
 waiting, same-binary noise-control pairs, emit/check output gates, and a JSON +
 Markdown bundle. Competitor binaries are only executed and hashed; no competitor
@@ -21,7 +21,7 @@ param(
     [string[]]$Workloads = @('smoke-emit', 'smoke-check'),
     [string]$CatalogPath = (Join-Path $PSScriptRoot '..\tools\Bench\workloads.json'),
     [string]$HarnessFixtureRoot = (Join-Path $PSScriptRoot '..\artifacts\benchmarks\latest'),
-    [string]$Tscs = (Join-Path $PSScriptRoot '..\artifacts\publish\win-x64-aot\tscs.exe'),
+    [string]$Tscs = (Join-Path $PSScriptRoot '..\src\TypeScriptCS.Cli\bin\Release\net11.0\tscs.exe'),
     [string]$Tsgo = (Join-Path $PSScriptRoot '..\artifacts\tools\tsgo.exe'),
     [string]$TscRs = (Join-Path $PSScriptRoot '..\artifacts\competitors\ts-rust-0.9.0\tsc-rs-0.9.0-win32-x64\tsc.exe'),
     [string]$Tsrs = (Join-Path $PSScriptRoot '..\artifacts\competitors\tsrs-7.1.0\package\tsrs.exe'),

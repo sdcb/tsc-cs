@@ -134,7 +134,7 @@ internal static class ProvenanceReader
         => TryReadGitOutput(directory, "rev-parse", "HEAD")?.Trim() is { Length: 40 } head ? head : null;
 
     private static bool TryIsGitClean(string directory)
-        => TryReadGitOutput(directory, "status", "--porcelain", "--untracked-files=no") is { Length: 0 };
+        => TryReadGitOutput(directory, "status", "--porcelain", "--untracked-files=normal") is { Length: 0 };
 
     private static string? TryReadGitOutput(string directory, params string[] arguments)
     {

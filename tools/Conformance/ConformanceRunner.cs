@@ -1764,6 +1764,15 @@ internal sealed class ConformanceRunner
         var oracleExitInconsistent = failed.Contains("oracle-exit-code-consistent");
         var candidateExitConsistent = !failed.Contains("candidate-exit-code-consistent");
         var candidateExitInconsistent = failed.Contains("candidate-exit-code-consistent");
+        var candidateBaselineValid =
+            !failed.Contains("candidate-diagnostics-match-baseline") &&
+            !failed.Contains("candidate-emissions-match-baseline") &&
+            candidateExitConsistent;
+        var oracleExitDiscrepancy =
+            oracleCompleted &&
+            candidateCompleted &&
+            oracleExitInconsistent &&
+            candidateBaselineValid;
         var diagnosticsFailed = failed.Contains("candidate-diagnostics-match-oracle");
         var emissionsOracleFailed = failed.Contains("candidate-emissions-match-oracle");
         var exitCodeFailed = failed.Contains("candidate-exit-code-matches-oracle");
@@ -1786,6 +1795,10 @@ internal sealed class ConformanceRunner
         else if (!candidateCompleted)
         {
             cluster = "candidate-timeout-or-start-failure";
+        }
+        else if (oracleExitDiscrepancy)
+        {
+            cluster = "oracle-baseline-discrepancy";
         }
         else if (outputFailed)
         {

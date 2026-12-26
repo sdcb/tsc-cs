@@ -42,7 +42,7 @@ function Assert-GitClean([string]$Path, [string]$Label) {
         throw "$Label is not a Git checkout: $Path"
     }
 
-    $status = & git -C $Path status --porcelain --untracked-files=no 2>$null
+    $status = & git -C $Path status --porcelain --untracked-files=normal 2>$null
     if ($LASTEXITCODE -ne 0) {
         throw "Unable to inspect $Label worktree status: $Path"
     }

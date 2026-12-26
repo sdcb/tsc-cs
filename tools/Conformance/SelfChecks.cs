@@ -223,6 +223,27 @@ internal static class SelfCheckRunner
             ["oracle-exit-code-consistent"],
             candidateInvalid.OracleDiscrepancyChecks,
             "invalid candidate exit oracle discrepancies");
+
+        var oracleStderr = OutcomeNormalizer.Normalize(
+            "case/oracle-stderr",
+            "case/oracle-stderr",
+            "fail",
+            skipCode: null,
+            [
+                "oracle-exit-code-consistent",
+                "candidate-exit-code-matches-oracle",
+                "candidate-output-matches-oracle",
+            ]);
+        AssertEqual("pass", oracleStderr.CandidateStatus, "invalid oracle stderr candidate status");
+        AssertSequence([], oracleStderr.CandidateFailedChecks, "invalid oracle stderr candidate failures");
+        AssertSequence(
+            [
+                "candidate-exit-code-matches-oracle",
+                "candidate-output-matches-oracle",
+                "oracle-exit-code-consistent",
+            ],
+            oracleStderr.OracleDiscrepancyChecks,
+            "invalid oracle stderr discrepancies");
     }
 
     private static void LegacySchemaOneBaselineNormalizes()
@@ -588,6 +609,25 @@ internal static class SelfCheckRunner
             ["case/oracle-exit"],
             exitReport.OracleDiscrepancies.NewlyObserved.Select(static item => item.Id),
             "invalid oracle exit discrepancy");
+
+        var stderrBaseline = MakeBaseline(BaseRecord("case/oracle-stderr", "pass"));
+        var stderrReport = Evaluate(
+            stderrBaseline,
+            [
+                Current(
+                    "case/oracle-stderr",
+                    "fail",
+                    null,
+                    "oracle-exit-code-consistent",
+                    "candidate-exit-code-matches-oracle",
+                    "candidate-output-matches-oracle"),
+            ]);
+        AssertEqual(0, stderrReport.CandidateRegressionCount, "invalid oracle stderr candidate regression count");
+        AssertEqual(0, stderrReport.RunnerIntegrityFailureCount, "invalid oracle stderr runner integrity count");
+        AssertSequence(
+            ["case/oracle-stderr"],
+            stderrReport.OracleDiscrepancies.NewlyObserved.Select(static item => item.Id),
+            "invalid oracle stderr discrepancy");
     }
 
     private static void BaselineRoundtripAndBuilder()

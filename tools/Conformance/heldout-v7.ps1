@@ -48,7 +48,7 @@ function Assert-PinnedGit([string]$Path, [string]$ExpectedCommit, [string]$Label
     if ($LASTEXITCODE -ne 0 -or ([string]$head).Trim() -ne $ExpectedCommit) {
         throw "$Label checkout is $head; upstream.lock.json requires $ExpectedCommit."
     }
-    $status = & git -C $Path status --porcelain --untracked-files=no 2>$null
+    $status = & git -C $Path status --porcelain --untracked-files=normal 2>$null
     if ($LASTEXITCODE -ne 0 -or $status) {
         throw "$Label worktree is dirty; held-out verification requires clean pinned inputs."
     }
@@ -58,7 +58,7 @@ $repoHead = & git -C $repoFull rev-parse HEAD 2>$null
 if ($LASTEXITCODE -ne 0 -or -not $repoHead) {
     throw "Unable to read repository Git HEAD: $repoFull"
 }
-$repoStatus = & git -C $repoFull status --porcelain --untracked-files=no 2>$null
+$repoStatus = & git -C $repoFull status --porcelain --untracked-files=normal 2>$null
 if ($LASTEXITCODE -ne 0 -or $repoStatus) {
     throw "Repository worktree is dirty; held-out verification requires a clean tree: $repoFull"
 }
@@ -96,6 +96,7 @@ $protectedPaths = [Collections.Generic.List[string]]::new()
 foreach ($manifestName in $protectedManifestNames) {
     $protectedPaths.Add([IO.Path]::GetFullPath((Join-Path $repoFull "benchmarks\conformance\$manifestName")))
 }
+$protectedPaths.Add([IO.Path]::GetFullPath((Join-Path $repoFull 'upstream.lock.json')))
 foreach ($version in 1..8) {
     $scriptPath = Join-Path $repoFull "tools\Conformance\heldout-v$version.ps1"
     if (Test-Path -LiteralPath $scriptPath -PathType Leaf) {

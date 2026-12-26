@@ -126,13 +126,19 @@ internal static class OutcomeNormalizer
             }
         }
 
-        // An oracle exit code that violates the baseline contract must not make a candidate
-        // that satisfies that contract appear to have a candidate exit-code regression.
+        // An oracle exit code that violates the baseline contract makes every cross-process
+        // comparison unavailable or suspect. When the candidate still satisfies the baseline,
+        // charge those comparisons to the oracle instead of reporting candidate regressions.
         if (failedSet.Contains("oracle-exit-code-consistent") &&
-            !failedSet.Contains("candidate-exit-code-consistent") &&
-            candidateFailures.Remove("candidate-exit-code-matches-oracle"))
+            !failedSet.Contains("candidate-exit-code-consistent"))
         {
-            oracleDiscrepancies.Add("candidate-exit-code-matches-oracle");
+            foreach (var check in CrossProcessOracleComparisonChecks)
+            {
+                if (candidateFailures.Remove(check))
+                {
+                    oracleDiscrepancies.Add(check);
+                }
+            }
         }
 
         // When the candidate emits exactly what the oracle emits, but the oracle differs from
