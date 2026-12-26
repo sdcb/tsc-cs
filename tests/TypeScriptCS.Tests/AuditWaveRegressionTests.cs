@@ -1900,6 +1900,86 @@ public sealed class AuditWaveRegressionTests
         Assert.Contains(result.Diagnostics, static diagnostic => diagnostic.Code == 6059);
     }
 
+    [Theory]
+    [InlineData("./missing.ts", 6053)]
+    [InlineData("./data.css", 6054)]
+    [InlineData("./missing", 6231)]
+    [InlineData("./helper.js", 6504)]
+    public void ReferencePathIncludeErrorsDoNotSuppressRootDirContainment(
+        string referencePath,
+        int expectedReferenceCode)
+    {
+        var config =
+            "{\"compilerOptions\":{\"sourceMap\":true,\"sourceRoot\":\"/src\"," +
+            "\"noEmit\":true,\"module\":\"esnext\",\"moduleResolution\":\"bundler\"}," +
+            "\"files\":[\"src/main.ts\"]}";
+        using var root = TemporaryProject.CreateRawIn(
+            "app",
+            config,
+            ("app/src/main.ts",
+                $"/// <reference path=\"{referencePath}\" />\nimport {{ x }} from \"../../shared/dep\";\nexport const n: number = x;\n"),
+            ("app/src/data.css", "body { color: red; }\n"),
+            ("app/src/helper.js", "export const h = 1;\n"),
+            ("shared/dep.ts", "export const x: number = 1;\n"));
+
+        var result = Compiler.CompileProject(ProjectLoader.Load(Path.Combine(root.Directory, "app")), emit: false);
+
+        var diagnostics = result.Diagnostics.ToArray();
+        Assert.Equal(2, diagnostics.Length);
+        Assert.Contains(diagnostics, diagnostic => diagnostic.Code == expectedReferenceCode);
+        Assert.Contains(diagnostics, static diagnostic => diagnostic.Code == 6059);
+    }
+
+    [Theory]
+    [InlineData("./missing.ts", 6053)]
+    [InlineData("./data.css", 6054)]
+    [InlineData("./missing", 6231)]
+    [InlineData("./helper.js", 6504)]
+    public void ReferencePathIncludeErrorsDoNotSuppressSemanticChecks(
+        string referencePath,
+        int expectedReferenceCode)
+    {
+        var config =
+            "{\"compilerOptions\":{\"noEmit\":true,\"module\":\"esnext\"," +
+            "\"moduleResolution\":\"bundler\"},\"files\":[\"src/main.ts\"]}";
+        using var root = TemporaryProject.CreateRawIn(
+            "app",
+            config,
+            ("app/src/main.ts",
+                $"/// <reference path=\"{referencePath}\" />\nexport const n: number = \"bad\";\n"),
+            ("app/src/data.css", "body { color: red; }\n"),
+            ("app/src/helper.js", "export const h = 1;\n"));
+
+        var result = Compiler.CompileProject(ProjectLoader.Load(Path.Combine(root.Directory, "app")), emit: false);
+
+        var diagnostics = result.Diagnostics.ToArray();
+        Assert.Equal(2, diagnostics.Length);
+        Assert.Contains(diagnostics, diagnostic => diagnostic.Code == expectedReferenceCode);
+        Assert.Contains(diagnostics, static diagnostic => diagnostic.Code == 2322);
+    }
+
+    [Fact]
+    public void MissingConfiguredFileStillSuppressesRootDirContainmentAndSemanticChecks()
+    {
+        var config =
+            "{\"compilerOptions\":{\"sourceMap\":true,\"sourceRoot\":\"/src\"," +
+            "\"noEmit\":true,\"module\":\"esnext\",\"moduleResolution\":\"bundler\"}," +
+            "\"files\":[\"src/main.ts\",\"src/missing.ts\"]}";
+        using var root = TemporaryProject.CreateRawIn(
+            "app",
+            config,
+            ("app/src/main.ts",
+                "import { x } from \"../../shared/dep\";\nexport const n: number = \"bad\";\n"),
+            ("shared/dep.ts", "export const x: number = 1;\n"));
+
+        var result = Compiler.CompileProject(ProjectLoader.Load(Path.Combine(root.Directory, "app")), emit: false);
+
+        var codes = result.Diagnostics.Select(static diagnostic => diagnostic.Code).ToArray();
+        Assert.Contains(6053, codes);
+        Assert.DoesNotContain(6059, codes);
+        Assert.DoesNotContain(2322, codes);
+    }
+
     private static Dictionary<string, object?> CreateDeclarationOptions() =>
         new()
         {

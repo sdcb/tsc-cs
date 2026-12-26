@@ -75,6 +75,13 @@ internal sealed class SourceModule(
 
     public bool IsGeneratedLibrary { get; } = isGeneratedLibrary;
 
+    /// <summary>
+    /// True for the synthetic module that carries triple-slash reference-path
+    /// include diagnostics. Those diagnostics are reported during the semantic
+    /// include-processing stage and are not blocking parser syntax errors.
+    /// </summary>
+    public bool IsReferencePathDiagnosticModule { get; init; }
+
     public bool IsDeclarationFile { get; } = isGeneratedLibrary || IsDeclarationPath(filePath);
 
     public bool IsTypeDirectiveFile { get; init; }

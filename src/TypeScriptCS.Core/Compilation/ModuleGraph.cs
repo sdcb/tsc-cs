@@ -144,6 +144,7 @@ internal sealed class ModuleGraph
             {
                 ImpliedNodeFormat = ModuleFormat.EsModule,
                 IsAmbientContext = true,
+                IsReferencePathDiagnosticModule = true,
             };
             modules[syntheticPath] = syntheticModule;
             orderedModules.Add(syntheticModule);

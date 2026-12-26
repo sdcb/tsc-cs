@@ -195,9 +195,17 @@ public sealed partial class Compiler
                 // typescript-go reports from the checker while continuing semantic checks.
                 diagnostic.Code is not (1024 or 1071 or 1172 or 1175 or 1235 or 1243 or 1244 or 1253 or 1319 or 2404 or 2483)))
             .ToHashSet();
+        // Provenance: pinned typescript-go internal/compiler/fileloader.go and
+        // internal/compiler/program.go. Triple-slash reference-path failures are include
+        // processor diagnostics collected during semantic checking, not parser errors, so
+        // the synthetic module carrying them must not short-circuit located TS6059 or
+        // checker execution. Project-level file-resolution errors in ConfigDiagnostics still
+        // take the program diagnostic path above.
+        var hasBlockingSyntaxErrors = syntaxErrorModules.Any(static module =>
+            !module.IsReferencePathDiagnosticModule);
         ReportTypeReferenceDiagnostics(typeReferenceDiagnostics);
         ReportTypeReferenceDiagnostics(referenceLibraryDiagnostics);
-        if (!hasRootDirBlockingProgramErrors && syntaxErrorModules.Count == 0)
+        if (!hasRootDirBlockingProgramErrors && !hasBlockingSyntaxErrors)
         {
             ReportTypeReferenceDiagnostics(rootDirDiagnostics.Located);
             allProjectDiagnostics.AddRange(rootDirDiagnostics.Global);
@@ -292,7 +300,7 @@ public sealed partial class Compiler
             externalHelperModuleCache,
             hasOptionErrors,
             hasMissingCoreGlobals,
-            syntaxErrorModules,
+            hasBlockingSyntaxErrors,
             allProjectDiagnostics.Count,
             deferredParseGrammarDiagnostics.Count > 0);
         var requiresTypedPropertyDescriptor = false;
@@ -304,7 +312,7 @@ public sealed partial class Compiler
                 !(options.NoCheck || module.Syntax.IsNoCheck) &&
                 !(options.SkipLibCheck && module.IsDeclarationFile) &&
                 !hasMissingCoreGlobals &&
-                syntaxErrorModules.Count == 0;
+                !hasBlockingSyntaxErrors;
             if (parallelModuleResults.TryGetValue(module, out var completedParallelModule))
             {
                 if (checkerRunsForModule && deferredGrammarDiagnostics is not null)
@@ -1341,7 +1349,7 @@ public sealed partial class Compiler
         Dictionary<string, SourceModule?>? externalHelperModuleCache,
         bool hasOptionErrors,
         bool hasMissingCoreGlobals,
-        IReadOnlySet<SourceModule> syntaxErrorModules,
+        bool hasBlockingSyntaxErrors,
         int projectDiagnosticCount,
         bool hasDeferredParseGrammarDiagnostics)
     {
@@ -1354,7 +1362,7 @@ public sealed partial class Compiler
             hasDeferredParseGrammarDiagnostics ||
             hasMissingCoreGlobals ||
             projectDiagnosticCount != 0 ||
-            syntaxErrorModules.Count != 0 ||
+            hasBlockingSyntaxErrors ||
             project.Options.NoLib ||
             project.Options.ImportHelpers ||
             graph.Modules.Count < 3 ||

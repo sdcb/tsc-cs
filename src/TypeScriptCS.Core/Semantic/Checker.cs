@@ -29931,6 +29931,13 @@ public sealed partial class Checker
             var hasBlockingSyntaxErrors = false;
             foreach (var module in context.Modules)
             {
+                // Reference-path include diagnostics are reported with the semantic phase and
+                // must not short-circuit checking of ordinary source modules.
+                if (module.IsReferencePathDiagnosticModule)
+                {
+                    continue;
+                }
+
                 if (module.Diagnostics.Diagnostics.Any(IsBlockingSyntaxDiagnostic))
                 {
                     hasBlockingSyntaxErrors = true;
