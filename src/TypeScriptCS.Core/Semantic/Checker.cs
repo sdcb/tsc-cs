@@ -16343,8 +16343,11 @@ public sealed partial class Checker
             {
                 if (IsTupleRestParameter(parameter.Type))
                 {
-                    var tupleTarget = TryGetRestTupleElementType(parameter.Type, i - restParameterIndex);
-                    if (tupleTarget is null)
+                    if (!TryGetDecoratorTupleArgumentType(
+                            parameter.Type,
+                            i - restParameterIndex,
+                            argumentTypes.Count - restParameterIndex,
+                            out var tupleTarget))
                     {
                         return false;
                     }
@@ -21326,6 +21329,69 @@ public sealed partial class Checker
         return elementType;
     }
 
+    private static bool TryGetDecoratorTupleArgumentType(
+        TsType rawParameterType,
+        int argumentIndex,
+        int argumentCount,
+        out TsType targetType)
+    {
+        var parameterType = TypeRelations.Materialize(rawParameterType);
+        if (parameterType is TypeParameterType { Constraint: { } constraint })
+        {
+            parameterType = TypeRelations.Materialize(constraint);
+        }
+
+        if (parameterType is not TupleType tuple || argumentIndex < 0)
+        {
+            targetType = null!;
+            return false;
+        }
+
+        var restIndex = FindDecoratorTupleVariableRestIndex(tuple);
+        int tupleIndex;
+        if (restIndex >= 0)
+        {
+            var suffixCount = tuple.ElementTypes.Count - restIndex - 1;
+            if (argumentCount < restIndex + suffixCount)
+            {
+                targetType = null!;
+                return false;
+            }
+
+            if (argumentIndex < restIndex)
+            {
+                tupleIndex = argumentIndex;
+            }
+            else if (argumentIndex >= argumentCount - suffixCount)
+            {
+                tupleIndex = tuple.ElementTypes.Count - (argumentCount - argumentIndex);
+            }
+            else
+            {
+                tupleIndex = restIndex;
+            }
+        }
+        else
+        {
+            tupleIndex = argumentIndex;
+        }
+
+        if (tupleIndex < 0 || tupleIndex >= tuple.ElementTypes.Count)
+        {
+            targetType = null!;
+            return false;
+        }
+
+        var elementType = tuple.ElementTypes[tupleIndex];
+        if (tupleIndex == restIndex && TypeRelations.Materialize(elementType) is ArrayType restArray)
+        {
+            elementType = restArray.ElementType;
+        }
+
+        targetType = TypeRelations.Materialize(elementType);
+        return true;
+    }
+
     // Provenance: pinned typescript-go internal/checker/relater.go getMinArgumentCountEx.
     // Trailing required parameters whose type includes void may be omitted at call sites.
     private static int GetMinimumArgumentCount(IReadOnlyList<ParameterType> parameters)
@@ -21373,28 +21439,32 @@ public sealed partial class Checker
         var prefixCount = parameters.Count - 1;
         var prefix = parameters.Take(prefixCount).ToArray();
         var minimum = GetMinimumArgumentCount(prefix);
-        var tupleRequiredCount = 0;
+        var variableRestIndex = FindDecoratorTupleVariableRestIndex(tuple);
+        var firstNonRequiredIndex = -1;
         var unbounded = false;
         for (var i = 0; i < tuple.ElementTypes.Count; i++)
         {
             var isRestElement = tuple.IsRestElement(i);
-            var isUnboundedRest = isRestElement && TypeRelations.Materialize(tuple.ElementTypes[i]) is ArrayType;
+            var isVariableRest = isRestElement || i == variableRestIndex;
+            var isUnboundedRest = isVariableRest && TypeRelations.Materialize(tuple.ElementTypes[i]) is ArrayType;
             if (isUnboundedRest)
             {
                 unbounded = true;
             }
 
-            if (isRestElement)
+            if (isVariableRest || tuple.IsOptionalElement(i))
             {
-                continue;
-            }
+                if (firstNonRequiredIndex < 0)
+                {
+                    firstNonRequiredIndex = i;
+                }
 
-            if (!tuple.IsOptionalElement(i))
-            {
-                tupleRequiredCount = i + 1;
+                continue;
             }
         }
 
+        var fixedLength = tuple.ElementTypes.Count - (variableRestIndex >= 0 ? 1 : 0);
+        var tupleRequiredCount = firstNonRequiredIndex >= 0 ? firstNonRequiredIndex : fixedLength;
         minimum = Math.Max(minimum, prefixCount + tupleRequiredCount);
         var maximum = unbounded ? int.MaxValue : prefixCount + tuple.ElementTypes.Count;
         return new ParameterArityRange(minimum, maximum, unbounded);
@@ -29075,13 +29145,20 @@ public sealed partial class Checker
             .Where(static parameter => parameter.Name != "this")
             .ToArray();
         var length = parameters.Length;
-        if (length > 0 &&
-            parameters[^1].IsRest &&
-            TypeRelations.Materialize(parameters[^1].Type) is TupleType tuple)
+        if (length > 0 && parameters[^1].IsRest)
         {
-            var hasVariableElement = FindDecoratorTupleVariableRestIndex(tuple) >= 0;
-            var fixedLength = tuple.ElementTypes.Count - (hasVariableElement ? 1 : 0);
-            return length + fixedLength - (hasVariableElement ? 0 : 1);
+            var restType = TypeRelations.Materialize(parameters[^1].Type);
+            if (restType is TypeParameterType { Constraint: { } constraint })
+            {
+                restType = TypeRelations.Materialize(constraint);
+            }
+
+            if (restType is TupleType tuple)
+            {
+                var hasVariableElement = FindDecoratorTupleVariableRestIndex(tuple) >= 0;
+                var fixedLength = tuple.ElementTypes.Count - (hasVariableElement ? 1 : 0);
+                return length + fixedLength - (hasVariableElement ? 0 : 1);
+            }
         }
 
         return length;

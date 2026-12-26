@@ -1029,7 +1029,9 @@ public sealed partial class Checker
             FunctionType? matchedSignature = null;
             IReadOnlyDictionary<object, TsType>? matchedMapping = null;
             RelationFailure? bestFailure = null;
+            TsType? bestSourceType = null;
             TsType? bestParameterType = null;
+            var bestSpan = default(TextSpan?);
             foreach (var signature in signatures)
             {
                 if (!DecoratorAcceptsArguments(signature, runtimeArguments) ||
@@ -1057,9 +1059,24 @@ public sealed partial class Checker
                     continue;
                 }
 
+                if (bestFailure is null &&
+                    TryGetDecoratorTupleRemainderFailure(
+                        substitutedParameters,
+                        [targetType],
+                        out var remainderSource,
+                        out var remainderTarget,
+                        out var remainderFailure))
+                {
+                    bestFailure = remainderFailure;
+                    bestSourceType = remainderSource;
+                    bestParameterType = remainderTarget;
+                    bestSpan = decorator.Span;
+                    continue;
+                }
+
                 var parameter = substitutedParameters[0];
                 var parameterType = parameter.IsRest
-                    ? GetDecoratorRestParameterTypeAtPosition(substitutedParameters, parameter, 0)
+                    ? GetDecoratorRestParameterTypeAtPosition(substitutedParameters, parameter, 0, runtimeArguments)
                     : TypeRelations.Materialize(parameter.Type);
                 if (TypeRelations.TryCheckAssignable(targetType, parameterType, out var relationFailure))
                 {
@@ -1071,7 +1088,9 @@ public sealed partial class Checker
                 if (bestFailure is null)
                 {
                     bestFailure = relationFailure;
+                    bestSourceType = targetType;
                     bestParameterType = parameterType;
+                    bestSpan = null;
                 }
             }
 
@@ -1081,9 +1100,10 @@ public sealed partial class Checker
                 {
                     ReportLegacyClassDecoratorArgumentFailure(
                         decorator,
-                        targetType,
+                        bestSourceType ?? targetType,
                         bestParameterType,
-                        bestFailure);
+                        bestFailure,
+                        bestSpan);
                 }
 
                 continue;
@@ -1181,9 +1201,10 @@ public sealed partial class Checker
         DecoratorSyntax decorator,
         TsType targetType,
         TsType parameterType,
-        RelationFailure failure)
+        RelationFailure failure,
+        TextSpan? span = null)
     {
-        ReportDecoratorArgumentFailure(decorator, targetType, parameterType, failure, 1238);
+        ReportDecoratorArgumentFailure(decorator, targetType, parameterType, failure, 1238, span);
     }
 
     private void ReportDecoratorArgumentFailure(
@@ -1191,7 +1212,8 @@ public sealed partial class Checker
         TsType sourceType,
         TsType targetType,
         RelationFailure failure,
-        int diagnosticCode)
+        int diagnosticCode,
+        TextSpan? span = null)
     {
         var collapsed = CollapseLegacyDecoratorPropertySignatureFailure(failure, sourceType, targetType);
         string inner;
@@ -1210,7 +1232,7 @@ public sealed partial class Checker
 
         var message = DiagnosticMessages.Format(diagnosticCode) + "\n  " +
             inner.Replace("\n", "\n  ", StringComparison.Ordinal);
-        Report(decorator.Expression.Span, diagnosticCode, message);
+        Report(span ?? decorator.Expression.Span, diagnosticCode, message);
     }
 
     private static RelationFailure CollapseLegacyDecoratorPropertySignatureFailure(
@@ -1967,7 +1989,7 @@ public sealed partial class Checker
             }
 
             var parameterType = parameter.IsRest
-                ? GetDecoratorRestParameterTypeAtPosition(parameters, parameter, i)
+                ? GetDecoratorRestParameterTypeAtPosition(parameters, parameter, i, runtimeArguments.Count)
                 : TypeRelations.Materialize(parameter.Type);
             if (!TypeRelations.TryCheckAssignable(runtimeArguments[i], parameterType, out var relationFailure))
             {
@@ -1988,11 +2010,22 @@ public sealed partial class Checker
     private static TsType GetDecoratorRestParameterTypeAtPosition(
         IReadOnlyList<ParameterType> parameters,
         ParameterType parameter,
-        int argumentIndex)
+        int argumentIndex,
+        int argumentCount)
     {
         var runtimeParameterCount = parameters.Count(static item => item.Name != "this");
         var prefixCount = Math.Max(0, runtimeParameterCount - 1);
         var tupleIndex = argumentIndex - prefixCount;
+        if (tupleIndex >= 0 &&
+            TryGetDecoratorTupleArgumentType(
+                parameter.Type,
+                tupleIndex,
+                Math.Max(0, argumentCount - prefixCount),
+                out var mappedTupleElement))
+        {
+            return mappedTupleElement;
+        }
+
         if (TryGetRestTupleElementType(parameter.Type, tupleIndex) is { } tupleElement)
         {
             return TypeRelations.Materialize(tupleElement);
@@ -2002,6 +2035,140 @@ public sealed partial class Checker
         return materialized is ArrayType array
             ? TypeRelations.Materialize(array.ElementType)
             : materialized;
+    }
+
+    private static bool TryGetDecoratorTupleRemainderFailure(
+        IReadOnlyList<ParameterType> rawParameters,
+        IReadOnlyList<TsType> arguments,
+        out TupleType sourceTuple,
+        out TupleType targetTuple,
+        out RelationFailure failure)
+    {
+        sourceTuple = null!;
+        targetTuple = null!;
+        failure = null!;
+        var parameters = rawParameters
+            .Where(static parameter => parameter.Name != "this")
+            .ToArray();
+        if (parameters.Length == 0 || !parameters[^1].IsRest)
+        {
+            return false;
+        }
+
+        var parameterType = TypeRelations.Materialize(parameters[^1].Type);
+        if (parameterType is TypeParameterType { Constraint: { } constraint })
+        {
+            parameterType = TypeRelations.Materialize(constraint);
+        }
+
+        if (parameterType is not TupleType tuple)
+        {
+            return false;
+        }
+
+        var restIndex = FindDecoratorTupleVariableRestIndex(tuple);
+        if (restIndex < 0 || restIndex == tuple.ElementTypes.Count - 1)
+        {
+            return false;
+        }
+
+        var outerPrefixCount = parameters.Length - 1;
+        if (arguments.Count < outerPrefixCount + restIndex)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < outerPrefixCount; i++)
+        {
+            var prefixType = TypeRelations.Materialize(parameters[i].Type);
+            if (!TypeRelations.TryCheckAssignable(arguments[i], prefixType, out _))
+            {
+                return false;
+            }
+        }
+
+        for (var i = 0; i < restIndex; i++)
+        {
+            var prefixType = TypeRelations.Materialize(tuple.ElementTypes[i]);
+            if (!TypeRelations.TryCheckAssignable(arguments[outerPrefixCount + i], prefixType, out _))
+            {
+                return false;
+            }
+        }
+
+        var remainingArguments = arguments.Skip(outerPrefixCount + restIndex).ToArray();
+        var targetElements = tuple.ElementTypes.Skip(restIndex).ToArray();
+        var suffixCount = tuple.ElementTypes.Count - restIndex - 1;
+        var requiredSuffixCount = 0;
+        for (var i = restIndex + 1; i < tuple.ElementTypes.Count; i++)
+        {
+            if (!tuple.IsOptionalElement(i))
+            {
+                requiredSuffixCount++;
+            }
+        }
+
+        var targetOptional = tuple.OptionalElements is { Count: > 0 }
+            ? tuple.OptionalElements.Skip(restIndex).ToArray()
+            : null;
+        var targetDeclared = tuple.DeclaredElementTypes is { Count: > 0 }
+            ? tuple.DeclaredElementTypes.Skip(restIndex).ToArray()
+            : null;
+        var targetRest = tuple.RestElements is { Count: > 0 }
+            ? tuple.RestElements.Skip(restIndex).ToArray()
+            : new bool[targetElements.Length];
+        targetRest[0] = true;
+        sourceTuple = new TupleType(remainingArguments);
+        targetTuple = new TupleType(
+            targetElements,
+            isReadonly: tuple.IsReadonly,
+            optionalElements: targetOptional,
+            declaredElementTypes: targetDeclared,
+            restElements: targetRest);
+        if (remainingArguments.Length < requiredSuffixCount)
+        {
+            failure = new RelationFailure(
+                DiagnosticMessages.Format(2345, sourceTuple.DisplayName, targetTuple.DisplayName),
+                ["  " + DiagnosticMessages.Format(2618, remainingArguments.Length, requiredSuffixCount)],
+                2345);
+            return true;
+        }
+
+        var restElementType = TypeRelations.Materialize(tuple.ElementTypes[restIndex]);
+        if (restElementType is ArrayType restArray)
+        {
+            restElementType = TypeRelations.Materialize(restArray.ElementType);
+        }
+
+        var restAllowedCount = Math.Max(0, remainingArguments.Length - suffixCount);
+        for (var i = 0; i < remainingArguments.Length; i++)
+        {
+            var targetPosition = i < restAllowedCount
+                ? 0
+                : targetElements.Length - (remainingArguments.Length - i);
+            var targetElement = i < restAllowedCount
+                ? restElementType
+                : TypeRelations.Materialize(targetElements[targetPosition]);
+            if (TypeRelations.TryCheckAssignable(remainingArguments[i], targetElement, out var elementFailure))
+            {
+                continue;
+            }
+
+            var chain = new List<string>
+            {
+                $"  Type at position {i} in source is not compatible with type at position {targetPosition} in target.",
+                "    " + elementFailure.Message,
+            };
+            foreach (var line in elementFailure.Chain)
+            {
+                chain.Add("  " + line);
+            }
+
+            failure = new RelationFailure(elementFailure.Message, chain, elementFailure.PreferredCode);
+            return true;
+        }
+
+        return false;
     }
 
     // Provenance: pinned typescript-go internal/checker/grammarchecks.go checkGrammarDecorator.
@@ -2225,6 +2392,20 @@ public sealed partial class Checker
                 break;
             }
 
+            if (bestFailure is null &&
+                TryGetDecoratorTupleRemainderFailure(
+                    substitutedParameters,
+                    arguments,
+                    out var remainderSource,
+                    out var remainderTarget,
+                    out var remainderFailure))
+            {
+                bestFailure = remainderFailure;
+                bestSourceType = remainderSource;
+                bestTargetType = remainderTarget;
+                continue;
+            }
+
             if (bestFailure is not null)
             {
                 continue;
@@ -2239,7 +2420,7 @@ public sealed partial class Checker
                 }
 
                 var targetType = parameter.IsRest
-                    ? GetDecoratorRestParameterTypeAtPosition(substitutedParameters, parameter, argumentIndex)
+                    ? GetDecoratorRestParameterTypeAtPosition(substitutedParameters, parameter, argumentIndex, arguments.Count)
                     : TypeRelations.Materialize(parameter.Type);
                 if (!TypeRelations.TryCheckAssignable(arguments[argumentIndex], targetType, out var failure))
                 {
@@ -2256,7 +2437,7 @@ public sealed partial class Checker
                 if (parameter is not null)
                 {
                     var targetType = parameter.IsRest
-                        ? GetDecoratorRestParameterTypeAtPosition(substitutedParameters, parameter, 0)
+                        ? GetDecoratorRestParameterTypeAtPosition(substitutedParameters, parameter, 0, arguments.Count)
                         : TypeRelations.Materialize(parameter.Type);
                     bestFailure = RelationFailure.Simple(
                         DiagnosticMessages.Format(2345, arguments[0].DisplayName, targetType.DisplayName),

@@ -106,6 +106,73 @@ public sealed class DecoratorTupleRestRegressionTests
             """, experimentalDecorators: true));
     }
 
+    [Fact]
+    public void ConstrainedTupleRestDecoratorsUseEffectiveArity()
+    {
+        Assert.Empty(Compile("""
+            declare function dec<T extends [Function, any]>(...args: T): void;
+            @dec
+            class C {}
+            """));
+
+        Assert.Empty(Compile("""
+            declare function dec<T extends readonly [Function, any]>(...args: T): void;
+            @dec class C {}
+            """));
+
+        Assert.Empty(Compile("""
+            declare function dec<T extends [() => number, ClassMethodDecoratorContext<C, () => number>]>(...args: T): void;
+            class C { @dec m(): number { return 1; } }
+            """));
+
+        Assert.Empty(Compile("""
+            declare function dec<T extends [undefined, ClassFieldDecoratorContext<C, number>]>(...args: T): void;
+            class C { @dec x = 1; }
+            """));
+    }
+
+    [Fact]
+    public void TrailingRequiredElementsAfterVariableTupleRestMatchOracle()
+    {
+        var legacyPrefix = Assert.Single(Compile("""
+            declare function dec(...args: [string, ...any[], string]): void;
+            @dec class C {}
+            """, experimentalDecorators: true));
+        Assert.Equal((2, 2, 1238), (legacyPrefix.Line, legacyPrefix.Column, legacyPrefix.Code));
+        Assert.Equal(
+            "Unable to resolve signature of class decorator when called as an expression.\n" +
+            "  Argument of type 'typeof C' is not assignable to parameter of type 'string'.",
+            legacyPrefix.Message);
+
+        var legacyMissingTail = Assert.Single(Compile("""
+            declare function dec(...args: [Function, ...any[], string]): void;
+            @dec class C {}
+            """, experimentalDecorators: true));
+        Assert.Equal((2, 1, 1238), (legacyMissingTail.Line, legacyMissingTail.Column, legacyMissingTail.Code));
+        Assert.Equal(
+            "Unable to resolve signature of class decorator when called as an expression.\n" +
+            "  Argument of type '[]' is not assignable to parameter of type '[...any[], string]'.\n" +
+            "    Source has 0 element(s) but target requires 1.",
+            legacyMissingTail.Message);
+
+        var standardTail = Assert.Single(Compile("""
+            declare function dec(...args: [Function, ...any[], string]): void;
+            @dec class C {}
+            """));
+        Assert.Equal((2, 2, 1238), (standardTail.Line, standardTail.Column, standardTail.Code));
+        Assert.Equal(
+            "Unable to resolve signature of class decorator when called as an expression.\n" +
+            "  Argument of type '[ClassDecoratorContext<typeof C>]' is not assignable to parameter of type '[...any[], string]'.\n" +
+            "    Type at position 0 in source is not compatible with type at position 1 in target.\n" +
+            "      Type 'ClassDecoratorContext<typeof C>' is not assignable to type 'string'.",
+            standardTail.Message);
+
+        Assert.Empty(Compile("""
+            declare function dec(...args: [Function, ...any[]]): void;
+            @dec class C {}
+            """));
+    }
+
     private static (int Line, int Column, int Code, string Message)[] Compile(
         string source,
         bool experimentalDecorators = false) =>
