@@ -172,6 +172,108 @@ public sealed class MergedDeclarationExportSpaceRegressionTests
             """));
     }
 
+    [Fact]
+    public void AmbientExportContextSurvivesExplicitExports()
+    {
+        Assert.Empty(CompileFile("main.d.ts", """
+            declare namespace N {
+              export function f(x: number): void;
+              function f(x: any): void;
+            }
+            """));
+        Assert.Empty(CompileFile("main.d.ts", """
+            declare module "m" {
+              export class C { a: number; }
+              interface C { b: string; }
+            }
+            """));
+        Assert.Empty(Compile("""
+            export {};
+            declare global {
+              namespace N {
+                export interface I { a: number; }
+                interface I { b: string; }
+              }
+            }
+            """));
+
+        // An explicit declare modifier does not receive the container's implicit export.
+        Assert.Equal(
+            new[] { (2, 18, 2383) },
+            CompileFile("main.d.ts", """
+                export declare function f(x: number): void;
+                declare function f(x: any): void;
+                """));
+    }
+
+    [Fact]
+    public void ExportImportMakesMergedNamespaceInstantiated()
+    {
+        Assert.Equal(
+            new[] { (2, 17, 2395), (3, 11, 2395) },
+            Compile("""
+                namespace host { export const y = 1; }
+                export function f() { return host.y; }
+                namespace f { export import y = host.y; }
+                """));
+    }
+
+    [Fact]
+    public void DefaultClassMergesReportOnlyTS2652()
+    {
+        Assert.Equal(
+            new[] { (1, 22, 2652), (2, 7, 2652) },
+            Compile("""
+                export default class C { a = 1; }
+                class C { b = 2; }
+                """));
+        Assert.Equal(
+            new[] { (1, 22, 2652), (2, 14, 2652) },
+            Compile("""
+                export default class C { a = 1; }
+                export class C { b = 2; }
+                """));
+        Assert.Equal(
+            new[] { (1, 22, 2652), (2, 18, 2652), (3, 7, 2652) },
+            Compile("""
+                export default class C { a = 1; }
+                export interface C { b: string; }
+                class C { c = 3; }
+                """));
+    }
+
+    [Fact]
+    public void OverloadAgreementIsIndependentOfMergedNamespaceAndDefaultExport()
+    {
+        Assert.Equal(
+            new[] { (1, 17, 2383), (1, 17, 2395), (2, 10, 2395) },
+            Compile("""
+                export function f(x: number): void;
+                function f(x: any): void {}
+                namespace f { export interface I { x: number; } }
+                """));
+        Assert.Equal(
+            new[] { (1, 25, 2383) },
+            Compile("""
+                export default function f(x: number): void;
+                function f(x: any): void {}
+                """));
+    }
+
+    [Fact]
+    public void DeclareGlobalMixedTypeAliasesReportDuplicateAndMergedSpaceDiagnostics()
+    {
+        Assert.Equal(
+            new[] { (3, 15, 2300), (3, 15, 2395), (4, 8, 2300), (4, 8, 2395) },
+            CompileFile("main.d.ts", """
+                export {};
+                declare global {
+                  export type T = string;
+                  type T = number;
+                }
+                """));
+    }
+
     private static (int Line, int Column, int Code)[] Compile(string source) =>
         TestCompiler.CompileDiagnosticsWithPositions(
                 source,
@@ -180,4 +282,32 @@ public sealed class MergedDeclarationExportSpaceRegressionTests
                 module: "esnext")
             .Select(static diagnostic => (diagnostic.Line, diagnostic.Column, diagnostic.Code))
             .ToArray();
+
+    private static (int Line, int Column, int Code)[] CompileFile(string fileName, string source)
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "typescriptcs-tests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            File.WriteAllText(
+                Path.Combine(directory, "tsconfig.json"),
+                "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\"},\"files\":[\"" + fileName + "\"]}");
+            File.WriteAllText(Path.Combine(directory, fileName), source);
+            var result = Compiler.CompileProject(ProjectLoader.Load(directory), emit: false);
+            var file = Assert.Single(result.Files);
+            return result.Diagnostics
+                .OrderBy(static diagnostic => diagnostic.Span.Start)
+                .ThenBy(static diagnostic => diagnostic.Code)
+                .Select(diagnostic =>
+                {
+                    var position = file.Source.GetLinePosition(diagnostic.Span.Start);
+                    return (position.Line + 1, position.Character + 1, diagnostic.Code);
+                })
+                .ToArray();
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
 }

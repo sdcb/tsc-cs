@@ -1705,7 +1705,8 @@ internal sealed partial class ModuleBinder
         bool DefaultExported,
         MergedDeclarationSpace Spaces,
         bool IsFunction,
-        bool IsFunctionImplementation);
+        bool IsFunctionImplementation,
+        bool IsTypeAlias);
 
     private void CheckMergedValueExportConsistency()
     {
@@ -1725,9 +1726,14 @@ internal sealed partial class ModuleBinder
         IReadOnlySet<StatementSyntax>? implicitExportStatements,
         bool inGlobalAugmentation = false)
     {
+        // Provenance: pinned typescript-go internal/binder/binder.go setExportContextFlag and
+        // internal/checker/checker.go getEffectiveDeclarationFlags. An ambient container remains
+        // an export context when individual members carry explicit export modifiers. A member
+        // with its own declare modifier (or a direct member of a declare global block) does not
+        // gain implicit export, while nested ambient namespaces regain their own export context.
         var implicitlyExported = ambientContext &&
-                                 !SourceModule.HasTopLevelExportDeclarations(statements) &&
-                                 !HasExplicitExportModifier(statements);
+                                 !inGlobalAugmentation &&
+                                 !SourceModule.HasTopLevelExportDeclarations(statements);
         Dictionary<string, List<MergedExportDeclaration>>? groups = null;
         for (var i = 0; i < statements.Count; i++)
         {
@@ -1774,7 +1780,8 @@ internal sealed partial class ModuleBinder
                         typeAliasDeclaration.Name.Span,
                         typeAliasDeclaration.Modifiers,
                         typeAliasDeclaration,
-                        MergedDeclarationSpace.Type);
+                        MergedDeclarationSpace.Type,
+                        isTypeAlias: true);
                     break;
                 case VariableStatementSyntax variableStatement:
                     for (var declarationIndex = 0; declarationIndex < variableStatement.DeclarationList.Declarations.Count; declarationIndex++)
@@ -1821,8 +1828,7 @@ internal sealed partial class ModuleBinder
                     nestedBlock.Statements,
                     nestedAmbient,
                     implicitExportStatements: null,
-                    inGlobalAugmentation: inGlobalAugmentation ||
-                        moduleBlockDeclaration.Keyword == SyntaxKind.GlobalKeyword);
+                    inGlobalAugmentation: moduleBlockDeclaration.Keyword == SyntaxKind.GlobalKeyword);
             }
         }
 
@@ -1839,17 +1845,20 @@ internal sealed partial class ModuleBinder
             var defaultExportedSpaces = MergedDeclarationSpace.None;
             var allFunctions = true;
             var allTypeOnly = true;
+            List<MergedExportDeclaration>? functionDeclarations = null;
             MergedExportDeclaration? canonicalImplementation = null;
             for (var i = 0; i < declarations.Count; i++)
             {
                 var declaration = declarations[i];
                 allFunctions &= declaration.IsFunction;
                 allTypeOnly &= declaration.Spaces == MergedDeclarationSpace.Type;
-                if (declaration.IsFunction &&
-                    declaration.IsFunctionImplementation &&
-                    canonicalImplementation is null)
+                if (declaration.IsFunction)
                 {
-                    canonicalImplementation = declaration;
+                    (functionDeclarations ??= []).Add(declaration);
+                    if (declaration.IsFunctionImplementation && canonicalImplementation is null)
+                    {
+                        canonicalImplementation = declaration;
+                    }
                 }
 
                 if (declaration.Exported)
@@ -1867,6 +1876,47 @@ internal sealed partial class ModuleBinder
                 {
                     nonExportedSpaces |= declaration.Spaces;
                 }
+            }
+
+            // Provenance: pinned typescript-go internal/checker/checker.go
+            // checkFunctionOrConstructorSymbolWorker checks overload export agreement on the
+            // function declarations in a merged symbol independently of coalesced namespaces.
+            if (functionDeclarations is { Count: > 1 })
+            {
+                var someFunctionExported = false;
+                var allFunctionsExported = true;
+                for (var i = 0; i < functionDeclarations.Count; i++)
+                {
+                    someFunctionExported |= functionDeclarations[i].Exported;
+                    allFunctionsExported &= functionDeclarations[i].Exported;
+                }
+
+                if (someFunctionExported != allFunctionsExported)
+                {
+                    var canonicalExported = (canonicalImplementation ?? functionDeclarations[0]).Exported;
+                    for (var i = 0; i < functionDeclarations.Count; i++)
+                    {
+                        var declaration = functionDeclarations[i];
+                        if (declaration.Exported == canonicalExported ||
+                            HasDiagnosticAt(2383, declaration.Span))
+                        {
+                            continue;
+                        }
+
+                        _module.Diagnostics.ReportError(
+                            _module.Source,
+                            declaration.Span,
+                            2383,
+                            DiagnosticMessages.Format(2383));
+                    }
+                }
+            }
+
+            // Function declarations do not invoke checkExportsOnMergedDeclarations in the
+            // pinned checker; only TS2383 applies when every merged declaration is a function.
+            if (allFunctions)
+            {
+                continue;
             }
 
             var nonDefaultExportedSpaces = exportedSpaces | nonExportedSpaces;
@@ -1888,33 +1938,33 @@ internal sealed partial class ModuleBinder
                 continue;
             }
 
-            if (allFunctions &&
-                defaultExportedSpaces == MergedDeclarationSpace.None &&
-                defaultIntersection == MergedDeclarationSpace.None)
+            var typeAliasCount = 0;
+            if (inGlobalAugmentation)
             {
-                var canonicalExported = (canonicalImplementation ?? declarations[0]).Exported;
                 for (var i = 0; i < declarations.Count; i++)
                 {
-                    var declaration = declarations[i];
-                    if (declaration.Exported == canonicalExported ||
-                        HasDiagnosticAt(2383, declaration.Span))
+                    if (declarations[i].IsTypeAlias)
                     {
-                        continue;
+                        typeAliasCount++;
                     }
-
-                    _module.Diagnostics.ReportError(
-                        _module.Source,
-                        declaration.Span,
-                        2383,
-                        DiagnosticMessages.Format(2383));
                 }
-
-                continue;
             }
 
             for (var i = 0; i < declarations.Count; i++)
             {
                 var declaration = declarations[i];
+                if (inGlobalAugmentation &&
+                    declaration.IsTypeAlias &&
+                    typeAliasCount > 1 &&
+                    !HasDiagnosticAt(2300, declaration.Span))
+                {
+                    _module.Diagnostics.ReportError(
+                        _module.Source,
+                        declaration.Span,
+                        2300,
+                        DiagnosticMessages.Format(2300, pair.Key));
+                }
+
                 var defaultConflict =
                     (declaration.Spaces & defaultIntersection) != MergedDeclarationSpace.None;
                 var exportLocalConflict =
@@ -1955,31 +2005,24 @@ internal sealed partial class ModuleBinder
         return;
 
         bool IsImplicitlyExported(StatementSyntax declaration) =>
-            implicitExportStatements?.Contains(declaration) ?? implicitlyExported;
+            !HasExplicitAmbientModifier(declaration) &&
+            (implicitExportStatements?.Contains(declaration) ?? implicitlyExported);
 
-        static bool HasExplicitExportModifier(IReadOnlyList<StatementSyntax> statements)
+        static bool HasExplicitAmbientModifier(StatementSyntax statement)
         {
-            for (var i = 0; i < statements.Count; i++)
+            SyntaxModifiers modifiers = statement switch
             {
-                SyntaxModifiers modifiers = statements[i] switch
-                {
-                    FunctionDeclarationSyntax functionDeclaration => functionDeclaration.Modifiers,
-                    ClassDeclarationSyntax classDeclaration => classDeclaration.Modifiers,
-                    EnumDeclarationSyntax enumDeclaration => enumDeclaration.Modifiers,
-                    InterfaceDeclarationSyntax interfaceDeclaration => interfaceDeclaration.Modifiers,
-                    TypeAliasDeclarationSyntax typeAliasDeclaration => typeAliasDeclaration.Modifiers,
-                    VariableStatementSyntax variableStatement => variableStatement.Modifiers,
-                    ModuleDeclarationSyntax moduleDeclaration => moduleDeclaration.Modifiers,
-                    ImportEqualsDeclarationSyntax importEqualsDeclaration => importEqualsDeclaration.Modifiers,
-                    _ => SyntaxModifiers.None,
-                };
-                if (IsExported(modifiers))
-                {
-                    return true;
-                }
-            }
-
-            return false;
+                FunctionDeclarationSyntax functionDeclaration => functionDeclaration.Modifiers,
+                ClassDeclarationSyntax classDeclaration => classDeclaration.Modifiers,
+                EnumDeclarationSyntax enumDeclaration => enumDeclaration.Modifiers,
+                InterfaceDeclarationSyntax interfaceDeclaration => interfaceDeclaration.Modifiers,
+                TypeAliasDeclarationSyntax typeAliasDeclaration => typeAliasDeclaration.Modifiers,
+                VariableStatementSyntax variableStatement => variableStatement.Modifiers,
+                ModuleDeclarationSyntax moduleDeclaration => moduleDeclaration.Modifiers,
+                ImportEqualsDeclarationSyntax importEqualsDeclaration => importEqualsDeclaration.Modifiers,
+                _ => SyntaxModifiers.None,
+            };
+            return (modifiers & SyntaxModifiers.Declare) != 0;
         }
 
         void AddExportDeclaration(
@@ -1989,7 +2032,8 @@ internal sealed partial class ModuleBinder
             StatementSyntax statement,
             MergedDeclarationSpace spaces,
             bool isFunction = false,
-            bool isFunctionImplementation = false)
+            bool isFunctionImplementation = false,
+            bool isTypeAlias = false)
         {
             var exported = IsExported(modifiers) || IsImplicitlyExported(statement);
             var defaultExported = exported && IsDefaultExport(modifiers);
@@ -2006,7 +2050,8 @@ internal sealed partial class ModuleBinder
                 defaultExported,
                 spaces,
                 isFunction,
-                isFunctionImplementation));
+                isFunctionImplementation,
+                isTypeAlias));
         }
     }
 
@@ -3825,6 +3870,9 @@ internal sealed partial class ModuleBinder
 
     private static bool HasInstantiatedNamespaceMembers(ModuleBlockSyntax block)
     {
+        // Provenance: pinned typescript-go internal/ast/utilities.go
+        // getModuleInstanceStateWorker treats exported import aliases and re-export
+        // declarations as instantiated module members.
         var statements = block.Statements;
         for (var statementIndex = 0; statementIndex < statements.Count; statementIndex++)
         {
@@ -3835,6 +3883,12 @@ internal sealed partial class ModuleBinder
                 case FunctionDeclarationSyntax:
                 case ClassDeclarationSyntax:
                 case EnumDeclarationSyntax:
+                    return true;
+                case ImportEqualsDeclarationSyntax importEquals
+                    when IsExported(importEquals.Modifiers):
+                    return true;
+                case ExportDeclarationSyntax exportDeclaration
+                    when exportDeclaration.ModuleSpecifier is not null:
                     return true;
                 case ModuleDeclarationSyntax moduleDeclaration
                     when moduleDeclaration.Keyword != SyntaxKind.GlobalKeyword &&
@@ -5543,8 +5597,12 @@ internal sealed partial class ModuleBinder
                 (existingExportedType is not null && ReferenceEquals(existingExportedType, existing)) ||
                 IsExportedTypeSymbol(existing);
             var mixedVisibility = existingLocalWasExported != isExported;
-            var defaultExportConflict = mixedVisibility &&
-                (IsDefaultExportedTypeSymbol(existing) || IsDefaultExportedTypeSymbol(symbol));
+            // Provenance: pinned typescript-go internal/binder/binder.go declareModuleMember
+            // splits default-exported declarations from the local symbol; intersecting spaces
+            // are diagnosed by internal/checker/checker.go checkExportsOnMergedDeclarations
+            // rather than as a binder duplicate.
+            var defaultExportConflict =
+                IsDefaultExportedTypeSymbol(existing) || IsDefaultExportedTypeSymbol(symbol);
             if (SymbolFlagsAdapter.CanMerge(existingFlags, incomingFlags))
             {
                 if (mixedVisibility)
@@ -5604,12 +5662,15 @@ internal sealed partial class ModuleBinder
                 }
             }
 
-            var conflictCode = mixedVisibility && !defaultExportConflict
-                ? existingLocalWasExported
-                    ? 2395
-                    : NamespaceTypeConflictReporter.GetLocalExportConflictCode(existingFlags)
-                : (int?)null;
-            ReportTypeConflict(existing, symbol, span, existingFlags, incomingFlags, conflictCode);
+            if (!defaultExportConflict)
+            {
+                var conflictCode = mixedVisibility
+                    ? existingLocalWasExported
+                        ? 2395
+                        : NamespaceTypeConflictReporter.GetLocalExportConflictCode(existingFlags)
+                    : (int?)null;
+                ReportTypeConflict(existing, symbol, span, existingFlags, incomingFlags, conflictCode);
+            }
 
             // Provenance: pinned typescript-go internal/binder/binder.go declareSymbolEx retains
             // the original table symbol and leaves the conflicting declaration unregistered in
