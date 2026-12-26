@@ -7555,9 +7555,9 @@ public sealed partial class Checker
             return new ObjectType(null) { IsUnknownEmptyObject = true };
         }
 
-        return nonNullType is PrimitiveType { IsNever: true }
-            ? ErrorType.Instance
-            : nonNullType;
+        // Non-null assertions on a purely nullish/void operand have type never
+        // (the pinned checker keeps the never identity for call/property diagnostics).
+        return nonNullType;
     }
 
     private bool IsBenignUnassigned(ValueSymbol symbol)
@@ -10208,10 +10208,13 @@ public sealed partial class Checker
             // checkInExpression / hasEmptyObjectIntersection. unknown! is structurally
             // assignable to object but retains the unknownEmptyObject identity so the in
             // operator still reports TS2638.
+            var reportedType = TypeRelations.Materialize(right) is ObjectType { IsUnknownEmptyObject: true }
+                ? "{}"
+                : right.DisplayName;
             Report(
                 expression.Right.Span,
                 2638,
-                DiagnosticMessages.Format(2638, right.DisplayName));
+                DiagnosticMessages.Format(2638, reportedType));
         }
     }
 
@@ -10291,6 +10294,26 @@ public sealed partial class Checker
                 }
 
                 return false;
+            case UnionType union:
+                var unionMethods = new List<TsType>(union.Types.Count);
+                foreach (var member in union.Types)
+                {
+                    if (!TryGetSymbolHasInstanceMethodType(member, out var memberMethod, depth + 1))
+                    {
+                        return false;
+                    }
+
+                    unionMethods.Add(memberMethod);
+                }
+
+                var combinedMethod = CombineUnionHasInstanceMethods(unionMethods);
+                if (combinedMethod is null)
+                {
+                    return false;
+                }
+
+                methodType = combinedMethod;
+                return true;
             case TypeParameterType { Constraint: { } constraint }:
                 return TryGetSymbolHasInstanceMethodType(constraint, out methodType, depth + 1);
             default:
@@ -10330,90 +10353,121 @@ public sealed partial class Checker
             return;
         }
 
-        var signature = signatures.FirstOrDefault(SignatureAcceptsOneArgument) ?? signatures[0];
-        var parameters = signature.Parameters;
-        var returnType = signature.ReturnType;
-        if (signature.TypeParameters.Count > 0 && parameters.Count > 0)
+        FunctionType? matchedSignature = null;
+        IReadOnlyList<ParameterType> matchedParameters = null!;
+        IReadOnlyDictionary<object, TsType>? matchedMapping = null;
+        foreach (var candidate in signatures)
         {
-            var mapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
-            InferTypeArguments(
-                GetInferenceParameterType(parameters[0]),
-                left,
-                mapping,
-                signature.TypeParameters);
-            CompleteGenericMapping(mapping, signature.TypeParameters);
-            parameters = parameters.Select(parameter => parameter with
+            if (!HasValidArgumentCount(candidate.Parameters, 1) ||
+                !TryMatchSignature(
+                    candidate.TypeParameters,
+                    candidate.Parameters,
+                    [left],
+                    [],
+                    null,
+                    out var candidateMapping,
+                    out var candidateParameters,
+                    candidate.ReturnType) ||
+                !ArgumentsAssignable(candidateParameters, [left]))
             {
-                Type = TypeRelations.Materialize(TypeRelations.Substitute(parameter.Type, mapping)),
-            }).ToArray();
-            returnType = TypeRelations.Materialize(TypeRelations.Substitute(returnType, mapping));
+                continue;
+            }
+
+            matchedSignature = candidate;
+            matchedParameters = candidateParameters;
+            matchedMapping = candidateMapping;
+            break;
         }
 
         var leftSpan = UnwrapParentheses(expression.Left).Span;
         var rightSpan = UnwrapParentheses(expression.Right).Span;
-        if (!SignatureAcceptsOneArgument(signature))
+        FunctionType effectiveSignature;
+        IReadOnlyList<ParameterType> effectiveParameters;
+        IReadOnlyDictionary<object, TsType>? effectiveMapping;
+        if (matchedSignature is not null)
         {
-            var minArgumentCount = 0;
-            var hasRestParameter = false;
-            foreach (var parameter in signature.Parameters)
-            {
-                if (parameter.IsRest)
-                {
-                    hasRestParameter = true;
-                }
-                else if (!parameter.IsOptional)
-                {
-                    minArgumentCount++;
-                }
-            }
-
-            var expectedArgumentCount = signature.Parameters.Count == 0
-                ? 0
-                : minArgumentCount > 1
-                    ? minArgumentCount
-                    : hasRestParameter
-                        ? minArgumentCount
-                        : signature.Parameters.Count;
-            var arityMessage = DiagnosticMessages.Format(2554, expectedArgumentCount, 1);
-            Report(
-                leftSpan,
-                2860,
-                DiagnosticMessages.Format(2860) + "\n  " + arityMessage);
+            effectiveSignature = matchedSignature;
+            effectiveParameters = matchedParameters;
+            effectiveMapping = matchedMapping;
         }
         else
         {
-            var targetType = TypeRelations.Materialize(parameters[0].Type);
-            if (!TypeRelations.TryCheckAssignable(left, targetType, out var failure))
+            var arityCandidates = signatures
+                .Where(static candidate => HasValidArgumentCount(candidate.Parameters, 1))
+                .ToArray();
+            effectiveSignature = arityCandidates.Length > 0 ? arityCandidates[^1] : signatures[^1];
+            var arityValid = HasValidArgumentCount(effectiveSignature.Parameters, 1);
+            if (!TryMatchSignature(
+                    effectiveSignature.TypeParameters,
+                    effectiveSignature.Parameters,
+                    [left],
+                    [],
+                    null,
+                    out effectiveMapping,
+                    out effectiveParameters,
+                    effectiveSignature.ReturnType))
             {
-                var diagnosticTarget = GetArgumentDiagnosticTargetType(left, targetType);
-                var displayedLeft = GetFreshLiteralRelationDisplayType(left, diagnosticTarget, expression.Left);
-                var relationFailure = failure;
-                if (!ReferenceEquals(displayedLeft, left) &&
-                    !TypeRelations.TryCheckAssignable(displayedLeft, targetType, out var displayFailure))
+                effectiveMapping = null;
+                effectiveParameters = effectiveSignature.Parameters;
+            }
+
+            if (!arityValid)
+            {
+                var minArgumentCount = 0;
+                var hasRestParameter = false;
+                foreach (var parameter in effectiveSignature.Parameters)
                 {
-                    relationFailure = displayFailure;
+                    if (parameter.IsRest)
+                    {
+                        hasRestParameter = true;
+                    }
+                    else if (!parameter.IsOptional)
+                    {
+                        minArgumentCount++;
+                    }
                 }
 
-                relationFailure = GeneralizeBooleanLiteralRelationFailure(
-                    displayedLeft,
-                    diagnosticTarget,
-                    relationFailure);
-                var argumentMessage = DiagnosticMessages.Format(
-                    2345,
-                    displayedLeft.DisplayName,
-                    diagnosticTarget.DisplayName);
-                if (relationFailure.Chain.Count > 0)
-                {
-                    argumentMessage += "\n" + string.Join("\n", relationFailure.Chain);
-                }
-
+                var expectedArgumentCount = effectiveSignature.Parameters.Count == 0
+                    ? 0
+                    : minArgumentCount > 1
+                        ? minArgumentCount
+                        : hasRestParameter
+                            ? minArgumentCount
+                            : effectiveSignature.Parameters.Count;
+                var arityMessage = DiagnosticMessages.Format(2554, expectedArgumentCount, 1);
                 Report(
-                    leftSpan,
+                    expression.Left.Span,
                     2860,
-                    DiagnosticMessages.Format(2860) + "\n  " + argumentMessage);
+                    DiagnosticMessages.Format(2860) + "\n  " + arityMessage);
+            }
+            else
+            {
+                var targetType = GetHasInstanceParameterType(effectiveParameters, 0) ?? PrimitiveType.Unknown;
+                var innerMessage = FormatHasInstanceArgumentFailure(left, targetType, expression.Left);
+                if (innerMessage.Length > 0)
+                {
+                    string message;
+                    if (signatures.Count > 1)
+                    {
+                        var indented = string.Join(
+                            "\n",
+                            innerMessage.Split('\n').Select(static line => "      " + line));
+                        message = DiagnosticMessages.Format(2860) +
+                            "\n  " + DiagnosticMessages.Format(2769) +
+                            "\n    " + DiagnosticMessages.Format(2770) +
+                            "\n" + indented;
+                    }
+                    else
+                    {
+                        message = DiagnosticMessages.Format(2860) + "\n  " + innerMessage;
+                    }
+
+                    Report(leftSpan, 2860, message);
+                }
             }
         }
 
+        var returnType = SubstituteFunctionResultType(effectiveSignature.ReturnType, effectiveMapping);
         if (!TypeRelations.TryCheckAssignable(returnType, PrimitiveType.Boolean, out var returnFailure))
         {
             var message = DiagnosticMessages.Format(2861);
@@ -10426,23 +10480,162 @@ public sealed partial class Checker
         }
     }
 
-    private static bool SignatureAcceptsOneArgument(FunctionType signature)
+    private static TsType? GetHasInstanceParameterType(
+        IReadOnlyList<ParameterType> parameters,
+        int index)
     {
-        var minimum = 0;
-        var hasRest = false;
-        foreach (var parameter in signature.Parameters)
+        if (parameters.Count == 0)
         {
-            if (parameter.IsRest)
+            return null;
+        }
+
+        var restIndex = parameters.Count - 1;
+        if (index < parameters.Count && !(index == restIndex && parameters[index].IsRest))
+        {
+            return parameters[index].Type;
+        }
+
+        if (!parameters[restIndex].IsRest)
+        {
+            return null;
+        }
+
+        var restType = parameters[restIndex].Type;
+        if (IsTupleRestParameter(restType))
+        {
+            return TryGetRestTupleElementType(restType, index - restIndex);
+        }
+
+        return TypeRelations.Materialize(restType) is ArrayType array
+            ? array.ElementType
+            : restType;
+    }
+
+    private static TsType? CombineUnionHasInstanceMethods(IReadOnlyList<TsType> methods)
+    {
+        var parameterTypes = new List<TsType>();
+        var returnTypes = new List<TsType>();
+        foreach (var method in methods)
+        {
+            foreach (var signature in GetCallableSignatures(method))
             {
-                hasRest = true;
-            }
-            else if (!parameter.IsOptional)
-            {
-                minimum++;
+                var signatureParameters = signature.Parameters;
+                var signatureReturn = signature.ReturnType;
+                if (signature.TypeParameters.Count > 0)
+                {
+                    var mapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
+                    CompleteGenericMapping(mapping, signature.TypeParameters);
+                    signatureParameters = signatureParameters.Select(parameter => parameter with
+                    {
+                        Type = TypeRelations.Materialize(TypeRelations.Substitute(parameter.Type, mapping)),
+                    }).ToArray();
+                    signatureReturn = TypeRelations.Materialize(TypeRelations.Substitute(signatureReturn, mapping));
+                }
+
+                var parameterType = GetHasInstanceParameterType(signatureParameters, 0);
+                if (parameterType is null)
+                {
+                    continue;
+                }
+
+                parameterTypes.Add(parameterType);
+                returnTypes.Add(signatureReturn);
             }
         }
 
-        return minimum <= 1 && (hasRest || signature.Parameters.Count >= 1);
+        if (parameterTypes.Count == 0)
+        {
+            return null;
+        }
+
+        var combinedParameter = CombineHasInstanceParameterTypes(parameterTypes);
+        var combinedReturn = returnTypes.Count == 1
+            ? returnTypes[0]
+            : new UnionType((IEnumerable<TsType>)returnTypes);
+        return new FunctionType(
+            [new ParameterType("value", combinedParameter, false, false)],
+            combinedReturn,
+            "[Symbol.hasInstance]");
+    }
+
+    private static TsType CombineHasInstanceParameterTypes(IReadOnlyList<TsType> parameterTypes)
+    {
+        if (parameterTypes.Count == 1)
+        {
+            return parameterTypes[0];
+        }
+
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // getUnionSignatures combines parameters by intersection. Disjoint primitive
+        // domains (for example number & string from two union callables) reduce to never,
+        // so the diagnostic must not expose the unreduced synthetic intersection.
+        var includes = TypeFlags.None;
+        foreach (var parameterType in parameterTypes)
+        {
+            includes |= TypeFlagsClassifier.GetFlags(parameterType) & TypeFlags.IncludesMask;
+        }
+
+        var primitiveDomains = 0;
+        if ((includes & TypeFlags.StringLike) != TypeFlags.None)
+        {
+            primitiveDomains++;
+        }
+
+        if ((includes & TypeFlags.NumberLike) != TypeFlags.None)
+        {
+            primitiveDomains++;
+        }
+
+        if ((includes & TypeFlags.BigIntLike) != TypeFlags.None)
+        {
+            primitiveDomains++;
+        }
+
+        if ((includes & TypeFlags.BooleanLike) != TypeFlags.None)
+        {
+            primitiveDomains++;
+        }
+
+        if ((includes & TypeFlags.ESSymbolLike) != TypeFlags.None)
+        {
+            primitiveDomains++;
+        }
+
+        return primitiveDomains > 1
+            ? PrimitiveType.Never
+            : IntersectionType.CreateNormalized(parameterTypes);
+    }
+
+    private string FormatHasInstanceArgumentFailure(
+        TsType left,
+        TsType targetType,
+        ExpressionSyntax sourceExpression)
+    {
+        if (TypeRelations.TryCheckAssignable(left, targetType, out var failure))
+        {
+            return string.Empty;
+        }
+
+        var diagnosticTarget = GetArgumentDiagnosticTargetType(left, targetType);
+        var displayedLeft = GetFreshLiteralRelationDisplayType(left, diagnosticTarget, sourceExpression);
+        var relationFailure = failure;
+        if (!ReferenceEquals(displayedLeft, left) &&
+            !TypeRelations.TryCheckAssignable(displayedLeft, targetType, out var displayFailure))
+        {
+            relationFailure = displayFailure;
+        }
+
+        relationFailure = GeneralizeBooleanLiteralRelationFailure(
+            displayedLeft,
+            diagnosticTarget,
+            relationFailure);
+        var message = DiagnosticMessages.Format(2345, displayedLeft.DisplayName, diagnosticTarget.DisplayName);
+        if (relationFailure.Chain.Count > 0)
+        {
+            message += "\n" + string.Join("\n", relationFailure.Chain);
+        }
+
+        return message;
     }
 
     private static bool IsInvalidInstanceOfLeft(TsType rawType)
@@ -11900,8 +12093,8 @@ public sealed partial class Checker
     {
         var explicitTypeArguments = call.TypeArguments.Select(type => _resolver.ResolveType(type, CurrentTypeEnvironment)).ToArray();
         var optionalCallCanShortCircuit =
-            IsOptionalChainParticipant(call) && ContainsNullish(callee);
-        if (optionalCallCanShortCircuit && RemoveNullish(callee).IsNever)
+            IsOptionalChainParticipant(call) && (ContainsNullish(callee) || ContainsVoid(callee));
+        if (optionalCallCanShortCircuit)
         {
             // Provenance: pinned typescript-go internal/checker/checker.go
             // resolveCallExpression removes the optional chain's nullish members before
@@ -11909,15 +12102,23 @@ public sealed partial class Checker
             // an optional access whose declared receiver still carries a callable member;
             // recover that declared callee so argument checking still runs. A directly
             // nullish callee becomes never and still reports TS2349 Type 'never'.
-            var declaredCallee = TypeRelations.Materialize(CheckExpressionWithoutFlow(call.Expression));
-            if (!RemoveNullish(declaredCallee).IsNever && declaredCallee is not ErrorType)
+            var nonNullishCallee = RemoveNullishIncludingVoid(callee);
+            if (nonNullishCallee.IsNever)
             {
-                callee = WithResolvedDeclaredDefaults(declaredCallee, receiverType: null);
-                optionalCallCanShortCircuit = IsOptionalChainParticipant(call) && ContainsNullish(callee);
+                var declaredCallee = TypeRelations.Materialize(CheckExpressionWithoutFlow(call.Expression));
+                var declaredNonNullish = RemoveNullishIncludingVoid(declaredCallee);
+                if (!declaredNonNullish.IsNever && declaredCallee is not ErrorType)
+                {
+                    callee = WithResolvedDeclaredDefaults(declaredNonNullish, receiverType: null);
+                }
+                else
+                {
+                    callee = PrimitiveType.Never;
+                }
             }
-            else
+            else if (TypeRelations.Materialize(callee) is UnionType)
             {
-                callee = PrimitiveType.Never;
+                callee = WithResolvedDeclaredDefaults(nonNullishCallee, receiverType: null);
             }
         }
 
@@ -12007,10 +12208,13 @@ public sealed partial class Checker
         }
 
         var mismatchCode = 2345;
+        var callErrorSpan = call.IsOptional && call.Expression is ParenthesizedExpressionSyntax
+            ? call.Expression.Span
+            : GetCallErrorSpan(call.Expression);
         var invocationType = CheckInvocation(
             callee,
             call.Span,
-            GetCallErrorSpan(call.Expression),
+            callErrorSpan,
             invocationArguments,
             argumentTypes,
             explicitTypeArguments,
@@ -14602,7 +14806,9 @@ public sealed partial class Checker
         TsType rawExpectedType,
         TextSpan diagnosticSpan)
     {
-        var expectedType = RemoveUndefinedType(rawExpectedType);
+        var expectedType = IsUndefinedDefaultInitializer(initializer)
+            ? TypeRelations.Materialize(rawExpectedType)
+            : RemoveUndefinedType(rawExpectedType);
         if (expectedType is ErrorType)
         {
             _ = CheckExpression(initializer);
@@ -29889,11 +30095,14 @@ public sealed partial class Checker
         bool hasExplicitTypeAnnotation,
         bool preserveLiteral)
     {
-        var baseType = RemoveUndefinedType(rawElementType);
         if (hasExplicitTypeAnnotation)
         {
-            return baseType;
+            return IsUndefinedDefaultInitializer(initializer)
+                ? TypeRelations.Materialize(rawElementType)
+                : RemoveUndefinedType(rawElementType);
         }
+
+        var baseType = RemoveUndefinedType(rawElementType);
 
         var materializedBase = TypeRelations.Materialize(baseType);
         if (materializedBase is ErrorType || materializedBase.IsAny)
@@ -29929,6 +30138,41 @@ public sealed partial class Checker
         }
 
         return new UnionType(new List<TsType> { baseType, defaultType });
+    }
+
+    private bool IsUndefinedDefaultInitializer(ExpressionSyntax initializer)
+    {
+        var previousFlow = _flow;
+        _flow = previousFlow.Clone();
+        _diagnosticSuppressionDepth++;
+        try
+        {
+            var type = TypeRelations.Materialize(CheckExpression(initializer));
+            return ContainsUndefinedDefaultType(type);
+        }
+        finally
+        {
+            _diagnosticSuppressionDepth--;
+            _flow = previousFlow;
+        }
+    }
+
+    private static bool ContainsUndefinedDefaultType(TsType rawType, int depth = 0)
+    {
+        if (depth > 16)
+        {
+            return false;
+        }
+
+        return TypeRelations.Materialize(rawType) switch
+        {
+            PrimitiveType { IsAny: true } => true,
+            PrimitiveType { DisplayName: "undefined" or "void" } => true,
+            UnionType union => union.Types.Any(member => ContainsUndefinedDefaultType(member, depth + 1)),
+            TypeParameterType { Constraint: { } constraint } =>
+                ContainsUndefinedDefaultType(constraint, depth + 1),
+            _ => false,
+        };
     }
 
     private static ObjectType CloneObjectTypeWithLiteralOrigin(ObjectType source) =>
@@ -30051,7 +30295,7 @@ public sealed partial class Checker
         if (includeVoid && type is PrimitiveType { DisplayName: "unknown" })
         {
             // NonNullable<unknown> is `{}` rather than `unknown` with a non-null marker.
-            return new ObjectType(null, () => []);
+            return new ObjectType(null, () => []) { IsUnknownEmptyObject = true };
         }
 
         if (type is TypeParameterType parameter && parameter.Constraint is not null)

@@ -2812,6 +2812,18 @@ public sealed partial class Checker
         };
     }
 
+    private static bool ContainsVoid(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        return type switch
+        {
+            PrimitiveType { DisplayName: "void" } => true,
+            UnionType union => union.Types.Any(ContainsVoid),
+            TypeParameterType { Constraint: not null } parameter => ContainsVoid(parameter.Constraint),
+            _ => false,
+        };
+    }
+
     private void ApplyEqualityNarrowing(FlowState state, BinaryExpressionSyntax binary, bool conditionTrue)
     {
         var isEquality = binary.OperatorToken is SyntaxKind.EqualsEqualsEqualsToken or SyntaxKind.EqualsEqualsToken;

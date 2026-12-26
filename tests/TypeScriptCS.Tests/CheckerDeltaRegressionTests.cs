@@ -35,7 +35,33 @@ public sealed class CheckerDeltaRegressionTests
             if (a.length === 0) { a[0]?.(); }
             declare const args: [patternKey?: unknown];
             if (args.length === 0) { args[0]?.toString(); }
+            declare const v: (() => number) | void;
+            const optionalResult: number | undefined = v?.();
             """));
+
+        var voidUnionCall = TestCompiler.CompileDiagnosticsWithPositions("""
+            declare const f: void | undefined;
+            f?.(missing);
+            """);
+        Assert.Equal(
+            [(2, 1, 2349), (2, 5, 2304)],
+            voidUnionCall.Select(static d => (d.Line, d.Column, d.Code)).ToArray());
+        Assert.Contains("Type 'never' has no call signatures.", voidUnionCall[0].Message);
+
+        var pureNullishNonnull = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions("""
+            declare const f: null | undefined;
+            (f!)?.();
+            """));
+        Assert.Equal((2, 1, 2349), (pureNullishNonnull.Line, pureNullishNonnull.Column, pureNullishNonnull.Code));
+        Assert.Contains("Type 'never' has no call signatures.", pureNullishNonnull.Message);
+
+        var doubleParenthesized = TestCompiler.CompileDiagnosticsWithPositions("""
+            declare const f: null;
+            ((f))?.(missing);
+            """);
+        Assert.Equal(
+            [(2, 1, 2349), (2, 9, 2304)],
+            doubleParenthesized.Select(static d => (d.Line, d.Column, d.Code)).ToArray());
     }
 
     [Fact]
@@ -95,7 +121,51 @@ public sealed class CheckerDeltaRegressionTests
             ({}) instanceof o;
             const generic = { [Symbol.hasInstance]<T>(x: T): boolean { return true; } };
             ({}) instanceof generic;
+            interface Overloaded {
+              [Symbol.hasInstance](x: number): boolean;
+              [Symbol.hasInstance](x: object): boolean;
+            }
+            declare const overloaded: Overloaded;
+            ({}) instanceof overloaded;
+            interface Rest { [Symbol.hasInstance](...xs: unknown[]): boolean }
+            declare const rest: Rest;
+            ({}) instanceof rest;
+            interface Returning { [Symbol.hasInstance](x: number): number; [Symbol.hasInstance](x: object): boolean; }
+            declare const returning: Returning;
+            ({}) instanceof returning;
             """));
+
+        var mixedUnion = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions("""
+            interface A { [Symbol.hasInstance](x: number): boolean; }
+            interface B { [Symbol.hasInstance](x: string): boolean; }
+            declare const o: A | B;
+            ({}) instanceof o;
+            """));
+        Assert.Equal((4, 2, 2860), (mixedUnion.Line, mixedUnion.Column, mixedUnion.Code));
+        Assert.Contains("parameter of type 'never'", mixedUnion.Message);
+        Assert.DoesNotContain("number & string", mixedUnion.Message);
+
+        var combinedUnionReturn = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions("""
+            interface A { [Symbol.hasInstance](x: unknown): number; }
+            interface B { [Symbol.hasInstance](x: unknown): string; }
+            declare const o: A | B;
+            ({}) instanceof o;
+            """));
+        Assert.Equal((4, 17, 2861), (combinedUnionReturn.Line, combinedUnionReturn.Column, combinedUnionReturn.Code));
+        Assert.Contains("Type 'string' is not assignable to type 'boolean'.", combinedUnionReturn.Message);
+
+        var overloadNone = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions("""
+            interface O {
+              [Symbol.hasInstance](x: number): boolean;
+              [Symbol.hasInstance](x: string): boolean;
+            }
+            declare const o: O;
+            ({}) instanceof o;
+            """));
+        Assert.Equal((6, 2, 2860), (overloadNone.Line, overloadNone.Column, overloadNone.Code));
+        Assert.Contains(
+            "\n  No overload matches this call.\n    The last overload gave the following error.\n      Argument of type '{}' is not assignable to parameter of type 'string'.",
+            overloadNone.Message);
     }
 
     [Fact]
@@ -116,6 +186,29 @@ public sealed class CheckerDeltaRegressionTests
             const o = {};
             "x" in o;
             """));
+
+        var unknownUnions = TestCompiler.CompileDiagnosticsWithPositions("""
+            declare const a: unknown | null;
+            "x" in a!;
+            declare const b: unknown | undefined;
+            "x" in b!;
+            declare const c: unknown | void;
+            "x" in c!;
+            """);
+        Assert.Equal(
+            [(2, 8, 2638), (4, 8, 2638), (6, 8, 2638)],
+            unknownUnions.Select(static d => (d.Line, d.Column, d.Code)).ToArray());
+        Assert.All(unknownUnions, static d => Assert.StartsWith("Type '{}'", d.Message));
+
+        var aliasedUnknown = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions("""
+            declare const u: unknown;
+            const v = u!;
+            type V = typeof v;
+            declare const w: V;
+            "x" in w;
+            """));
+        Assert.Equal((5, 8, 2638), (aliasedUnknown.Line, aliasedUnknown.Column, aliasedUnknown.Code));
+        Assert.StartsWith("Type '{}'", aliasedUnknown.Message);
     }
 
     [Fact]
@@ -287,5 +380,26 @@ public sealed class CheckerDeltaRegressionTests
         var explicitParameter = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions(
             "function f({ x = 1 }: {}) { const a: string = x; }"));
         Assert.Equal(2339, explicitParameter.Code);
+
+        var explicitOptional = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions("""
+            const { x = undefined }: { x?: number } = {};
+            const n: number = x;
+            """));
+        Assert.Equal((2, 7, 2322), (explicitOptional.Line, explicitOptional.Column, explicitOptional.Code));
+        Assert.Contains("Type 'number | undefined' is not assignable to type 'number'.", explicitOptional.Message);
+        Assert.Contains("Type 'undefined' is not assignable to type 'number'.", explicitOptional.Message);
+
+        var explicitVoidZero = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions("""
+            const { x = void 0 }: { x?: number } = {};
+            const n: number = x;
+            """));
+        Assert.Equal((2, 7, 2322), (explicitVoidZero.Line, explicitVoidZero.Column, explicitVoidZero.Code));
+        Assert.Contains("Type 'number | undefined' is not assignable to type 'number'.", explicitVoidZero.Message);
+
+        Assert.Empty(TestCompiler.CompileDiagnosticsWithPositions("""
+            declare const d: undefined | 1;
+            const { x = d }: { x?: 1 } = {};
+            const ok: 1 | undefined = x;
+            """));
     }
 }
