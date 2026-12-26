@@ -7386,6 +7386,12 @@ public sealed class TypeResolver
             case ThisExpressionSyntax:
                 return environment.TryGetValue("this", out var thisType) ? thisType : PrimitiveType.Any;
             case PropertyAccessExpressionSyntax access:
+                if (access.Expression is ThisExpressionSyntax &&
+                    environment.TryGetValue(GetSimpleThisMemberEnvironmentKey(access.Name.Value), out var narrowedThisMember))
+                {
+                    return narrowedThisMember;
+                }
+
                 var baseType = TypeRelations.Materialize(InferSimpleReturnExpressionType(access.Expression, environment));
                 return InferSimplePropertyType(baseType, access.Name.Value);
             case PrefixUnaryExpressionSyntax prefix:
@@ -9175,6 +9181,33 @@ public sealed class TypeResolver
             conditionExpression = parenthesized.Expression;
         }
 
+        if (conditionExpression is PrefixUnaryExpressionSyntax
+            {
+                OperatorToken: SyntaxKind.ExclamationToken,
+                Operand: PropertyAccessExpressionSyntax
+                {
+                    Expression: ThisExpressionSyntax,
+                    Name: IdentifierNameSyntax memberName,
+                },
+            } &&
+            TryFindSimpleMemberAssignmentType(
+                ifStatement.ThenStatement,
+                memberName.Value,
+                environment,
+                out var memberAssigned) &&
+            !memberAssigned.IsAny)
+        {
+            var currentMember = environment.TryGetValue("this", out var thisType)
+                ? InferSimplePropertyType(TypeRelations.Materialize(thisType), memberName.Value)
+                : PrimitiveType.Any;
+            var nonNullishMember = RemoveSimpleNullish(currentMember);
+            var narrowedMember = nonNullishMember is PrimitiveType { IsNever: true }
+                ? memberAssigned
+                : CombineSimpleUnionTypes(nonNullishMember, memberAssigned);
+            environment[GetSimpleThisMemberEnvironmentKey(memberName.Value)] = narrowedMember;
+            return true;
+        }
+
         if (conditionExpression is not BinaryExpressionSyntax
             {
                 OperatorToken: SyntaxKind.EqualsEqualsEqualsToken or SyntaxKind.EqualsEqualsToken,
@@ -9211,6 +9244,68 @@ public sealed class TypeResolver
         }
 
         return true;
+    }
+
+    private static string GetSimpleThisMemberEnvironmentKey(string memberName) =>
+        "\0this\0" + memberName;
+
+    private bool TryFindSimpleMemberAssignmentType(
+        StatementSyntax statement,
+        string memberName,
+        IReadOnlyDictionary<string, TsType> environment,
+        out TsType assigned)
+    {
+        if (statement is BlockSyntax block)
+        {
+            foreach (var nested in block.Statements)
+            {
+                if (TryFindSimpleMemberAssignmentType(nested, memberName, environment, out assigned))
+                {
+                    return true;
+                }
+            }
+        }
+        else if (statement is ExpressionStatementSyntax expressionStatement)
+        {
+            return TryFindSimpleMemberAssignmentType(
+                expressionStatement.Expression,
+                memberName,
+                environment,
+                out assigned);
+        }
+
+        assigned = null!;
+        return false;
+    }
+
+    private bool TryFindSimpleMemberAssignmentType(
+        ExpressionSyntax expression,
+        string memberName,
+        IReadOnlyDictionary<string, TsType> environment,
+        out TsType assigned)
+    {
+        while (expression is ParenthesizedExpressionSyntax parenthesized)
+        {
+            expression = parenthesized.Expression;
+        }
+
+        if (expression is AssignmentExpressionSyntax
+            {
+                Left: PropertyAccessExpressionSyntax
+                {
+                    Expression: ThisExpressionSyntax,
+                    Name.Value: var assignedName,
+                },
+                OperatorToken: SyntaxKind.EqualsToken,
+            } assignment &&
+            assignedName == memberName)
+        {
+            assigned = InferSimpleReturnExpressionType(assignment.Right, environment);
+            return true;
+        }
+
+        assigned = null!;
+        return false;
     }
 
     private bool TryFindSimpleAssignmentType(

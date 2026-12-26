@@ -975,6 +975,32 @@ public sealed class AuditWave6RegressionTests
             """));
     }
 
+    [Fact]
+    public void InferredMethodReturnTypeUsesMemberGuardAssignmentNarrowing()
+    {
+        Assert.Empty(TestCompiler.CompileDiagnosticsWithPositions("""
+            class C {
+              private _document: Promise<string> | undefined;
+              getDocument() {
+                if (!this._document) {
+                  this._document = Promise.resolve("x");
+                }
+                return this._document;
+              }
+            }
+            const value: Promise<string> = new C().getDocument();
+            """));
+
+        var diagnostic = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions("""
+            class C {
+              private _document: Promise<string> | undefined;
+              getDocument() { return this._document; }
+            }
+            const value: Promise<string> = new C().getDocument();
+            """));
+        Assert.Equal(2322, diagnostic.Code);
+    }
+
     private static (
         (string File, int Line, int Column, int Code, string Message)[] Diagnostics,
         Dictionary<string, string> Emitted) CompileProject(string config, params (string Path, string Content)[] files)
