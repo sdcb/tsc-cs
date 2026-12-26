@@ -1419,6 +1419,8 @@ internal sealed partial class ModuleBinder
                 continue;
             }
 
+            scope.ExportedBindings.TryAdd(exportName, binding);
+
             if (binding.TypeSymbol is { } typeSymbol)
             {
                 scope.Types.TryAdd(exportName, typeSymbol);
@@ -3978,14 +3980,27 @@ internal sealed partial class ModuleBinder
             // Ambient external modules in declaration packages often merge with a global
             // class/namespace (`declare namespace Mocha { ... }` + `export = Mocha`).
             // Re-expose the merged global namespace's exported members on the module face.
+            foreach (var pair in globalNamespaceScope.ExportedBindings)
+            {
+                // Preserve the declaring namespace binder as the export owner so
+                // namespace-local types resolve in their declaration scope.
+                AddDirectExport(pair.Key, pair.Value);
+            }
+
             foreach (var pair in globalNamespaceScope.ExportedTypes)
             {
-                AddDirectExport(pair.Key, pair.Value, valueSymbol: null);
+                if (!DirectExports.ContainsKey(pair.Key))
+                {
+                    AddDirectExport(pair.Key, pair.Value, valueSymbol: null);
+                }
             }
 
             foreach (var pair in globalNamespaceScope.ExportedValues)
             {
-                AddDirectExport(pair.Key, typeSymbol: null, pair.Value);
+                if (!DirectExports.ContainsKey(pair.Key))
+                {
+                    AddDirectExport(pair.Key, typeSymbol: null, pair.Value);
+                }
             }
 
             return;

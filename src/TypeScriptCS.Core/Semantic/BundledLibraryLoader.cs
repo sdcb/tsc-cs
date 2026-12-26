@@ -121,6 +121,12 @@ internal sealed class BundledLibraryLoader(CompilerOptions options, IReadOnlyLis
         {
             target.ExportedValues.TryAdd(pair.Key, pair.Value);
         }
+
+        foreach (var pair in source.ExportedBindings)
+        {
+            target.ExportedBindings.TryAdd(pair.Key, pair.Value);
+        }
+
     }
 
     internal NamespaceScope? GetProgramNamespaceScope(string name)
@@ -476,6 +482,11 @@ internal sealed class BundledLibraryLoader(CompilerOptions options, IReadOnlyLis
             {
                 target.ExportedValues.TryAdd(pair.Key, pair.Value);
             }
+        }
+
+        foreach (var pair in source.ExportedBindings)
+        {
+            target.ExportedBindings.TryAdd(pair.Key, pair.Value);
         }
 
         foreach (var pair in source.NamespaceValueDeclarations)

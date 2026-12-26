@@ -43,6 +43,8 @@ internal sealed class NamespaceScope(string name)
 
     public HashSet<string> ExportedNamespaces { get; } = new(StringComparer.Ordinal);
 
+    internal Dictionary<string, ExportBinding> ExportedBindings { get; } = new(StringComparer.Ordinal);
+
     // Provenance: pinned typescript-go internal/binder/binder.go declareSymbolEx creates a
     // new symbol for a conflicting declaration and replaces the symbol table entry. Pure
     // instantiated namespace declarations stay outside Values until they merge with a value
@@ -5172,6 +5174,11 @@ public sealed class TypeResolver
                 innerScope.ExportedNamespaces.Add(name);
             }
 
+            foreach (var binding in outerScope.ExportedBindings)
+            {
+                innerScope.ExportedBindings.TryAdd(binding.Key, binding.Value);
+            }
+
             foreach (var member in outerScope.NamespaceValueDeclarations)
             {
                 innerScope.NamespaceValueDeclarations.TryAdd(member.Key, member.Value);
@@ -5255,6 +5262,12 @@ public sealed class TypeResolver
         {
             scope.ExportedValues.TryAdd(pair.Key, pair.Value);
         }
+
+        foreach (var pair in exportedScope.ExportedBindings)
+        {
+            scope.ExportedBindings.TryAdd(pair.Key, pair.Value);
+        }
+
     }
 
     private NamespaceScope ResolveNamespaceAlias(NamespaceScope scope, int depth = 0)
