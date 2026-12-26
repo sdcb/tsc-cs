@@ -12621,6 +12621,7 @@ public sealed partial class Checker
                         }
 
                         CheckClassAccessorBody(
+                            getter,
                             getter.Modifiers,
                             getter.Name,
                             getter.Span,
@@ -12684,6 +12685,7 @@ public sealed partial class Checker
                         }
 
                         CheckClassAccessorBody(
+                            setter,
                             setter.Modifiers,
                             setter.Name,
                             setter.Span,
@@ -12811,6 +12813,7 @@ public sealed partial class Checker
     }
 
     private void CheckClassAccessorBody(
+        SyntaxNode member,
         SyntaxModifiers modifiers,
         NameSyntax name,
         TextSpan span,
@@ -12841,15 +12844,23 @@ public sealed partial class Checker
         var thisType = isStatic
             ? staticThisType ??= ResolveClassStaticThisType(declaringClass, typeEnvironment)
             : instanceType;
-        CheckFunctionDeclaration(
-            function,
-            typeEnvironment,
-            contextualType,
-            thisType,
-            isMethod: true,
-            allowThisType: !isStatic,
-            allowThisTypeInBody: !isStatic,
-            isSetter: isSetter);
+        PushClassMemberCheckFrame(member);
+        try
+        {
+            CheckFunctionDeclaration(
+                function,
+                typeEnvironment,
+                contextualType,
+                thisType,
+                isMethod: true,
+                allowThisType: !isStatic,
+                allowThisTypeInBody: !isStatic,
+                isSetter: isSetter);
+        }
+        finally
+        {
+            PopClassMemberCheckFrame();
+        }
     }
 
     // Candidate's ResolveIdentifier treats uninitialized top-level named object/tuple bindings

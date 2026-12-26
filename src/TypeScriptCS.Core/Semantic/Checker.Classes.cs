@@ -3240,6 +3240,7 @@ public sealed partial class Checker
 
     private void CheckClassDeclaration(ClassDeclarationSyntax declaration, ClassSymbol? classSymbol, bool inAmbientContext)
     {
+        RegisterClassForUnusedPrivateMemberCheck(declaration, inAmbientContext);
         if (declaration.Name is null &&
             (declaration.Modifiers & SyntaxModifiers.Default) == 0)
         {
@@ -3370,15 +3371,23 @@ public sealed partial class Checker
                     method.ReturnType,
                     method.Body);
                 var isStatic = (method.Modifiers & SyntaxModifiers.Static) != 0;
-                CheckFunctionDeclaration(
-                    function,
-                    typeEnvironment,
-                    thisType: isStatic
-                        ? staticThisType ??= ResolveClassStaticThisType(declaration, typeEnvironment)
-                        : instanceType,
-                    isMethod: true,
-                    allowThisType: !isStatic,
-                    allowThisTypeInBody: !isStatic);
+                PushClassMemberCheckFrame(method);
+                try
+                {
+                    CheckFunctionDeclaration(
+                        function,
+                        typeEnvironment,
+                        thisType: isStatic
+                            ? staticThisType ??= ResolveClassStaticThisType(declaration, typeEnvironment)
+                            : instanceType,
+                        isMethod: true,
+                        allowThisType: !isStatic,
+                        allowThisTypeInBody: !isStatic);
+                }
+                finally
+                {
+                    PopClassMemberCheckFrame();
+                }
             }
 
             foreach (var constructor in declaration.Members.OfType<ConstructorDeclarationSyntax>())
@@ -3407,13 +3416,21 @@ public sealed partial class Checker
                     constructorValueType = classValue.Type;
                 }
 
-                CheckFunctionDeclaration(
-                    function,
-                    typeEnvironment,
-                    thisType: instanceType,
-                    isConstructor: true,
-                    newTargetType: constructorValueType,
-                    allowThisTypeInBody: true);
+                PushClassMemberCheckFrame(constructor);
+                try
+                {
+                    CheckFunctionDeclaration(
+                        function,
+                        typeEnvironment,
+                        thisType: instanceType,
+                        isConstructor: true,
+                        newTargetType: constructorValueType,
+                        allowThisTypeInBody: true);
+                }
+                finally
+                {
+                    PopClassMemberCheckFrame();
+                }
             }
 
             foreach (var staticProperty in declaration.Members.OfType<PropertyDeclarationSyntax>())
@@ -4573,6 +4590,8 @@ public sealed partial class Checker
             return;
         }
 
+        RegisterClassForUnusedPrivateMemberCheck(expression, inAmbientContext: false);
+
         var typeEnvironment = _resolver.CreateTypeArgumentMap(expression.TypeParameters);
         foreach (var member in expression.Members)
         {
@@ -4622,13 +4641,21 @@ public sealed partial class Checker
                     method.ReturnType,
                     method.Body);
                 var isStatic = (method.Modifiers & SyntaxModifiers.Static) != 0;
-                CheckFunctionDeclaration(
-                    function,
-                    typeEnvironment,
-                    thisType: isStatic ? classValueType : constructor.InstanceType,
-                    isMethod: true,
-                    allowThisType: !isStatic,
-                    allowThisTypeInBody: !isStatic);
+                PushClassMemberCheckFrame(method);
+                try
+                {
+                    CheckFunctionDeclaration(
+                        function,
+                        typeEnvironment,
+                        thisType: isStatic ? classValueType : constructor.InstanceType,
+                        isMethod: true,
+                        allowThisType: !isStatic,
+                        allowThisTypeInBody: !isStatic);
+                }
+                finally
+                {
+                    PopClassMemberCheckFrame();
+                }
             }
 
             foreach (var getter in expression.Members.OfType<GetAccessorDeclarationSyntax>())
@@ -4653,13 +4680,21 @@ public sealed partial class Checker
                     getter.ReturnType,
                     getter.Body);
                 var isStaticGetter = (getter.Modifiers & SyntaxModifiers.Static) != 0;
-                CheckFunctionDeclaration(
-                    function,
-                    typeEnvironment,
-                    thisType: isStaticGetter ? null : constructor.InstanceType,
-                    isMethod: true,
-                    allowThisType: !isStaticGetter,
-                    allowThisTypeInBody: !isStaticGetter);
+                PushClassMemberCheckFrame(getter);
+                try
+                {
+                    CheckFunctionDeclaration(
+                        function,
+                        typeEnvironment,
+                        thisType: isStaticGetter ? null : constructor.InstanceType,
+                        isMethod: true,
+                        allowThisType: !isStaticGetter,
+                        allowThisTypeInBody: !isStaticGetter);
+                }
+                finally
+                {
+                    PopClassMemberCheckFrame();
+                }
             }
 
             foreach (var setter in expression.Members.OfType<SetAccessorDeclarationSyntax>())
@@ -4684,14 +4719,22 @@ public sealed partial class Checker
                     setter.ReturnType,
                     setter.Body);
                 var isStaticSetter = (setter.Modifiers & SyntaxModifiers.Static) != 0;
-                CheckFunctionDeclaration(
-                    function,
-                    typeEnvironment,
-                    thisType: isStaticSetter ? null : constructor.InstanceType,
-                    isMethod: true,
-                    allowThisType: !isStaticSetter,
-                    allowThisTypeInBody: !isStaticSetter,
-                    isSetter: true);
+                PushClassMemberCheckFrame(setter);
+                try
+                {
+                    CheckFunctionDeclaration(
+                        function,
+                        typeEnvironment,
+                        thisType: isStaticSetter ? null : constructor.InstanceType,
+                        isMethod: true,
+                        allowThisType: !isStaticSetter,
+                        allowThisTypeInBody: !isStaticSetter,
+                        isSetter: true);
+                }
+                finally
+                {
+                    PopClassMemberCheckFrame();
+                }
             }
 
             foreach (var memberConstructor in expression.Members.OfType<ConstructorDeclarationSyntax>())
@@ -4713,12 +4756,20 @@ public sealed partial class Checker
                     memberConstructor.Parameters,
                     memberConstructor.ReturnType,
                     memberConstructor.Body);
-                CheckFunctionDeclaration(
-                    function,
-                    typeEnvironment,
-                    thisType: constructor.InstanceType,
-                    isConstructor: true,
-                    allowThisTypeInBody: true);
+                PushClassMemberCheckFrame(memberConstructor);
+                try
+                {
+                    CheckFunctionDeclaration(
+                        function,
+                        typeEnvironment,
+                        thisType: constructor.InstanceType,
+                        isConstructor: true,
+                        allowThisTypeInBody: true);
+                }
+                finally
+                {
+                    PopClassMemberCheckFrame();
+                }
             }
 
             foreach (var staticBlock in expression.Members.OfType<ClassStaticBlockDeclarationSyntax>())
