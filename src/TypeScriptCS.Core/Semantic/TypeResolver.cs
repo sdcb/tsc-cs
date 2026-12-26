@@ -2901,6 +2901,7 @@ public sealed class TypeResolver
     private readonly HashSet<ClassDeclarationSyntax> _resolvingClasses = new(SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance);
     private readonly HashSet<ClassDeclarationSyntax> _resolvingClassArrayElementTypes = new(SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance);
     private readonly HashSet<InterfaceSymbol> _completingInterfaceDefaults = new(ReferenceEqualityComparer.Instance);
+    private readonly HashSet<TypeParameterSyntax> _reportedCircularTypeParameterDefaults = new(SyntaxIdentityComparer<TypeParameterSyntax>.Instance);
 
     private sealed class InterfaceThisMembers
     {
@@ -2911,6 +2912,8 @@ public sealed class TypeResolver
 
     [ThreadStatic]
     private static Dictionary<TypeSymbol, HashSet<TypeParameterSyntax>>? t_resolvingDeclaredConstraints;
+    [ThreadStatic]
+    private static List<(TypeResolver Owner, TypeParameterSyntax Parameter)>? t_resolvingTypeParameterDefaults;
     private readonly Dictionary<string, NamespaceScope> _namespaces = new(StringComparer.Ordinal);
     private readonly Dictionary<ModuleBlockSyntax, NamespaceScope> _namespaceBlockScopes =
         new(SyntaxIdentityComparer<ModuleBlockSyntax>.Instance);
@@ -6315,7 +6318,7 @@ public sealed class TypeResolver
                 using var constraintBoundary = new DeferredTypeParameterConstraintBoundary(parameter);
                 constraint = ResolveType(parameter.Constraint, builder);
             }
-            var defaultType = PreferLibraryTypes || parameter.Default is null ? null : ResolveType(parameter.Default, builder);
+            var defaultType = PreferLibraryTypes || parameter.Default is null ? null : ResolveTypeParameterDefault(parameter, builder);
             builder[parameter.Name.Value] = constraint is null && defaultType is null
                 ? placeholder
                 : ApplyResolvedConstraint(placeholder, constraint, defaultType);
@@ -10153,6 +10156,24 @@ public sealed class TypeResolver
                 return ErrorType.Instance;
             }
 
+            if (arguments.Count < typeParameters.Count &&
+                t_resolvingTypeParameterDefaults is { Count: > 0 } resolvingDefaults)
+            {
+                for (var i = arguments.Count; i < typeParameters.Count; i++)
+                {
+                    for (var j = 0; j < resolvingDefaults.Count; j++)
+                    {
+                        if (!ReferenceEquals(resolvingDefaults[j].Parameter, typeParameters[i]))
+                        {
+                            continue;
+                        }
+
+                        ReportCircularTypeParameterDefaultCycle(j);
+                        return ErrorType.Instance;
+                    }
+                }
+            }
+
             if (typeArgumentSyntaxes is { Count: > 0 } && arguments.Count > 0)
             {
                 CheckTypeArgumentConstraints(
@@ -11289,13 +11310,13 @@ public sealed class TypeResolver
                 }
             }
 
-            if (defaultParameter?.Default is not { } defaultSyntax)
+            if (defaultParameter?.Default is null)
             {
                 return suppliedArguments;
             }
 
             var environment = owner.CreateEnvironment(ownerParameters, completed, constraintOwner: symbol);
-            completed.Add(owner.ResolveType(defaultSyntax, environment));
+            completed.Add(owner.ResolveTypeParameterDefault(defaultParameter, environment));
         }
 
         return completed;
@@ -15126,7 +15147,7 @@ public sealed class TypeResolver
                 using var constraintBoundary = new DeferredTypeParameterConstraintBoundary(parameter);
                 constraint = ResolveType(parameter.Constraint, builder);
             }
-            var defaultType = PreferLibraryTypes || parameter.Default is null ? null : ResolveType(parameter.Default, builder);
+            var defaultType = PreferLibraryTypes || parameter.Default is null ? null : ResolveTypeParameterDefault(parameter, builder);
             builder[parameter.Name.Value] = constraint is null && defaultType is null
                 ? placeholder
                 : ApplyResolvedConstraint(placeholder, constraint, defaultType);
@@ -16091,7 +16112,7 @@ public sealed class TypeResolver
         {
             if (syntax.Default is not null)
             {
-                values[name] = ResolveType(syntax.Default, values);
+                values[name] = ResolveTypeParameterDefault(syntax, values);
             }
             else if (syntax.Constraint is not null)
             {
@@ -16156,7 +16177,7 @@ public sealed class TypeResolver
         {
             if (syntax.Default is not null)
             {
-                environment[name] = ResolveType(syntax.Default, environment);
+                environment[name] = ResolveTypeParameterDefault(syntax, environment);
             }
             else if (syntax.Constraint is not null &&
                      TryBeginConstraintResolution(constraintOwner, syntax))
@@ -16205,6 +16226,91 @@ public sealed class TypeResolver
         }
 
         return environment;
+    }
+
+    private TsType ResolveTypeParameterDefault(
+        TypeParameterSyntax parameter,
+        IReadOnlyDictionary<string, TsType> environment)
+    {
+        if (parameter.Default is null)
+        {
+            return ErrorType.Instance;
+        }
+
+        // Provenance: pinned typescript-go 89d5d5b internal/checker/checker.go
+        // getResolvedTypeParameterDefault (22121-22155) and checkTypeParameter (2611-2630).
+        // A default that recursively instantiates its own declaration is marked circular
+        // before re-entering resolution; report TS2716 at the default node and substitute
+        // errorType so stack exhaustion cannot escape from a declaration-only input.
+        var resolvingDefaults = t_resolvingTypeParameterDefaults ??= [];
+        for (var i = 0; i < resolvingDefaults.Count; i++)
+        {
+            if (ReferenceEquals(resolvingDefaults[i].Parameter, parameter))
+            {
+                ReportCircularTypeParameterDefaultCycle(i);
+                return ErrorType.Instance;
+            }
+        }
+
+        resolvingDefaults.Add((this, parameter));
+        try
+        {
+            return ResolveType(parameter.Default, environment);
+        }
+        finally
+        {
+            resolvingDefaults.RemoveAt(resolvingDefaults.Count - 1);
+            if (resolvingDefaults.Count == 0)
+            {
+                t_resolvingTypeParameterDefaults = null;
+            }
+        }
+    }
+
+    private static void ReportCircularTypeParameterDefaultCycle(int startIndex)
+    {
+        var resolvingDefaults = t_resolvingTypeParameterDefaults;
+        if (resolvingDefaults is null || startIndex < 0 || startIndex >= resolvingDefaults.Count)
+        {
+            return;
+        }
+
+        for (var i = 0; i < resolvingDefaults.Count; i++)
+        {
+            if (resolvingDefaults[i].Owner._diagnosticSuppressionDepth > 0)
+            {
+                return;
+            }
+        }
+
+        var reported = resolvingDefaults[^1];
+        if (reported.Parameter.Default is null)
+        {
+            return;
+        }
+
+        for (var i = startIndex; i < resolvingDefaults.Count - 1; i++)
+        {
+            var active = resolvingDefaults[i];
+            active.Owner._reportedCircularTypeParameterDefaults.Add(active.Parameter);
+        }
+
+        reported.Owner.ReportCircularTypeParameterDefault(reported.Parameter);
+    }
+
+    private void ReportCircularTypeParameterDefault(TypeParameterSyntax parameter)
+    {
+        if (parameter.Default is null ||
+            !_reportedCircularTypeParameterDefaults.Add(parameter))
+        {
+            return;
+        }
+
+        _diagnostics.ReportError(
+            _source,
+            parameter.Default.Span,
+            2716,
+            DiagnosticMessages.Format(2716, parameter.Name.Value));
     }
 
     private static bool TryBeginConstraintResolution(TypeSymbol? owner, TypeParameterSyntax parameter)
