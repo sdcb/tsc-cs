@@ -30093,7 +30093,7 @@ public sealed partial class Checker
         // diagnostics that Compilation reports before binding and also leaves checkable.
         diagnostic.Code is not (
             1024 or 1071 or 1172 or 1175 or 1235 or 1243 or 1244 or 1253 or 1319 or 2404 or 2483 or
-            1453 or 2688 or 2726 or 2727 or 6053);
+            1453 or 2688 or 2726 or 2727 or 6053 or 6059);
 
     private ProgramGlobalScope GetProgramGlobalScope()
     {

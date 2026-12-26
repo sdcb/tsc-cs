@@ -302,6 +302,22 @@ public sealed class RootDirImportReasonRegressionTests
             StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void LocatedRootDirDiagnosticDoesNotSuppressSemanticDiagnostics()
+    {
+        var result = Compile(
+            """{"compilerOptions":{"rootDir":"src","noEmit":true,"strict":true,"module":"esnext","moduleResolution":"bundler"},"files":["src/main.ts"]}""",
+            ("src/main.ts",
+                "export type T = import(\"../shared/dep\").T;\n" +
+                "export const bad: number = \"s\";\n" +
+                "import { missing } from \"./does-not-exist\";\nexport { missing };\n"),
+            ("shared/dep.ts", "export type T = string;\n"));
+
+        Assert.Contains(result.Diagnostics, static item => item.Code == 6059);
+        Assert.Contains(result.Diagnostics, static item => item.Code == 2322);
+        Assert.Contains(result.Diagnostics, static item => item.Code == 2307);
+    }
+
     private static void AssertConfigOrder(string message, bool reversed)
     {
         var first = message.IndexOf(reversed ? "main2.ts" : "main1.ts", StringComparison.Ordinal);
