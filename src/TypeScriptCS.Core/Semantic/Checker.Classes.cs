@@ -8526,6 +8526,29 @@ public sealed partial class Checker
         }
     }
 
+    internal void CheckDeclarationGrammarOnly()
+    {
+        var previousContext = SemanticDiagnosticContext.Push(_sourceFile.Source, _diagnostics);
+        var previousExactOptional = TypeRelations.ExactOptionalPropertyTypes;
+        var previousStrictNullChecks = TypeRelations.StrictNullChecks;
+        var previousFunctionLikePropertyResolver = TypeRelations.FunctionLikePropertyResolver;
+        TypeRelations.ExactOptionalPropertyTypes = ExactOptionalPropertyTypes;
+        TypeRelations.StrictNullChecks = StrictNullChecks;
+        TypeRelations.FunctionLikePropertyResolver = ResolveFunctionLikePropertyTypeForRelation;
+        SyncTypeRelationStrictness();
+        try
+        {
+            CheckDeclarationGrammar(_sourceFile.Statements);
+        }
+        finally
+        {
+            TypeRelations.ExactOptionalPropertyTypes = previousExactOptional;
+            TypeRelations.StrictNullChecks = previousStrictNullChecks;
+            TypeRelations.FunctionLikePropertyResolver = previousFunctionLikePropertyResolver;
+            SemanticDiagnosticContext.Restore(previousContext);
+        }
+    }
+
     private void CheckStatementsGrammar(
         IReadOnlyList<StatementSyntax> statements,
         IReadOnlyDictionary<string, TsType> environment,

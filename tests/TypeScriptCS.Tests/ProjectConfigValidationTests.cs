@@ -80,6 +80,42 @@ public sealed class ProjectConfigValidationTests
     }
 
     [Fact]
+    public void ConfigOptionErrorsPreserveDeferredGrammarDiagnostics()
+    {
+        using var project = TemporaryProject.Create(
+            """
+            {
+              "compilerOptions": {
+                "target": "es2015",
+                "module": "commonjs",
+                "experimentalDecorators": false,
+                "noTypesAndSymbols": true,
+                "noEmit": true,
+                "skipDefaultLibCheck": true
+              },
+              "files": ["index.ts"]
+            }
+            """,
+            ("index.ts", """
+                declare var dec: any;
+                export class C {
+                    @dec x: any;
+                    constructor(@dec x: any) {}
+                }
+                """));
+
+        var result = Compiler.CompileProject(ProjectLoader.Load(project.Directory), emit: false);
+
+        var diagnostics = result.Diagnostics.ToArray();
+        Assert.Equal(
+            [5023, 1206],
+            diagnostics.Select(static diagnostic => diagnostic.Code).ToArray());
+        var grammarDiagnostic = Assert.Single(diagnostics, static diagnostic => diagnostic.Code == 1206);
+        Assert.Equal("Decorators are not valid here.", grammarDiagnostic.Message);
+        Assert.EndsWith("index.ts", grammarDiagnostic.FilePath, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
     public void ReportsMissingExplicitFilesAndEmptyDiscoveredInputs()
     {
         using var missing = TemporaryProject.Create(

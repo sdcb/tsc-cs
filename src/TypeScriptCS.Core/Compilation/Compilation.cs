@@ -307,12 +307,12 @@ public sealed partial class Compiler
         foreach (var module in graph.Modules)
         {
             deferredParseGrammarDiagnostics.TryGetValue(module, out var deferredGrammarDiagnostics);
-            var checkerRunsForModule =
-                !hasOptionErrors &&
+            var grammarChecksRunForModule =
                 !(options.NoCheck || module.Syntax.IsNoCheck) &&
                 !(options.SkipLibCheck && module.IsDeclarationFile) &&
                 !hasMissingCoreGlobals &&
                 !hasBlockingSyntaxErrors;
+            var checkerRunsForModule = !hasOptionErrors && grammarChecksRunForModule;
             if (parallelModuleResults.TryGetValue(module, out var completedParallelModule))
             {
                 if (checkerRunsForModule && deferredGrammarDiagnostics is not null)
@@ -336,7 +336,7 @@ public sealed partial class Compiler
                 completedParallelModule.Diagnostics.SortAndDeduplicate();
 
                 requiresTypedPropertyDescriptor |=
-                    checkerRunsForModule && module.Checker.RequiresTypedPropertyDescriptor;
+                    checkerRunsForModule && module.Checker!.RequiresTypedPropertyDescriptor;
                 checkedModules.Add(completedParallelModule);
                 continue;
             }
@@ -345,9 +345,15 @@ public sealed partial class Compiler
             {
                 // tsgo suppresses semantic diagnostics when configuration validation fails, but
                 // still parses files and emits JavaScript for valid source files.
-                if (checkerRunsForModule && deferredGrammarDiagnostics is not null)
+                if (grammarChecksRunForModule)
                 {
-                    module.Diagnostics.AppendRange(deferredGrammarDiagnostics);
+                    var grammarChecker = module.Checker ?? new Checker(module, graph.Context, libraries);
+                    grammarChecker.CheckDeclarationGrammarOnly();
+                    if (deferredGrammarDiagnostics is not null)
+                    {
+                        module.Diagnostics.AppendRange(deferredGrammarDiagnostics);
+                    }
+
                     module.Diagnostics.RemoveSuppressedByComments(
                         module.Source,
                         module.Syntax.CommentDirectives,
@@ -381,7 +387,7 @@ public sealed partial class Compiler
                     continue;
                 }
 
-                var noCheckSemantics = module.Checker.Check();
+                var noCheckSemantics = module.Checker!.Check();
                 module.Diagnostics.ReplaceWith(parseDiagnostics[module]);
                 if (checkerRunsForModule && deferredGrammarDiagnostics is not null)
                 {
@@ -431,7 +437,7 @@ public sealed partial class Compiler
                     moduleResolver,
                     externalHelperModuleCache,
                     checkerRunsForModule ? deferredGrammarDiagnostics : null);
-                requiresTypedPropertyDescriptor |= module.Checker.RequiresTypedPropertyDescriptor;
+                requiresTypedPropertyDescriptor |= module.Checker!.RequiresTypedPropertyDescriptor;
                 checkedModules.Add(normalModule);
                 continue;
             }
