@@ -27834,6 +27834,7 @@ public sealed partial class Checker
         if (expression is PropertyAccessExpressionSyntax access)
         {
             var baseType = CheckExpression(access.Expression);
+            CheckPrivateIdentifierAccess(access, baseType);
             CheckClassMemberAccessibility(access, baseType);
             var hasExplicitProperty = TryGetPropertyMetadataForWrite(baseType, access.Name.Value, out _);
             TsType targetType;
