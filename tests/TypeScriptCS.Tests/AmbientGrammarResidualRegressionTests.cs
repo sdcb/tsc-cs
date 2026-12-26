@@ -291,6 +291,101 @@ public sealed class AmbientGrammarResidualRegressionTests
             Compile("p4.d.ts", "declare async function f(): Promise<void>;"));
     }
 
+    [Fact]
+    public void CommentTextDoesNotShadowModifierKeywordSpans()
+    {
+        Assert.Equal(
+            [(5, 3, 1040, AmbientAsync)],
+            Compile(
+                "k01.ts",
+                """
+                declare namespace N {
+                  export
+                  /* async
+                     note */
+                  async function f(): Promise<void>;
+                }
+                """));
+        Assert.Equal(
+            [(5, 3, 1038, RedundantDeclare)],
+            Compile(
+                "k02.ts",
+                """
+                declare namespace N {
+                  export
+                  /* declare
+                     note */
+                  declare function f(): void;
+                }
+                """));
+        Assert.Equal(
+            [(1, 42, 1040, AmbientAsync)],
+            Compile(
+                "k12.ts",
+                """declare namespace N { export /* async */ async function f(): Promise<void>; }"""));
+
+        Assert.Equal(
+            [(5, 3, 1040, AmbientAsync)],
+            Compile(
+                "k03.ts",
+                """
+                declare namespace N {
+                  export
+                  // @ts-ignore
+                  /* async */
+                  async function f(): Promise<void>;
+                }
+                """));
+        Assert.Empty(Compile(
+            "k07.ts",
+            """
+            declare namespace N {
+              export
+              /* async */
+              // @ts-ignore
+              async function f(): Promise<void>;
+            }
+            """));
+        Assert.Empty(Compile(
+            "k08.ts",
+            """
+            declare namespace N {
+              export
+              /* async */
+              // @ts-expect-error
+              async function f(): Promise<void>;
+            }
+            """));
+    }
+
+    [Fact]
+    public void AmbientAndOverloadGeneratorsReportTs1221AndTs1222()
+    {
+        const string ambientGenerator = "Generators are not allowed in an ambient context.";
+        const string overloadGenerator = "An overload signature cannot be declared as a generator.";
+
+        Assert.Equal(
+            [(1, 17, 1221, ambientGenerator)],
+            Compile("g01.ts", "declare function* g(): Iterable<number>;"));
+        Assert.Equal(
+            [(1, 19, 1221, ambientGenerator)],
+            Compile("g02.ts", "declare class C { *m(): Iterable<number>; }"));
+        Assert.Equal(
+            [(1, 37, 1221, ambientGenerator)],
+            Compile("g03.ts", """declare module "m" { export function* g(): Iterable<number>; }"""));
+        Assert.Equal(
+            [(1, 9, 1222, overloadGenerator)],
+            Compile("g04.ts", "function* g(): Iterable<number>;\nfunction* g() { yield 1; }"));
+        Assert.Equal(
+            [(2, 3, 1222, overloadGenerator)],
+            Compile("g05.ts", "class C {\n  *m(): Iterable<number>;\n  *m() { yield 1; }\n}"));
+        Assert.Equal(
+            [(1, 29, 1222, overloadGenerator)],
+            Compile("g06.ts", "abstract class C { abstract *m(): Iterable<number>; }"));
+
+        Assert.Empty(Compile("g07.ts", "function* g() { yield 1; }"));
+    }
+
     private static (int Line, int Column, int Code, string Message)[] Compile(
         string fileName,
         string source)

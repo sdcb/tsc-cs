@@ -8998,13 +8998,48 @@ public sealed partial class Checker
 
     private TextSpan FindKeywordSpan(TextSpan container, ReadOnlySpan<byte> keyword)
     {
-        var start = Math.Clamp(container.Start, 0, _sourceFile.Source.Length);
-        var end = Math.Clamp(container.End, start, _sourceFile.Source.Length);
-        var relative = _sourceFile.Source.Bytes[start..end].IndexOf(keyword);
-        return relative >= 0
-            ? new TextSpan(start + relative, keyword.Length)
-            : container;
+        if (keyword.IsEmpty)
+        {
+            return container;
+        }
+
+        var bytes = _sourceFile.Source.Bytes;
+        var start = Math.Clamp(container.Start, 0, bytes.Length);
+        var end = Math.Clamp(container.End, start, bytes.Length);
+        var keywordText = System.Text.Encoding.UTF8.GetString(keyword);
+        var searchStart = start;
+        while (searchStart < end)
+        {
+            var position = TypeScriptCS.Emit.SourceMap.SourceMapRanges.FindToken(
+                _sourceFile.Source,
+                searchStart,
+                end,
+                keywordText);
+            if (position < 0)
+            {
+                break;
+            }
+
+            var after = position + keyword.Length;
+            if ((position == 0 || !IsIdentifierPartByte(bytes[position - 1])) &&
+                (after >= bytes.Length || !IsIdentifierPartByte(bytes[after])))
+            {
+                return new TextSpan(position, keyword.Length);
+            }
+
+            searchStart = position + 1;
+        }
+
+        return container;
     }
+
+    private static bool IsIdentifierPartByte(byte value) =>
+        value is >= (byte)'a' and <= (byte)'z' or
+                 >= (byte)'A' and <= (byte)'Z' or
+                 >= (byte)'0' and <= (byte)'9' or
+                 (byte)'_' or
+                 (byte)'$' or
+                 >= 0x80;
 
     private void ReportAmbientAsyncDeclaration(
         SyntaxModifiers modifiers,
@@ -9471,6 +9506,12 @@ public sealed partial class Checker
             namespacePath,
             isAmbient: isAmbientFunction);
         ReportUseStrictParameterListGrammar(declaration.Parameters, declaration.Body);
+        CheckGeneratorGrammar(
+            declaration.IsGenerator,
+            declaration.Span,
+            declaration.Name.Span.Start,
+            isAmbientFunction,
+            declaration.Body is not null);
         if (declaration.ReturnType is not null)
         {
             CheckTypeGrammar(declaration.ReturnType, functionEnvironment, namespacePath, isAmbientFunction);
@@ -9652,14 +9693,14 @@ public sealed partial class Checker
         }
     }
 
-    private void ReportUseStrictParameterListGrammar(
+    private bool ReportUseStrictParameterListGrammar(
         IReadOnlyList<ParameterSyntax> parameters,
         BlockSyntax? body)
     {
         var target = (Options?.Target ?? "es2025").Trim().ToLowerInvariant();
         if (target is "es3" or "es5" or "es6" or "es2015" || body is null)
         {
-            return;
+            return false;
         }
 
         ExpressionStatementSyntax? useStrictDirective = null;
@@ -9685,7 +9726,7 @@ public sealed partial class Checker
 
         if (useStrictDirective is null)
         {
-            return;
+            return false;
         }
 
         List<ParameterSyntax>? nonSimple = null;
@@ -9701,7 +9742,7 @@ public sealed partial class Checker
 
         if (nonSimple is null)
         {
-            return;
+            return false;
         }
 
         foreach (var parameter in nonSimple)
@@ -9710,6 +9751,7 @@ public sealed partial class Checker
         }
 
         Report(useStrictDirective.Span, 1347, DiagnosticMessages.Format(1347));
+        return true;
     }
 
     private static TextSpan GetRestParameterDotDotDotSpan(ParameterSyntax parameter)
@@ -9745,6 +9787,56 @@ public sealed partial class Checker
         }
 
         return parameter.Span;
+    }
+
+    private void CheckGeneratorGrammar(
+        bool isGenerator,
+        TextSpan declarationSpan,
+        int nameStart,
+        bool isAmbient,
+        bool hasBody)
+    {
+        if (!isGenerator)
+        {
+            return;
+        }
+
+        var asteriskSpan = TryFindLastTokenSpan(declarationSpan.Start, nameStart, "*") ?? declarationSpan;
+        if (isAmbient)
+        {
+            // Provenance: pinned typescript-go internal/checker/grammarchecks.go
+            // checkGrammarForGenerator: ambient context takes precedence over missing body.
+            Report(asteriskSpan, 1221, DiagnosticMessages.Format(1221));
+        }
+        else if (!hasBody)
+        {
+            Report(asteriskSpan, 1222, DiagnosticMessages.Format(1222));
+        }
+    }
+
+    private TextSpan? TryFindLastTokenSpan(int start, int end, string token)
+    {
+        var bytesLength = _sourceFile.Source.Bytes.Length;
+        var searchStart = Math.Clamp(start, 0, bytesLength);
+        var limit = Math.Clamp(end, searchStart, bytesLength);
+        var found = -1;
+        while (searchStart < limit)
+        {
+            var position = TypeScriptCS.Emit.SourceMap.SourceMapRanges.FindToken(
+                _sourceFile.Source,
+                searchStart,
+                limit,
+                token);
+            if (position < 0)
+            {
+                break;
+            }
+
+            found = position;
+            searchStart = position + token.Length;
+        }
+
+        return found >= 0 ? new TextSpan(found, token.Length) : null;
     }
 
     private bool CheckAccessorGrammar(
@@ -9975,6 +10067,12 @@ public sealed partial class Checker
                     allowLegacyParameterDecorators: allowLegacyParameterDecorators && methodDeclaration.Body is not null,
                     isAmbient: inAmbientContext);
                 ReportUseStrictParameterListGrammar(methodDeclaration.Parameters, methodDeclaration.Body);
+                CheckGeneratorGrammar(
+                    methodDeclaration.IsGenerator,
+                    methodDeclaration.Span,
+                    methodDeclaration.Name.Span.Start,
+                    inAmbientContext,
+                    methodDeclaration.Body is not null);
                 if (methodDeclaration.ReturnType is not null)
                 {
                     CheckTypeGrammar(
@@ -10001,16 +10099,6 @@ public sealed partial class Checker
             case GetAccessorDeclarationSyntax getterDeclaration:
                 CheckDecoratorsGrammar(getterDeclaration.Decorators, environment, namespacePath);
                 CheckNameGrammar(getterDeclaration.Name, environment, namespacePath);
-                var getterGrammarFailed = CheckAccessorGrammar(
-                    getterDeclaration.Name,
-                    getterDeclaration.Parameters,
-                    getterDeclaration.ReturnType,
-                    isGetter: true);
-                if (!getterGrammarFailed)
-                {
-                    CheckComputedPropertyNameCommaGrammar(getterDeclaration.Name);
-                }
-
                 CheckParametersGrammar(
                     getterDeclaration.Parameters,
                     hasBody: getterDeclaration.Body is not null,
@@ -10018,7 +10106,19 @@ public sealed partial class Checker
                     namespacePath,
                     isAccessor: true,
                     isAmbient: inAmbientContext);
-                ReportUseStrictParameterListGrammar(getterDeclaration.Parameters, getterDeclaration.Body);
+                var getterGrammarFailed = ReportUseStrictParameterListGrammar(
+                    getterDeclaration.Parameters,
+                    getterDeclaration.Body) ||
+                    CheckAccessorGrammar(
+                        getterDeclaration.Name,
+                        getterDeclaration.Parameters,
+                        getterDeclaration.ReturnType,
+                        isGetter: true);
+                if (!getterGrammarFailed)
+                {
+                    CheckComputedPropertyNameCommaGrammar(getterDeclaration.Name);
+                }
+
                 if (getterDeclaration.ReturnType is not null)
                 {
                     CheckTypeGrammar(getterDeclaration.ReturnType, environment, namespacePath, inAmbientContext);
@@ -10046,16 +10146,6 @@ public sealed partial class Checker
             case SetAccessorDeclarationSyntax setterDeclaration:
                 CheckDecoratorsGrammar(setterDeclaration.Decorators, environment, namespacePath);
                 CheckNameGrammar(setterDeclaration.Name, environment, namespacePath);
-                var setterGrammarFailed = CheckAccessorGrammar(
-                    setterDeclaration.Name,
-                    setterDeclaration.Parameters,
-                    setterDeclaration.ReturnType,
-                    isGetter: false);
-                if (!setterGrammarFailed)
-                {
-                    CheckComputedPropertyNameCommaGrammar(setterDeclaration.Name);
-                }
-
                 CheckParametersGrammar(
                     setterDeclaration.Parameters,
                     hasBody: setterDeclaration.Body is not null,
@@ -10064,7 +10154,19 @@ public sealed partial class Checker
                     isAccessor: true,
                     allowLegacyParameterDecorators: allowLegacyParameterDecorators && setterDeclaration.Body is not null,
                     isAmbient: inAmbientContext);
-                ReportUseStrictParameterListGrammar(setterDeclaration.Parameters, setterDeclaration.Body);
+                var setterGrammarFailed = ReportUseStrictParameterListGrammar(
+                    setterDeclaration.Parameters,
+                    setterDeclaration.Body) ||
+                    CheckAccessorGrammar(
+                        setterDeclaration.Name,
+                        setterDeclaration.Parameters,
+                        setterDeclaration.ReturnType,
+                        isGetter: false);
+                if (!setterGrammarFailed)
+                {
+                    CheckComputedPropertyNameCommaGrammar(setterDeclaration.Name);
+                }
+
                 if (setterDeclaration.ReturnType is not null)
                 {
                     CheckTypeGrammar(setterDeclaration.ReturnType, environment, namespacePath, inAmbientContext);

@@ -168,6 +168,17 @@ public sealed class ClassAndArrowGrammarResidualRegressionTests
         Assert.Empty(Compile("export class C { constructor(public value: any) {} }"));
     }
 
+    [Fact]
+    public void UseStrictFailureSuppressesInvalidSetterParameterDiagnostic()
+    {
+        Assert.Equal(
+            [(1, 15, 7032), (1, 17, 1346), (1, 26, 1347)],
+            Compile("class C { set x(v = 1) { \"use strict\"; } }"));
+        Assert.Equal(
+            [(1, 15, 1052), (1, 15, 7032)],
+            Compile("class C { set x(v = 1) {} }"));
+    }
+
     private static (int Line, int Column, int Code)[] Compile(string source) =>
         TestCompiler.CompileDiagnosticsWithPositions(source, target: "esnext", module: "esnext")
             .Select(static diagnostic => (diagnostic.Line, diagnostic.Column, diagnostic.Code))
