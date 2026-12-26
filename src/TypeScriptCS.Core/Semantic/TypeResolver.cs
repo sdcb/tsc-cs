@@ -2900,8 +2900,34 @@ public sealed class TypeResolver
     private readonly HashSet<InterfaceDeclarationSyntax> _resolvingNonGenericInterfaces = new(SyntaxIdentityComparer<InterfaceDeclarationSyntax>.Instance);
     private readonly HashSet<ClassDeclarationSyntax> _resolvingClasses = new(SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance);
     private readonly HashSet<ClassDeclarationSyntax> _resolvingClassArrayElementTypes = new(SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance);
-    private readonly HashSet<InterfaceSymbol> _completingInterfaceDefaults = new(ReferenceEqualityComparer.Instance);
     private readonly HashSet<TypeParameterSyntax> _reportedCircularTypeParameterDefaults = new(SyntaxIdentityComparer<TypeParameterSyntax>.Instance);
+    private readonly Dictionary<TypeParameterSyntax, TypeParameterDefaultEntry> _resolvedTypeParameterDefaults =
+        new(SyntaxIdentityComparer<TypeParameterSyntax>.Instance);
+    private readonly Dictionary<TypeParameterSyntax, NamespaceScope> _typeParameterDeclarationScopes =
+        new(SyntaxIdentityComparer<TypeParameterSyntax>.Instance);
+    private bool _typeParameterDefaultsChecked;
+
+    [ThreadStatic]
+    private static List<(TypeResolver Owner, TypeParameterSyntax Parameter)>? t_suppressedResolvingTypeParameterDefaults;
+
+    private enum TypeParameterDefaultState
+    {
+        Resolving,
+        Resolved,
+        Circular,
+    }
+
+    private sealed class TypeParameterDefaultEntry
+    {
+        public TypeParameterDefaultState State { get; set; }
+
+        public TsType? DefaultType { get; set; }
+    }
+
+    private static readonly TypeParameterDefaultEntry NoTypeParameterDefault = new()
+    {
+        State = TypeParameterDefaultState.Resolved,
+    };
 
     private sealed class InterfaceThisMembers
     {
@@ -2912,8 +2938,6 @@ public sealed class TypeResolver
 
     [ThreadStatic]
     private static Dictionary<TypeSymbol, HashSet<TypeParameterSyntax>>? t_resolvingDeclaredConstraints;
-    [ThreadStatic]
-    private static List<(TypeResolver Owner, TypeParameterSyntax Parameter)>? t_resolvingTypeParameterDefaults;
     private readonly Dictionary<string, NamespaceScope> _namespaces = new(StringComparer.Ordinal);
     private readonly Dictionary<ModuleBlockSyntax, NamespaceScope> _namespaceBlockScopes =
         new(SyntaxIdentityComparer<ModuleBlockSyntax>.Instance);
@@ -2993,6 +3017,8 @@ public sealed class TypeResolver
 
     internal bool PreferLibraryTypes =>
         _libraries is not null && _source.FilePath.StartsWith("<bundled>/", StringComparison.Ordinal);
+
+    internal SourceFileSyntax? SourceFile { get; set; }
 
     public Func<string, ValueSymbol?>? LocalValueLookup { get; set; }
 
@@ -6001,17 +6027,21 @@ public sealed class TypeResolver
                 foreach (var (declaration, _) in interfaceSymbol.AllDeclarations)
                 {
                     _declarationNamespaces[declaration] = scope;
+                    RegisterTypeParameterDeclarationScope(scope, declaration.TypeParameters);
                 }
 
                 break;
             case TypeAliasSymbol typeAlias:
                 _declarationNamespaces[typeAlias.Declaration] = scope;
+                RegisterTypeParameterDeclarationScope(scope, typeAlias.Declaration.TypeParameters);
                 break;
             case ClassSymbol classSymbol:
                 _declarationNamespaces[classSymbol.Declaration] = scope;
+                RegisterTypeParameterDeclarationScope(scope, classSymbol.Declaration.TypeParameters);
                 foreach (var mergedInterface in classSymbol.MergedInterfaceDeclarations)
                 {
                     _declarationNamespaces[mergedInterface] = scope;
+                    RegisterTypeParameterDeclarationScope(scope, mergedInterface.TypeParameters);
                 }
 
                 break;
@@ -6022,6 +6052,16 @@ public sealed class TypeResolver
                 }
 
                 break;
+        }
+    }
+
+    private void RegisterTypeParameterDeclarationScope(
+        NamespaceScope scope,
+        IReadOnlyList<TypeParameterSyntax> parameters)
+    {
+        foreach (var parameter in parameters)
+        {
+            _typeParameterDeclarationScopes[parameter] = scope;
         }
     }
 
@@ -6308,6 +6348,7 @@ public sealed class TypeResolver
             builder[parameter.Name.Value] = placeholder;
         }
 
+        Dictionary<TypeParameterSyntax, TypeParameterDefaultEntry>? localDefaultEntries = null;
         for (var i = 0; i < parameters.Count; i++)
         {
             var parameter = parameters[i];
@@ -6318,7 +6359,24 @@ public sealed class TypeResolver
                 using var constraintBoundary = new DeferredTypeParameterConstraintBoundary(parameter);
                 constraint = ResolveType(parameter.Constraint, builder);
             }
-            var defaultType = PreferLibraryTypes || parameter.Default is null ? null : ResolveTypeParameterDefault(parameter, builder);
+
+            TsType? defaultType = null;
+            if (!PreferLibraryTypes && parameter.Default is not null)
+            {
+                if (outerEnvironment is null || outerEnvironment.Count == 0)
+                {
+                    defaultType = ResolveDeclarationTypeParameterDefault(parameter, parameters, builder);
+                }
+                else
+                {
+                    // Method and nested declaration type parameters can capture caller-bound outer
+                    // type parameters, so keep their defaults scoped to this environment.
+                    localDefaultEntries ??= new Dictionary<TypeParameterSyntax, TypeParameterDefaultEntry>(
+                        SyntaxIdentityComparer<TypeParameterSyntax>.Instance);
+                    defaultType = ResolveLocalTypeParameterDefault(parameter, builder, localDefaultEntries);
+                }
+            }
+
             builder[parameter.Name.Value] = constraint is null && defaultType is null
                 ? placeholder
                 : ApplyResolvedConstraint(placeholder, constraint, defaultType);
@@ -10156,24 +10214,6 @@ public sealed class TypeResolver
                 return ErrorType.Instance;
             }
 
-            if (arguments.Count < typeParameters.Count &&
-                t_resolvingTypeParameterDefaults is { Count: > 0 } resolvingDefaults)
-            {
-                for (var i = arguments.Count; i < typeParameters.Count; i++)
-                {
-                    for (var j = 0; j < resolvingDefaults.Count; j++)
-                    {
-                        if (!ReferenceEquals(resolvingDefaults[j].Parameter, typeParameters[i]))
-                        {
-                            continue;
-                        }
-
-                        ReportCircularTypeParameterDefaultCycle(j);
-                        return ErrorType.Instance;
-                    }
-                }
-            }
-
             if (typeArgumentSyntaxes is { Count: > 0 } && arguments.Count > 0)
             {
                 CheckTypeArgumentConstraints(
@@ -10245,6 +10285,15 @@ public sealed class TypeResolver
                 alias,
                 alias.Declaration.TypeParameters,
                 arguments);
+        }
+
+        if (arguments.Count < alias.Declaration.TypeParameters.Count)
+        {
+            // Provenance: pinned typescript-go internal/checker/checker.go
+            // getTypeAliasInstantiation (23755-23777) calls fillMissingTypeArguments before
+            // instantiating the alias body. Resolve missing defaults before the alias active
+            // instantiation guard so circular alias defaults re-enter the per-parameter slot.
+            _ = alias.Resolver.CompleteMissingTypeArguments(alias.Declaration.TypeParameters, arguments);
         }
 
         if (ShouldInstantiateRecursiveConditionalAliasForBranchDiagnostics(alias, arguments))
@@ -11315,8 +11364,21 @@ public sealed class TypeResolver
                 return suppliedArguments;
             }
 
-            var environment = owner.CreateEnvironment(ownerParameters, completed, constraintOwner: symbol);
-            completed.Add(owner.ResolveTypeParameterDefault(defaultParameter, environment));
+            var entry = owner.GetResolvedTypeParameterDefault(defaultParameter, ownerParameters);
+            if (entry.State == TypeParameterDefaultState.Circular || entry.DefaultType is null)
+            {
+                completed.Add(PrimitiveType.Unknown);
+                continue;
+            }
+
+            var slots = new TsType[ownerParameters.Count];
+            Array.Fill(slots, ErrorType.Instance);
+            for (var j = 0; j < completed.Count && j < slots.Length; j++)
+            {
+                slots[j] = completed[j];
+            }
+
+            completed.Add(InstantiateCachedTypeParameterDefault(entry.DefaultType, ownerParameters, slots));
         }
 
         return completed;
@@ -11327,54 +11389,13 @@ public sealed class TypeResolver
         IReadOnlyList<TypeParameterSyntax> parameters,
         IReadOnlyList<TsType> suppliedArguments)
     {
+        _ = symbol;
         if (suppliedArguments.Count >= parameters.Count)
         {
             return suppliedArguments;
         }
 
-        var hasDefault = false;
-        for (var i = suppliedArguments.Count; i < parameters.Count; i++)
-        {
-            if (parameters[i].Default is not null)
-            {
-                hasDefault = true;
-                break;
-            }
-        }
-
-        if (!hasDefault || !_completingInterfaceDefaults.Add(symbol))
-        {
-            return suppliedArguments;
-        }
-
-        try
-        {
-            var environment = CreateEnvironment(parameters, suppliedArguments, constraintOwner: symbol);
-            var completed = new List<TsType>(parameters.Count);
-            for (var i = 0; i < parameters.Count; i++)
-            {
-                if (i < suppliedArguments.Count)
-                {
-                    completed.Add(suppliedArguments[i]);
-                    continue;
-                }
-
-                var parameter = parameters[i];
-                if (!environment.TryGetValue(parameter.Name.Value, out var argument) ||
-                    argument is TypeParameterType { Identity: var identity } && ReferenceEquals(identity, parameter))
-                {
-                    return suppliedArguments;
-                }
-
-                completed.Add(argument);
-            }
-
-            return completed;
-        }
-        finally
-        {
-            _completingInterfaceDefaults.Remove(symbol);
-        }
+        return CompleteMissingTypeArguments(parameters, suppliedArguments);
     }
 
     internal TsType ResolveClassHeritageType(
@@ -15282,6 +15303,7 @@ public sealed class TypeResolver
             builder[parameter.Name.Value] = new TypeParameterType(parameter.Name.Value, identity: parameter);
         }
 
+        Dictionary<TypeParameterSyntax, TypeParameterDefaultEntry>? localDefaultEntries = null;
         foreach (var parameter in typeParameters)
         {
             var placeholder = (TypeParameterType)builder[parameter.Name.Value];
@@ -15291,7 +15313,13 @@ public sealed class TypeResolver
                 using var constraintBoundary = new DeferredTypeParameterConstraintBoundary(parameter);
                 constraint = ResolveType(parameter.Constraint, builder);
             }
-            var defaultType = PreferLibraryTypes || parameter.Default is null ? null : ResolveTypeParameterDefault(parameter, builder);
+            TsType? defaultType = null;
+            if (!PreferLibraryTypes && parameter.Default is not null)
+            {
+                localDefaultEntries ??= new Dictionary<TypeParameterSyntax, TypeParameterDefaultEntry>(
+                    SyntaxIdentityComparer<TypeParameterSyntax>.Instance);
+                defaultType = ResolveLocalTypeParameterDefault(parameter, builder, localDefaultEntries);
+            }
             builder[parameter.Name.Value] = constraint is null && defaultType is null
                 ? placeholder
                 : ApplyResolvedConstraint(placeholder, constraint, defaultType);
@@ -16232,31 +16260,49 @@ public sealed class TypeResolver
         }
 
         var values = new Dictionary<string, TsType>(StringComparer.Ordinal);
-        var missingParameters = new List<(string Name, TypeParameterSyntax Syntax, TypeParameterType Placeholder)>();
+        var slotValues = new TsType[parameters.Count];
+        Array.Fill(slotValues, ErrorType.Instance);
+        var missingParameters = new List<(int Index, string Name, TypeParameterSyntax Syntax, TypeParameterType Placeholder)>();
         for (var i = 0; i < parameters.Count; i++)
         {
             var parameter = parameters[i];
             if (suppliedArguments is not null && suppliedArguments.TryGetValue(parameter.Name.Value, out var supplied))
             {
                 values[parameter.Name.Value] = supplied;
+                slotValues[i] = supplied;
             }
             else if (suppliedArguments is not null && i < suppliedArguments.Count)
             {
-                values[parameter.Name.Value] = suppliedArguments.ElementAt(i).Value;
+                var suppliedValue = suppliedArguments.ElementAt(i).Value;
+                values[parameter.Name.Value] = suppliedValue;
+                slotValues[i] = suppliedValue;
             }
             else
             {
                 var placeholder = new TypeParameterType(parameter.Name.Value, identity: parameter);
                 values[parameter.Name.Value] = placeholder;
-                missingParameters.Add((parameter.Name.Value, parameter, placeholder));
+                missingParameters.Add((i, parameter.Name.Value, parameter, placeholder));
             }
         }
 
-        foreach (var (name, syntax, placeholder) in missingParameters)
+        foreach (var (index, name, syntax, placeholder) in missingParameters)
         {
             if (syntax.Default is not null)
             {
-                values[name] = ResolveTypeParameterDefault(syntax, values);
+                var entry = GetResolvedTypeParameterDefault(syntax, parameters);
+                TsType resolvedDefault;
+                if (entry.State == TypeParameterDefaultState.Circular || entry.DefaultType is null)
+                {
+                    ReportCircularTypeParameterDefault(syntax);
+                    resolvedDefault = PrimitiveType.Unknown;
+                }
+                else
+                {
+                    resolvedDefault = InstantiateCachedTypeParameterDefault(entry.DefaultType, parameters, slotValues);
+                }
+
+                slotValues[index] = resolvedDefault;
+                values[name] = resolvedDefault;
             }
             else if (syntax.Constraint is not null)
             {
@@ -16293,19 +16339,22 @@ public sealed class TypeResolver
         }
 
         var values = new Dictionary<string, TsType>(StringComparer.Ordinal);
-        var missingParameters = new List<(string Name, TypeParameterSyntax Syntax, TypeParameterType Placeholder)>();
+        var slotValues = new TsType[parameters.Count];
+        Array.Fill(slotValues, ErrorType.Instance);
+        var missingParameters = new List<(int Index, string Name, TypeParameterSyntax Syntax, TypeParameterType Placeholder)>();
         for (var i = 0; i < parameters.Count; i++)
         {
             var parameter = parameters[i];
             if (i < suppliedArguments.Count)
             {
                 values[parameter.Name.Value] = suppliedArguments[i];
+                slotValues[i] = suppliedArguments[i];
             }
             else
             {
                 var placeholder = new TypeParameterType(parameter.Name.Value, identity: parameter);
                 values[parameter.Name.Value] = placeholder;
-                missingParameters.Add((parameter.Name.Value, parameter, placeholder));
+                missingParameters.Add((i, parameter.Name.Value, parameter, placeholder));
             }
         }
 
@@ -16317,11 +16366,24 @@ public sealed class TypeResolver
         var environment = new TypeParameterEnvironment(values, declaredConstraints, parameters);
         onValuesInitialized?.Invoke(environment);
 
-        foreach (var (name, syntax, placeholder) in missingParameters)
+        foreach (var (index, name, syntax, placeholder) in missingParameters)
         {
             if (syntax.Default is not null)
             {
-                environment[name] = ResolveTypeParameterDefault(syntax, environment);
+                var entry = GetResolvedTypeParameterDefault(syntax, parameters);
+                TsType resolvedDefault;
+                if (entry.State == TypeParameterDefaultState.Circular || entry.DefaultType is null)
+                {
+                    ReportCircularTypeParameterDefault(syntax);
+                    resolvedDefault = PrimitiveType.Unknown;
+                }
+                else
+                {
+                    resolvedDefault = InstantiateCachedTypeParameterDefault(entry.DefaultType, parameters, slotValues);
+                }
+
+                slotValues[index] = resolvedDefault;
+                environment[name] = resolvedDefault;
             }
             else if (syntax.Constraint is not null &&
                      TryBeginConstraintResolution(constraintOwner, syntax))
@@ -16372,79 +16434,414 @@ public sealed class TypeResolver
         return environment;
     }
 
-    private TsType ResolveTypeParameterDefault(
+    private TsType? ResolveDeclarationTypeParameterDefault(
         TypeParameterSyntax parameter,
-        IReadOnlyDictionary<string, TsType> environment)
+        IReadOnlyList<TypeParameterSyntax> parameters,
+        IReadOnlyDictionary<string, TsType> evaluationEnvironment)
     {
         if (parameter.Default is null)
         {
-            return ErrorType.Instance;
+            return null;
         }
 
-        // Provenance: pinned typescript-go 89d5d5b internal/checker/checker.go
-        // getResolvedTypeParameterDefault (22121-22155) and checkTypeParameter (2611-2630).
-        // A default that recursively instantiates its own declaration is marked circular
-        // before re-entering resolution; report TS2716 at the default node and substitute
-        // errorType so stack exhaustion cannot escape from a declaration-only input.
-        var resolvingDefaults = t_resolvingTypeParameterDefaults ??= [];
-        for (var i = 0; i < resolvingDefaults.Count; i++)
+        if (!_resolvedTypeParameterDefaults.ContainsKey(parameter))
         {
-            if (ReferenceEquals(resolvingDefaults[i].Parameter, parameter))
+            // Provenance: pinned typescript-go 89d5d5b internal/checker/checker.go
+            // checkTypeParameter (2611-2630) checks the default type node before
+            // getResolvedTypeParameterDefault. Resolving the node first lets
+            // fillMissingTypeArguments seed the participating parameter caches in the
+            // same resolvingDefaultType -> circularConstraintType order as the pinned checker.
+            var defaultNodeType = ResolveType(parameter.Default, evaluationEnvironment);
+            return GetResolvedCacheOutcome(parameter, parameters, evaluationEnvironment, defaultNodeType);
+        }
+
+        return GetResolvedCacheOutcome(parameter, parameters, evaluationEnvironment);
+    }
+
+    private TsType? GetResolvedCacheOutcome(
+        TypeParameterSyntax parameter,
+        IReadOnlyList<TypeParameterSyntax> parameters,
+        IReadOnlyDictionary<string, TsType>? evaluationEnvironment,
+        TsType? precomputedDefaultNodeType = null)
+    {
+        var entry = GetResolvedTypeParameterDefault(parameter, parameters, evaluationEnvironment, precomputedDefaultNodeType);
+        return entry.State == TypeParameterDefaultState.Circular ? ErrorType.Instance : entry.DefaultType;
+    }
+
+    private TsType? ResolveLocalTypeParameterDefault(
+        TypeParameterSyntax parameter,
+        IReadOnlyDictionary<string, TsType> environment,
+        Dictionary<TypeParameterSyntax, TypeParameterDefaultEntry> localEntries)
+    {
+        if (parameter.Default is null)
+        {
+            return null;
+        }
+
+        if (localEntries.TryGetValue(parameter, out var existing))
+        {
+            if (existing.State == TypeParameterDefaultState.Resolving)
             {
-                ReportCircularTypeParameterDefaultCycle(i);
+                existing.State = TypeParameterDefaultState.Circular;
+                existing.DefaultType = null;
+            }
+
+            if (existing.State == TypeParameterDefaultState.Circular)
+            {
+                ReportCircularTypeParameterDefault(parameter);
                 return ErrorType.Instance;
+            }
+
+            return existing.DefaultType;
+        }
+
+        var entry = new TypeParameterDefaultEntry { State = TypeParameterDefaultState.Resolving };
+        localEntries[parameter] = entry;
+        try
+        {
+            var defaultType = ResolveType(parameter.Default, environment);
+            if (entry.State == TypeParameterDefaultState.Resolving)
+            {
+                entry.State = TypeParameterDefaultState.Resolved;
+                entry.DefaultType = defaultType;
+            }
+
+            if (entry.State == TypeParameterDefaultState.Circular)
+            {
+                ReportCircularTypeParameterDefault(parameter);
+                return ErrorType.Instance;
+            }
+
+            return entry.DefaultType;
+        }
+        catch
+        {
+            localEntries.Remove(parameter);
+            throw;
+        }
+    }
+
+    private TypeParameterDefaultEntry GetResolvedTypeParameterDefault(
+        TypeParameterSyntax parameter,
+        IReadOnlyList<TypeParameterSyntax> parameters,
+        IReadOnlyDictionary<string, TsType>? evaluationEnvironment = null,
+        TsType? precomputedDefaultNodeType = null)
+    {
+        if (parameter.Default is null)
+        {
+            return NoTypeParameterDefault;
+        }
+
+        CheckDeclarationTypeParameterDefaults();
+
+        if (_diagnosticSuppressionDepth > 0)
+        {
+            if (_resolvedTypeParameterDefaults.TryGetValue(parameter, out var suppressedCached))
+            {
+                if (suppressedCached.State != TypeParameterDefaultState.Resolving)
+                {
+                    return suppressedCached;
+                }
+
+                return new TypeParameterDefaultEntry { State = TypeParameterDefaultState.Circular };
+            }
+
+            var suppressedStack = t_suppressedResolvingTypeParameterDefaults ??= [];
+            for (var i = 0; i < suppressedStack.Count; i++)
+            {
+                if (ReferenceEquals(suppressedStack[i].Parameter, parameter))
+                {
+                    return new TypeParameterDefaultEntry { State = TypeParameterDefaultState.Circular };
+                }
+            }
+
+            suppressedStack.Add((this, parameter));
+            try
+            {
+                var suppressedEnvironment = evaluationEnvironment ?? CreateDeclarationTypeParameterEnvironment(parameters);
+                var suppressedDefault = precomputedDefaultNodeType ?? ResolveType(parameter.Default, suppressedEnvironment);
+                return new TypeParameterDefaultEntry
+                {
+                    State = TypeParameterDefaultState.Resolved,
+                    DefaultType = suppressedDefault,
+                };
+            }
+            finally
+            {
+                suppressedStack.RemoveAt(suppressedStack.Count - 1);
+                if (suppressedStack.Count == 0)
+                {
+                    t_suppressedResolvingTypeParameterDefaults = null;
+                }
             }
         }
 
-        resolvingDefaults.Add((this, parameter));
+        if (_resolvedTypeParameterDefaults.TryGetValue(parameter, out var existing))
+        {
+            if (existing.State == TypeParameterDefaultState.Resolving)
+            {
+                existing.State = TypeParameterDefaultState.Circular;
+                existing.DefaultType = null;
+            }
+
+            if (existing.State == TypeParameterDefaultState.Circular)
+            {
+                ReportCircularTypeParameterDefault(parameter);
+            }
+
+            return existing;
+        }
+
+        // Provenance: pinned typescript-go 89d5d5b internal/checker/checker.go
+        // getResolvedTypeParameterDefault (22121-22155). Each declared type parameter owns a
+        // resolvedDefaultType slot; resolvingDefaultType blocks recursion and a recursive
+        // observation settles the slot as circularConstraintType. The slot is per parameter,
+        // not tied to the last pushed resolver frame.
+        var entry = new TypeParameterDefaultEntry { State = TypeParameterDefaultState.Resolving };
+        _resolvedTypeParameterDefaults[parameter] = entry;
+        var pushedScopes = PushTypeParameterDeclarationScopes(parameters);
         try
         {
-            return ResolveType(parameter.Default, environment);
+            var environment = evaluationEnvironment ?? CreateDeclarationTypeParameterEnvironment(parameters);
+            var defaultType = precomputedDefaultNodeType ?? ResolveType(parameter.Default, environment);
+            if (entry.State == TypeParameterDefaultState.Resolving)
+            {
+                entry.State = TypeParameterDefaultState.Resolved;
+                entry.DefaultType = defaultType;
+            }
+            else if (entry.State == TypeParameterDefaultState.Circular)
+            {
+                ReportCircularTypeParameterDefault(parameter);
+            }
+
+            return entry;
+        }
+        catch
+        {
+            _resolvedTypeParameterDefaults.Remove(parameter);
+            throw;
         }
         finally
         {
-            resolvingDefaults.RemoveAt(resolvingDefaults.Count - 1);
-            if (resolvingDefaults.Count == 0)
+            PopNamespaceScopes(pushedScopes);
+        }
+    }
+
+    private IReadOnlyList<TsType> CompleteMissingTypeArguments(
+        IReadOnlyList<TypeParameterSyntax> parameters,
+        IReadOnlyList<TsType> suppliedArguments)
+    {
+        if (suppliedArguments.Count >= parameters.Count)
+        {
+            return suppliedArguments;
+        }
+
+        for (var i = suppliedArguments.Count; i < parameters.Count; i++)
+        {
+            if (parameters[i].Default is null)
             {
-                t_resolvingTypeParameterDefaults = null;
+                return suppliedArguments;
+            }
+        }
+
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // fillMissingTypeArguments (22068-22098). Missing slots start as errorType, then
+        // defaults are mapped in order so earlier supplied/defaulted arguments are visible and
+        // forward references resolve against the errorType sentinel.
+        var completed = new TsType[parameters.Count];
+        Array.Fill(completed, ErrorType.Instance);
+        for (var i = 0; i < suppliedArguments.Count; i++)
+        {
+            completed[i] = suppliedArguments[i];
+        }
+
+        for (var i = suppliedArguments.Count; i < parameters.Count; i++)
+        {
+            var entry = GetResolvedTypeParameterDefault(parameters[i], parameters);
+            if (entry.State == TypeParameterDefaultState.Circular || entry.DefaultType is null)
+            {
+                ReportCircularTypeParameterDefault(parameters[i]);
+                completed[i] = PrimitiveType.Unknown;
+                continue;
+            }
+
+            completed[i] = InstantiateCachedTypeParameterDefault(entry.DefaultType, parameters, completed);
+        }
+
+        return completed;
+    }
+
+    private static TsType InstantiateCachedTypeParameterDefault(
+        TsType defaultType,
+        IReadOnlyList<TypeParameterSyntax> parameters,
+        IReadOnlyList<TsType> completedArguments)
+    {
+        if (parameters.Count == 0)
+        {
+            return TypeRelations.Materialize(defaultType);
+        }
+
+        var sources = new TsType[parameters.Count];
+        var targets = new TsType[parameters.Count];
+        for (var i = 0; i < parameters.Count; i++)
+        {
+            sources[i] = new TypeParameterType(parameters[i].Name.Value, identity: parameters[i]);
+            targets[i] = i < completedArguments.Count ? completedArguments[i] : ErrorType.Instance;
+        }
+
+        var mapper = TypeMapper.Create(sources, targets);
+        return TypeRelations.Materialize(TypeRelations.Substitute(defaultType, mapper));
+    }
+
+    private static IReadOnlyDictionary<string, TsType> CreateDeclarationTypeParameterEnvironment(
+        IReadOnlyList<TypeParameterSyntax> parameters)
+    {
+        var builder = ImmutableDictionary.CreateBuilder<string, TsType>();
+        foreach (var parameter in parameters)
+        {
+            builder[parameter.Name.Value] = new TypeParameterType(parameter.Name.Value, identity: parameter);
+        }
+
+        return builder.ToImmutable();
+    }
+
+    private int PushTypeParameterDeclarationScopes(IReadOnlyList<TypeParameterSyntax> parameters)
+    {
+        for (var i = 0; i < parameters.Count; i++)
+        {
+            if (!_typeParameterDeclarationScopes.TryGetValue(parameters[i], out var scope))
+            {
+                continue;
+            }
+
+            var chain = GetNamespaceLookupChain(scope);
+            for (var j = chain.Count - 1; j >= 0; j--)
+            {
+                _namespaceScopes.Push(chain[j]);
+            }
+
+            return chain.Count;
+        }
+
+        return 0;
+    }
+
+    internal void CheckDeclarationTypeParameterDefaults()
+    {
+        if (_typeParameterDefaultsChecked ||
+            _diagnosticSuppressionDepth > 0 ||
+            PreferLibraryTypes ||
+            SourceFile is null)
+        {
+            return;
+        }
+
+        _typeParameterDefaultsChecked = true;
+        CheckTypeParameterDefaultsInStatements(SourceFile.Statements, []);
+    }
+
+    private void CheckTypeParameterDefaultsInStatements(
+        IReadOnlyList<StatementSyntax> statements,
+        IReadOnlyList<string> namespacePath)
+    {
+        foreach (var statement in statements)
+        {
+            switch (statement)
+            {
+                case InterfaceDeclarationSyntax interfaceDeclaration:
+                    CheckTypeParameterDefaultsForDeclaration(interfaceDeclaration.TypeParameters);
+                    break;
+                case ClassDeclarationSyntax classDeclaration:
+                    CheckTypeParameterDefaultsForDeclaration(classDeclaration.TypeParameters);
+                    break;
+                case TypeAliasDeclarationSyntax typeAlias:
+                    CheckTypeParameterDefaultsForDeclaration(typeAlias.TypeParameters);
+                    break;
+                case ModuleDeclarationSyntax { Name: IdentifierNameSyntax namespaceName } moduleDeclaration
+                    when NamespaceDeclarationSyntaxHelpers.GetModuleBlock(moduleDeclaration) is { } namespaceBlock:
+                    var nestedPath = namespacePath.Count == 0
+                        ? new[] { namespaceName.Value }
+                        : [.. namespacePath, namespaceName.Value];
+                    var pushedScopes = PushNamespaceLookupScopes(namespaceBlock, nestedPath);
+                    try
+                    {
+                        CheckTypeParameterDefaultsInStatements(namespaceBlock.Statements, nestedPath);
+                    }
+                    finally
+                    {
+                        PopNamespaceScopes(pushedScopes);
+                    }
+
+                    break;
             }
         }
     }
 
-    private static void ReportCircularTypeParameterDefaultCycle(int startIndex)
+    private void CheckTypeParameterDefaultsForDeclaration(IReadOnlyList<TypeParameterSyntax> parameters)
     {
-        var resolvingDefaults = t_resolvingTypeParameterDefaults;
-        if (resolvingDefaults is null || startIndex < 0 || startIndex >= resolvingDefaults.Count)
+        if (parameters.Count == 0 || _diagnosticSuppressionDepth > 0)
         {
             return;
         }
 
-        for (var i = 0; i < resolvingDefaults.Count; i++)
+        var builder = ImmutableDictionary.CreateBuilder<string, TsType>();
+        foreach (var parameter in parameters)
         {
-            if (resolvingDefaults[i].Owner._diagnosticSuppressionDepth > 0)
+            builder[parameter.Name.Value] = new TypeParameterType(parameter.Name.Value, identity: parameter);
+        }
+
+        foreach (var parameter in parameters)
+        {
+            TsType? constraint = null;
+            if (parameter.Constraint is not null)
             {
-                return;
+                using var constraintBoundary = new DeferredTypeParameterConstraintBoundary(parameter);
+                constraint = ResolveType(parameter.Constraint, builder);
+                if (constraint is not null && builder[parameter.Name.Value] is TypeParameterType constrainedPlaceholder)
+                {
+                    builder[parameter.Name.Value] = ApplyResolvedConstraint(
+                        constrainedPlaceholder,
+                        constraint,
+                        defaultType: null);
+                }
+            }
+
+            if (parameter.Default is null)
+            {
+                continue;
+            }
+
+            var placeholder = (TypeParameterType)builder[parameter.Name.Value];
+            TypeParameterDefaultEntry entry;
+            if (!_resolvedTypeParameterDefaults.ContainsKey(parameter))
+            {
+                var defaultNodeType = ResolveType(parameter.Default, builder);
+                entry = GetResolvedTypeParameterDefault(parameter, parameters, builder, defaultNodeType);
+            }
+            else
+            {
+                entry = GetResolvedTypeParameterDefault(parameter, parameters, builder);
+            }
+
+            if (entry.State == TypeParameterDefaultState.Circular)
+            {
+                ReportCircularTypeParameterDefault(parameter);
+            }
+
+            var defaultType = entry.State == TypeParameterDefaultState.Circular
+                ? ErrorType.Instance
+                : entry.DefaultType;
+            if (defaultType is not null)
+            {
+                builder[parameter.Name.Value] = ApplyResolvedConstraint(placeholder, constraint, defaultType);
             }
         }
-
-        var reported = resolvingDefaults[^1];
-        if (reported.Parameter.Default is null)
-        {
-            return;
-        }
-
-        for (var i = startIndex; i < resolvingDefaults.Count - 1; i++)
-        {
-            var active = resolvingDefaults[i];
-            active.Owner._reportedCircularTypeParameterDefaults.Add(active.Parameter);
-        }
-
-        reported.Owner.ReportCircularTypeParameterDefault(reported.Parameter);
     }
 
     private void ReportCircularTypeParameterDefault(TypeParameterSyntax parameter)
     {
         if (parameter.Default is null ||
+            _diagnosticSuppressionDepth > 0 ||
             !_reportedCircularTypeParameterDefaults.Add(parameter))
         {
             return;

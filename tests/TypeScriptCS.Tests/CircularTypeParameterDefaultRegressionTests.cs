@@ -109,4 +109,129 @@ public sealed class CircularTypeParameterDefaultRegressionTests
 
         Assert.Empty(TestCompiler.CompileDiagnostics(source));
     }
+
+    [Fact]
+    public void ReportsMutualInterfaceCycleAtSecondDeclarationAfterReference()
+    {
+        const string source = """
+            interface A<T = B> { a: T }
+            interface B<U = A> { b: U }
+            type X = B;
+            """;
+
+        var diagnostics = TestCompiler.CompileDiagnosticsWithPositions(source);
+
+        Assert.Equal(
+            [(2, 17, 2716, "Type parameter 'U' has a circular default.")],
+            diagnostics);
+    }
+
+    [Theory]
+    [InlineData("interface A<T = B> { a: T }\ninterface B<U = C> { b: U }\ninterface C<V = A> { c: V }", 2, 17, "U")]
+    [InlineData("type A<T = B> = T;\ntype B<U = C> = U;\ntype C<V = A> = V;", 2, 12, "U")]
+    [InlineData("interface A<T = B> { a: T }\ninterface B<U = C> { b: U }\ninterface C<V = D> { c: V }\ninterface D<W = A> { d: W }", 2, 17, "U")]
+    [InlineData("interface C<V = A> { c: V }\ninterface B<U = C> { b: U }\ninterface A<T = B> { a: T }", 3, 17, "T")]
+    [InlineData("interface A<T = B> { a: T }\nclass B<U = A> { b!: U }", 2, 13, "U")]
+    [InlineData("class A<T = B> { a!: T }\ntype B<U = A> = U;", 2, 12, "U")]
+    public void ReportsMutualCycleAtPinnedOracleParameter(
+        string source,
+        int line,
+        int column,
+        string parameter)
+    {
+        var diagnostics = TestCompiler.CompileDiagnosticsWithPositions(source);
+
+        Assert.Equal(
+            [(line, column, 2716, $"Type parameter '{parameter}' has a circular default.")],
+            diagnostics);
+    }
+
+    [Fact]
+    public void ReportsNamespaceInterfaceCircularDefault()
+    {
+        const string source = "namespace N { export interface Box<T = N.Box> { value: T } }";
+
+        var diagnostics = TestCompiler.CompileDiagnosticsWithPositions(source);
+
+        Assert.Equal(
+            [(1, 40, 2716, "Type parameter 'T' has a circular default.")],
+            diagnostics);
+    }
+
+    [Fact]
+    public void ReportsNamespaceAliasCircularDefault()
+    {
+        const string source = "namespace N { export type Box<T = Box> = { value: T }; }";
+
+        var diagnostics = TestCompiler.CompileDiagnosticsWithPositions(source);
+
+        Assert.Equal(
+            [(1, 35, 2716, "Type parameter 'T' has a circular default.")],
+            diagnostics);
+    }
+
+    [Fact]
+    public void ReportsNestedNamespaceInterfaceCircularDefault()
+    {
+        const string source = "namespace N { export namespace M { export interface Box<T = Box> { value: T } } }";
+
+        var diagnostics = TestCompiler.CompileDiagnosticsWithPositions(source);
+
+        Assert.Equal(
+            [(1, 61, 2716, "Type parameter 'T' has a circular default.")],
+            diagnostics);
+    }
+
+    [Fact]
+    public void ReportsNonExportedNamespaceInterfaceCircularDefault()
+    {
+        const string source = "namespace N { interface Box<T = Box> { value: T } }";
+
+        var diagnostics = TestCompiler.CompileDiagnosticsWithPositions(source);
+
+        Assert.Equal(
+            [(1, 33, 2716, "Type parameter 'T' has a circular default.")],
+            diagnostics);
+    }
+
+    [Theory]
+    [InlineData("namespace N { export interface Box<T = Box> { value: T } }\ntype X = N.Box;", 40)]
+    [InlineData("namespace N { export class Box<T = Box> { value!: T } }\ntype X = N.Box;", 36)]
+    [InlineData("namespace N { export type Box<T = Box> = { value: T }; }\ntype X = N.Box;", 35)]
+    public void ReportsNamespaceCircularDefaultOnQualifiedReferenceWithoutMissingName(
+        string source,
+        int column)
+    {
+        var diagnostics = TestCompiler.CompileDiagnosticsWithPositions(source);
+
+        Assert.Equal(
+            [(1, column, 2716, "Type parameter 'T' has a circular default.")],
+            diagnostics);
+    }
+
+    [Fact]
+    public void ReportsAliasConstraintAndCircularDefault()
+    {
+        const string source = "type Box<T extends Box<string> = Box> = { value: T };";
+
+        var diagnostics = TestCompiler.CompileDiagnosticsWithPositions(source);
+
+        Assert.Equal(
+            [
+                (1, 24, 2344, "Type 'string' does not satisfy the constraint 'Box<string>'."),
+                (1, 34, 2716, "Type parameter 'T' has a circular default."),
+            ],
+            diagnostics);
+    }
+
+    [Fact]
+    public void DoesNotReportCircularDefaultWhenExplicitArgumentBreaksCycle()
+    {
+        const string source = """
+            interface A<T = B> { a: T }
+            interface B<U = A<string>> { b: U }
+            """;
+
+        Assert.Empty(TestCompiler.CompileDiagnostics(source));
+    }
 }

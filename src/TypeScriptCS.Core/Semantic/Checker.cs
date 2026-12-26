@@ -239,6 +239,7 @@ public sealed partial class Checker
         _types = new Dictionary<string, TypeSymbol>(StringComparer.Ordinal);
         _values = new Dictionary<string, ValueSymbol>(StringComparer.Ordinal);
         _resolver = new TypeResolver(sourceFile.Source, diagnostics, _types, _values, resolveValueType: null, libraries);
+        _resolver.SourceFile = sourceFile;
         _resolver.TypeQueryInstantiator = InstantiateTypeQueryTarget;
         _resolver.GlobalThisScriptValueLookup = LookupGlobalThisScriptValue;
         _resolver.LocalValueLookup = LookupLocalValue;
@@ -268,6 +269,7 @@ public sealed partial class Checker
             ResolveValueForTypeQuery,
             libraries,
             module.UmdNamespaceTargets);
+        _resolver.SourceFile = module.Syntax;
         _resolver.TypeQueryInstantiator = InstantiateTypeQueryTarget;
         _resolver.GlobalThisScriptValueLookup = LookupGlobalThisScriptValue;
         _resolver.LocalValueLookup = LookupLocalValue;
@@ -430,6 +432,7 @@ public sealed partial class Checker
             {
                 CollectSecondaryTopLevelVarDeclarations();
                 CollectFunctionExpandoDeclarations();
+                _resolver.CheckDeclarationTypeParameterDefaults();
                 ResolveTopLevelTypeAliases();
                 EnsureTopLevelBindingPatternValuesRegistered();
                 ResolveTopLevelValueTypes();
