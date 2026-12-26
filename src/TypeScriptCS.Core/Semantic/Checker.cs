@@ -12242,13 +12242,15 @@ public sealed partial class Checker
                     ? new ObjectType(null)
                     : CheckUnknownTypeWithReporter(call.Expression, callee),
                 receiverType: null),
-            contextualReturnType);
+            contextualReturnType,
+            reportedOptionalUnknownCall: isOptionalUnknownCall);
     }
 
     private TsType CheckCallWithCallee(
         CallExpressionSyntax call,
         TsType callee,
-        TsType? contextualReturnType)
+        TsType? contextualReturnType,
+        bool reportedOptionalUnknownCall = false)
     {
         var explicitTypeArguments = call.TypeArguments.Select(type => _resolver.ResolveType(type, CurrentTypeEnvironment)).ToArray();
         var optionalCallCanShortCircuit =
@@ -12380,7 +12382,8 @@ public sealed partial class Checker
             inferredTypeArguments,
             mismatchCode,
             isNew: false,
-            contextualReturnType);
+            contextualReturnType,
+            IsOptionalChainParticipant(call) && !reportedOptionalUnknownCall);
         if (optionalCallFlowBase is not null)
         {
             // Provenance: pinned typescript-go internal/binder/binder.go
@@ -14863,6 +14866,26 @@ public sealed partial class Checker
         return expression is PropertyAccessExpressionSyntax access ? access.Name.Span : expression.Span;
     }
 
+    private static string FormatNotCallableTypeName(TsType rawType)
+    {
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // invocationErrorDetails uses the apparent wrapper type name for primitive call targets.
+        var type = TypeRelations.Materialize(rawType);
+        return type switch
+        {
+            PrimitiveType { DisplayName: "number" } => "Number",
+            PrimitiveType { DisplayName: "string" } => "String",
+            PrimitiveType { DisplayName: "boolean" } => "Boolean",
+            PrimitiveType { DisplayName: "bigint" } => "BigInt",
+            PrimitiveType { DisplayName: "symbol" } => "Symbol",
+            LiteralType { BaseType.DisplayName: "number" } => "Number",
+            LiteralType { BaseType.DisplayName: "string" } => "String",
+            LiteralType { BaseType.DisplayName: "boolean" } => "Boolean",
+            LiteralType { BaseType.DisplayName: "bigint" } => "BigInt",
+            _ => type.DisplayName,
+        };
+    }
+
     private static string FormatConstructOnlyTypeName(ConstructorType constructor)
     {
         if (constructor.Name is not null)
@@ -15045,7 +15068,8 @@ public sealed partial class Checker
         IReadOnlyDictionary<object, TsType>? inferredTypeArguments,
         int mismatchCode,
         bool isNew,
-        TsType? contextualReturnType = null)
+        TsType? contextualReturnType = null,
+        bool isOptionalChainCall = false)
     {
         callee = ResolveOverloadCallTarget(callee);
         var originalCallee = callee;
@@ -15076,7 +15100,7 @@ public sealed partial class Checker
                 Report(
                     calleeSpan,
                     2349,
-                    $"This expression is not callable.\n  Type '{primitive.DisplayName}' has no call signatures.");
+                    $"This expression is not callable.\n  Type '{FormatNotCallableTypeName(primitive)}' has no call signatures.");
                 return ErrorType.Instance;
             case PrimitiveType:
                 return PrimitiveType.Any;
@@ -15131,11 +15155,29 @@ public sealed partial class Checker
                     return ErrorType.Instance;
                 }
 
+                // Provenance: pinned typescript-go internal/checker/checker.go
+                // resolveCallExpression / invocationErrorDetails: an optional chain still
+                // reports when the reachable non-nullish callee has no call signatures.
+                if (!isNew && isOptionalChainCall)
+                {
+                    Report(
+                        calleeSpan,
+                        2349,
+                        $"This expression is not callable.\n  Type '{FormatNotCallableTypeName(objectType)}' has no call signatures.");
+                    return ErrorType.Instance;
+                }
+
                 return PrimitiveType.Any;
             case UnionType union:
                 if (union.Types.Any(static member => ContainsAnyType(member)))
                 {
                     return PrimitiveType.Any;
+                }
+
+                if (isOptionalChainCall &&
+                    union.Types.Any(static member => TypeRelations.Materialize(member) is ErrorType))
+                {
+                    return ErrorType.Instance;
                 }
 
                 var callables = union.Types
@@ -15152,12 +15194,21 @@ public sealed partial class Checker
                         return ErrorType.Instance;
                     }
 
+                    if (!isNew && isOptionalChainCall)
+                    {
+                        Report(
+                            calleeSpan,
+                            2349,
+                            $"This expression is not callable.\n  No constituent of type '{union.DisplayName}' is callable.");
+                        return ErrorType.Instance;
+                    }
+
                     return PrimitiveType.Any;
                 }
 
                 if (callables.Length == 1)
                 {
-                    return CheckInvocation(callables[0], callSpan, calleeSpan, argumentExpressions, argumentTypes, explicitTypeArguments, inferredTypeArguments, mismatchCode, isNew, contextualReturnType);
+                    return CheckInvocation(callables[0], callSpan, calleeSpan, argumentExpressions, argumentTypes, explicitTypeArguments, inferredTypeArguments, mismatchCode, isNew, contextualReturnType, isOptionalChainCall);
                 }
 
                 if (callables.Length == union.Types.Count &&
@@ -15175,7 +15226,7 @@ public sealed partial class Checker
                         mismatchCode);
                 }
 
-                return new UnionType(callables.Select(type => CheckInvocation(type, callSpan, calleeSpan, argumentExpressions, argumentTypes, explicitTypeArguments, inferredTypeArguments, mismatchCode, isNew, contextualReturnType)));
+                return new UnionType(callables.Select(type => CheckInvocation(type, callSpan, calleeSpan, argumentExpressions, argumentTypes, explicitTypeArguments, inferredTypeArguments, mismatchCode, isNew, contextualReturnType, isOptionalChainCall)));
             default:
                 if (isTypeParameterCallee && !isNew && !HasCallSignatures(callee))
                 {
@@ -15188,6 +15239,17 @@ public sealed partial class Checker
                         calleeSpan,
                         2349,
                         $"This expression is not callable.\n  Type '{callee.DisplayName}' has no call signatures.");
+                    return ErrorType.Instance;
+                }
+
+                if (!isNew && isOptionalChainCall &&
+                    !HasCallSignatures(callee) &&
+                    callee is not (DeferredType or OpaqueType or TypeParameterType))
+                {
+                    Report(
+                        calleeSpan,
+                        2349,
+                        $"This expression is not callable.\n  Type '{FormatNotCallableTypeName(callee)}' has no call signatures.");
                     return ErrorType.Instance;
                 }
 

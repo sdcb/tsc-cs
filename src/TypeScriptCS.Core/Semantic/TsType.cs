@@ -1993,6 +1993,13 @@ public sealed class ObjectType : TsType
     {
         var typeName = property.Type.DisplayName;
         var readonlyPrefix = property.IsReadonly ? "readonly " : string.Empty;
+        // Method declarations print as "m(): T", not as a function-valued property "m: () => T".
+        if (property.Declaration is MethodSignatureSyntax or MethodDeclarationSyntax &&
+            TypeRelations.Materialize(property.Type) is FunctionType method)
+        {
+            return $"{readonlyPrefix}{property.Name}{(property.IsOptional ? "?" : string.Empty)}{method.FormatMethodSignature()}";
+        }
+
         if (!property.IsOptional)
         {
             return $"{readonlyPrefix}{property.Name}: {typeName}";
@@ -2118,22 +2125,29 @@ public sealed class FunctionType(
                 return AliasDisplayName;
             }
 
-            IEnumerable<ParameterType> displayParameters = Parameters;
-            if (ThisParameter is not null)
-            {
-                displayParameters = displayParameters.Prepend(ThisParameter);
-            }
-
-            var parameters = string.Join(", ", displayParameters.Select(static parameter =>
-                $"{(parameter.IsRest ? "..." : string.Empty)}{parameter.Name}{(parameter.IsOptional ? "?" : string.Empty)}: {FormatParameterType(parameter)}"));
-            var typeParameters = TypeParameters is { Count: > 0 }
-                ? $"<{string.Join(", ", TypeParameters.Select(FormatTypeParameter))}>"
-                : string.Empty;
-            var returnDisplay = TypePredicate is { } predicate
-                ? FormatTypePredicate(predicate)
-                : ReturnType.DisplayName;
-            return $"{typeParameters}({parameters}) => {returnDisplay}";
+            return FormatSignature(" => ");
         }
+    }
+
+    internal string FormatMethodSignature() => FormatSignature(": ");
+
+    private string FormatSignature(string separator)
+    {
+        IEnumerable<ParameterType> displayParameters = Parameters;
+        if (ThisParameter is not null)
+        {
+            displayParameters = displayParameters.Prepend(ThisParameter);
+        }
+
+        var parameters = string.Join(", ", displayParameters.Select(static parameter =>
+            $"{(parameter.IsRest ? "..." : string.Empty)}{parameter.Name}{(parameter.IsOptional ? "?" : string.Empty)}: {FormatParameterType(parameter)}"));
+        var typeParameters = TypeParameters is { Count: > 0 }
+            ? $"<{string.Join(", ", TypeParameters.Select(FormatTypeParameter))}>"
+            : string.Empty;
+        var returnDisplay = TypePredicate is { } predicate
+            ? FormatTypePredicate(predicate)
+            : ReturnType.DisplayName;
+        return $"{typeParameters}({parameters}){separator}{returnDisplay}";
     }
 
     internal static string FormatTypePredicate(TypePredicateInfo predicate)

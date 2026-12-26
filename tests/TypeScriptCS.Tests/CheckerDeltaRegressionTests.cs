@@ -65,6 +65,90 @@ public sealed class CheckerDeltaRegressionTests
     }
 
     [Fact]
+    public void OptionalCallsOnNonCallableValuesReportTs2349()
+    {
+        var objectCall = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions("""
+            declare const value: { toString(): string };
+            value?.();
+            """));
+        Assert.Equal((2, 1, 2349), (objectCall.Line, objectCall.Column, objectCall.Code));
+        Assert.Equal(
+            "This expression is not callable.\n  Type '{ toString(): string; }' has no call signatures.",
+            objectCall.Message);
+
+        var methodReturningFunction = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions("""
+            declare const value: { get(): () => string };
+            value?.();
+            """));
+        Assert.Equal(
+            "This expression is not callable.\n  Type '{ get(): () => string; }' has no call signatures.",
+            methodReturningFunction.Message);
+
+        var missingArgument = TestCompiler.CompileDiagnosticsWithPositions("""
+            declare const value: { toString(): string };
+            value?.(missing);
+            """);
+        Assert.Equal(
+            [(2, 1, 2349), (2, 9, 2304)],
+            missingArgument.Select(static d => (d.Line, d.Column, d.Code)).ToArray());
+
+        var numberCall = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions("""
+            declare const value: number;
+            value?.();
+            """));
+        Assert.Equal(
+            "This expression is not callable.\n  Type 'Number' has no call signatures.",
+            numberCall.Message);
+
+        var unionCall = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions("""
+            declare const value: { a: number } | { b: string };
+            value?.();
+            """));
+        Assert.Equal((2, 1, 2349), (unionCall.Line, unionCall.Column, unionCall.Code));
+        Assert.Equal(
+            "This expression is not callable.\n  No constituent of type '{ a: number; } | { b: string; }' is callable.",
+            unionCall.Message);
+
+        var arrayCall = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions("""
+            declare const value: number[];
+            value?.();
+            """));
+        Assert.Equal(
+            "This expression is not callable.\n  Type 'number[]' has no call signatures.",
+            arrayCall.Message);
+
+        var intersectionCall = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions("""
+            declare const value: { a: number } & { b: string };
+            value?.();
+            """));
+        Assert.Equal(
+            "This expression is not callable.\n  Type '{ a: number; } & { b: string; }' has no call signatures.",
+            intersectionCall.Message);
+
+        var literalCall = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions("""
+            const value = 1;
+            value?.();
+            """));
+        Assert.Equal(
+            "This expression is not callable.\n  Type 'Number' has no call signatures.",
+            literalCall.Message);
+
+        var unknownCall = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions("""
+            declare const value: unknown;
+            value?.();
+            """));
+        Assert.Equal((2, 1, 2349), (unknownCall.Line, unknownCall.Column, unknownCall.Code));
+        Assert.Equal(
+            "This expression is not callable.\n  Type '{}' has no call signatures.",
+            unknownCall.Message);
+
+        Assert.Empty(TestCompiler.CompileDiagnosticsWithPositions("""
+            declare const ok: ((x: number) => string) | null;
+            ok?.(1);
+            """));
+    }
+
+    [Fact]
     public void InstanceofUsesSymbolHasInstanceCallContract()
     {
         var plainProperty = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions("""
