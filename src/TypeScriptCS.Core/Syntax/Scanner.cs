@@ -255,13 +255,29 @@ public sealed class Scanner
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public ScannerState CaptureState() => new(_position, Token);
+    public ScannerState CaptureState() => new(
+        _position,
+        Token,
+        _commentDirectives is { Count: > 0 } ? _commentDirectives.ToArray() : null,
+        _commentDirectiveStarts is { Count: > 0 } ? _commentDirectiveStarts.ToArray() : null);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void RestoreState(ScannerState state)
     {
         _position = state.Position;
         Token = state.Token;
+        if (state.CommentDirectives is null)
+        {
+            _commentDirectives = null;
+            _commentDirectiveStarts = null;
+        }
+        else
+        {
+            _commentDirectives = [.. state.CommentDirectives];
+            _commentDirectiveStarts = state.CommentDirectiveStarts is null
+                ? []
+                : [.. state.CommentDirectiveStarts];
+        }
     }
 
     // Mirrors internal/scanner/scanner.go ReScanGreaterThanToken against the pinned
@@ -2507,4 +2523,8 @@ public sealed class Scanner
         rune.Value is 0x00B7 or 0x0387 or 0x19DA or 0x200C or 0x200D || rune.Value is >= 0x1369 and <= 0x1371;
 }
 
-public readonly record struct ScannerState(int Position, Token Token);
+public readonly record struct ScannerState(
+    int Position,
+    Token Token,
+    CommentDirective[]? CommentDirectives,
+    int[]? CommentDirectiveStarts);

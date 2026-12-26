@@ -8,6 +8,77 @@ namespace TypeScriptCS.Tests;
 public sealed class ParserTemplateRegexTests
 {
     [Fact]
+    public void TemplateTypeAndExpressionRecoverAtEofImmediatelyAfterInterpolationStart()
+    {
+        var typeDiagnostics = ParseDiagnostics("type T = \x60${\r\n");
+        Assert.Equal(
+            [(1, 13, 1110), (2, 1, 1005)],
+            typeDiagnostics);
+
+        var expressionDiagnostics = ParseDiagnostics("const t = \x60${\r\n");
+        Assert.Equal(
+            [(1, 14, 1109), (2, 1, 1005)],
+            expressionDiagnostics);
+    }
+
+    private static (int Line, int Column, int Code)[] ParseDiagnostics(string text)
+    {
+        var source = SourceText.FromString(text, "file.ts");
+        var diagnostics = new DiagnosticBag();
+        Parser.ParseSourceFile(source, diagnostics);
+        return diagnostics.Diagnostics
+            .Select(diagnostic =>
+            {
+                var position = source.GetLinePosition(diagnostic.Span.Start);
+                return (position.Line + 1, position.Character + 1, diagnostic.Code);
+            })
+            .ToArray();
+    }
+
+    [Fact]
+    public void DisallowInDoesNotLeakIntoNestedExpressionBoundaries()
+    {
+        Assert.Empty(ParseDiagnostics("for (`${\"a\" in {a: 1}}`; false; ) break;"));
+        Assert.Empty(ParseDiagnostics("for (function() { return \"a\" in {a: 1}; }; false; ) break;"));
+        Assert.Empty(ParseDiagnostics("for (a[\"b\" in {b: 1}]; false; ) break;"));
+        Assert.Empty(ParseDiagnostics("for (() => \"a\" in {a: 1}; false; ) break;"));
+    }
+
+    [Fact]
+    public void SpeculativeArrowLookaheadDoesNotLeakCommentDirectives()
+    {
+        var suppress = TestCompiler.CompileDiagnosticsWithPositions(
+            "const f = (x = /\\/*@ts-expect-error*/) => x;\nconst y: number = 'bad';",
+            target: "esnext",
+            strict: true);
+        Assert.Equal(
+            [(2, 7, 2322)],
+            suppress.Select(static diagnostic => (diagnostic.Line, diagnostic.Column, diagnostic.Code)));
+
+        var ignore = TestCompiler.CompileDiagnosticsWithPositions(
+            "const f = (x = /\\/*@ts-ignore*/) => x;\nconst y: number = 'bad';",
+            target: "esnext",
+            strict: true);
+        Assert.Equal(
+            [(2, 7, 2322)],
+            ignore.Select(static diagnostic => (diagnostic.Line, diagnostic.Column, diagnostic.Code)));
+
+        Assert.Empty(TestCompiler.CompileDiagnostics(
+            "const f = (x = /\\/*@ts-expect-error*/) => x;\nconst y: number = 1;",
+            target: "esnext",
+            strict: true));
+    }
+
+    [Fact]
+    public void RegexLiteralsInsideArrowDefaultsAreNotBalancedAsStructuralTokens()
+    {
+        Assert.Empty(TestCompiler.CompileDiagnostics(
+            "const f = (x = /]/) => x;\nconst g = (x = /}/) => x;\nconst h = (x = `${/`/.source}`) => x;",
+            target: "esnext",
+            strict: true));
+    }
+
+    [Fact]
     public void ParsesTemplatesTaggedTemplatesAndTemplateLiteralTypes()
     {
         const string text =
