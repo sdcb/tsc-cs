@@ -512,6 +512,7 @@ public static partial class ProjectLoader
         ApplyEnumString(compilerOptions, "moduleResolution", value => options.ModuleResolution = value);
         ApplyEnumString(compilerOptions, "jsx", value => options.Jsx = value.ToLowerInvariant());
         ApplyNullableBoolean(compilerOptions, "strict", value => options.Strict = value);
+        ApplyNullableBoolean(compilerOptions, "noImplicitAny", value => options.NoImplicitAny = value);
         ApplyNullableBoolean(compilerOptions, "strictNullChecks", value => options.StrictNullChecks = value);
         ApplyNullableBoolean(
             compilerOptions,

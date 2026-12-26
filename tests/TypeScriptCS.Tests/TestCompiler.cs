@@ -23,7 +23,8 @@ internal static class TestCompiler
         bool exactOptionalPropertyTypes = false,
         bool? allowUnusedLabels = null,
         bool? allowUnreachableCode = null,
-        bool? noImplicitReturns = null)
+        bool? noImplicitReturns = null,
+        bool? noImplicitAny = null)
     {
         var result = CompileSingleFile(
             source,
@@ -35,7 +36,8 @@ internal static class TestCompiler
             exactOptionalPropertyTypes,
             allowUnusedLabels,
             allowUnreachableCode,
-            noImplicitReturns);
+            noImplicitReturns,
+            noImplicitAny);
         var diagnostics = sortByFile
             ? result.Diagnostics
                 .OrderBy(static diagnostic => diagnostic.FilePath, StringComparer.Ordinal)
@@ -58,7 +60,8 @@ internal static class TestCompiler
         bool exactOptionalPropertyTypes = false,
         bool? allowUnusedLabels = null,
         bool? allowUnreachableCode = null,
-        bool? noImplicitReturns = null)
+        bool? noImplicitReturns = null,
+        bool? noImplicitAny = null)
     {
         var result = CompileSingleFile(
             source,
@@ -70,7 +73,8 @@ internal static class TestCompiler
             exactOptionalPropertyTypes,
             allowUnusedLabels,
             allowUnreachableCode,
-            noImplicitReturns);
+            noImplicitReturns,
+            noImplicitAny);
         var diagnostics = sortByFile
             ? result.Diagnostics
                 .OrderBy(static diagnostic => diagnostic.FilePath, StringComparer.Ordinal)
@@ -118,7 +122,8 @@ internal static class TestCompiler
         bool exactOptionalPropertyTypes = false,
         bool? allowUnusedLabels = null,
         bool? allowUnreachableCode = null,
-        bool? noImplicitReturns = null)
+        bool? noImplicitReturns = null,
+        bool? noImplicitAny = null)
     {
         var compilerOptions = new Dictionary<string, object?>
         {
@@ -164,6 +169,11 @@ internal static class TestCompiler
         if (noImplicitReturns.HasValue)
         {
             compilerOptions["noImplicitReturns"] = noImplicitReturns.Value;
+        }
+
+        if (noImplicitAny.HasValue)
+        {
+            compilerOptions["noImplicitAny"] = noImplicitAny.Value;
         }
 
         var config = JsonSerializer.Serialize(new Dictionary<string, object?>

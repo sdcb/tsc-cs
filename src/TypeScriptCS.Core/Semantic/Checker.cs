@@ -342,6 +342,8 @@ public sealed partial class Checker
 
     private bool Strict => Options?.EffectiveStrict ?? false;
 
+    private bool NoImplicitAny => Options?.EffectiveNoImplicitAny ?? false;
+
     private bool StrictNullChecks => Options?.EffectiveStrictNullChecks ?? false;
 
     // Pinned typescript-go core.CompilerOptions.NoUncheckedIndexedAccess: reads that

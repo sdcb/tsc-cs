@@ -483,4 +483,25 @@ public sealed class CheckerDeltaRegressionTests
             """));
         Assert.Equal((2, 21, 1061), (parenthesizedReceiver.Line, parenthesizedReceiver.Column, parenthesizedReceiver.Code));
     }
+
+    [Fact]
+    public void StaticCircularInitializerUsesEffectiveNoImplicitAny()
+    {
+        const string source = "class C { static a = C.b; static b = C.a; }";
+        var noImplicitAnyOnly = TestCompiler.CompileDiagnosticsWithPositions(
+            source,
+            strict: false,
+            noImplicitAny: true);
+        Assert.Equal(
+            [(1, 18, 7022), (1, 24, 2729), (1, 34, 7022)],
+            noImplicitAnyOnly.Select(static d => (d.Line, d.Column, d.Code)).ToArray());
+
+        var nonStrict = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions(source, strict: false));
+        Assert.Equal(2729, nonStrict.Code);
+
+        var strict = TestCompiler.CompileDiagnosticsWithPositions(source, strict: true);
+        Assert.Equal(
+            [(1, 18, 7022), (1, 24, 2729), (1, 34, 7022)],
+            strict.Select(static d => (d.Line, d.Column, d.Code)).ToArray());
+    }
 }

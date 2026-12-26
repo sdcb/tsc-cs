@@ -55,6 +55,8 @@ public sealed class CompilerOptions
     // the pinned oracle's per-option defaults without losing explicit false values.
     public bool? Strict { get; set; }
 
+    public bool? NoImplicitAny { get; set; }
+
     public bool? StrictNullChecks { get; set; }
 
     public bool? StrictPropertyInitialization { get; set; }
@@ -230,6 +232,8 @@ public sealed class CompilerOptions
     public bool HasExplicitTypeRoots { get; private set; }
 
     public bool EffectiveStrict => Strict != false;
+
+    public bool EffectiveNoImplicitAny => NoImplicitAny ?? EffectiveStrict;
 
     public bool EffectiveStrictNullChecks => StrictNullChecks ?? EffectiveStrict;
 

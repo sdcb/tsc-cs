@@ -333,7 +333,7 @@ public sealed partial class Checker
 
         private TsType ResolveCircularPropertyType(ClassStaticMemberSlot slot)
         {
-            if (_checker.Strict && !slot.CircularityReported)
+            if (_checker.NoImplicitAny && !slot.CircularityReported)
             {
                 foreach (var member in slot.Members)
                 {
