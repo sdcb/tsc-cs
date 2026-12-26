@@ -4699,7 +4699,7 @@ public sealed partial class Checker
                     CheckFunctionDeclaration(
                         function,
                         typeEnvironment,
-                        thisType: isStaticGetter ? null : constructor.InstanceType,
+                        thisType: isStaticGetter ? classValueType : constructor.InstanceType,
                         isMethod: true,
                         allowThisType: !isStaticGetter,
                         allowThisTypeInBody: !isStaticGetter);
@@ -4738,7 +4738,7 @@ public sealed partial class Checker
                     CheckFunctionDeclaration(
                         function,
                         typeEnvironment,
-                        thisType: isStaticSetter ? null : constructor.InstanceType,
+                        thisType: isStaticSetter ? classValueType : constructor.InstanceType,
                         isMethod: true,
                         allowThisType: !isStaticSetter,
                         allowThisTypeInBody: !isStaticSetter,
