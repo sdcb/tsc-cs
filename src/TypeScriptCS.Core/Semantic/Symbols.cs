@@ -235,6 +235,7 @@ public sealed class InterfaceSymbol : TypeSymbol
     private List<(InterfaceDeclarationSyntax Declaration, TypeResolver Resolver)>? _mergedDeclarations;
     private Dictionary<string, ObjectType>? _instances;
     private ObjectType? _type;
+    private IReadOnlyList<TypeParameterSyntax>? _effectiveTypeParameters;
 
     public InterfaceSymbol(InterfaceDeclarationSyntax declaration, TypeResolver resolver)
         : base(declaration.Name.Value, declaration.Name.Span)
@@ -246,6 +247,20 @@ public sealed class InterfaceSymbol : TypeSymbol
     public InterfaceDeclarationSyntax Declaration => _declaration;
 
     internal TypeResolver Resolver => _resolver;
+
+    // Cross-file global namespace merges combine type parameter declarations in the
+    // same way the pinned Go binder merges the interface symbol's member table. Keep
+    // an effective parameter list for cases where declarations contribute different
+    // parameter names (for example `interface Box<T>` plus `interface Box<U>`).
+    internal IReadOnlyList<TypeParameterSyntax> EffectiveTypeParameters =>
+        _effectiveTypeParameters ?? _declaration.TypeParameters;
+
+    internal void SetEffectiveTypeParameters(IReadOnlyList<TypeParameterSyntax> parameters)
+    {
+        _effectiveTypeParameters = parameters;
+        _type = null;
+        _instances?.Clear();
+    }
 
     internal IEnumerable<(InterfaceDeclarationSyntax Declaration, TypeResolver Resolver)> AllDeclarations
     {
@@ -293,7 +308,7 @@ public sealed class InterfaceSymbol : TypeSymbol
         {
             if (_type is null)
             {
-                _type = CreateObjectType(Name, _resolver.CreateTypeArgumentMap(_declaration.TypeParameters));
+                _type = CreateObjectType(Name, _resolver.CreateTypeArgumentMap(EffectiveTypeParameters));
                 _type.GenericSymbol = this;
             }
 
@@ -303,10 +318,11 @@ public sealed class InterfaceSymbol : TypeSymbol
 
     public TsType Instantiate(IReadOnlyList<TsType> arguments)
     {
+        var effectiveParameters = EffectiveTypeParameters;
         if (arguments.Count == 0)
         {
-            if (_declaration.TypeParameters.Count > 0 &&
-                _declaration.TypeParameters.All(static parameter =>
+            if (effectiveParameters.Count > 0 &&
+                effectiveParameters.All(static parameter =>
                     IsSafeDefaultType(parameter.Default)))
             {
                 if (_instances is not null && _instances.TryGetValue(string.Empty, out var cachedDefault))
@@ -323,8 +339,8 @@ public sealed class InterfaceSymbol : TypeSymbol
 
                 try
                 {
-                    var defaultEnvironment = _resolver.CreateEnvironment(_declaration.TypeParameters, arguments, constraintOwner: this);
-                    var defaultDisplayName = $"{Name}<{string.Join(", ", _declaration.TypeParameters.Select(parameter => defaultEnvironment.TryGetValue(parameter.Name.Value, out var argument) ? argument.DisplayName : parameter.Name.Value))}>";
+                    var defaultEnvironment = _resolver.CreateEnvironment(effectiveParameters, arguments, constraintOwner: this);
+                    var defaultDisplayName = $"{Name}<{string.Join(", ", effectiveParameters.Select(parameter => defaultEnvironment.TryGetValue(parameter.Name.Value, out var argument) ? argument.DisplayName : parameter.Name.Value))}>";
                     var defaultInstance = CreateObjectType(defaultDisplayName, defaultEnvironment);
                     var defaultCanonicalArguments = CanonicalArguments(defaultEnvironment);
                     defaultInstance.GenericSymbol = this;
@@ -345,7 +361,7 @@ public sealed class InterfaceSymbol : TypeSymbol
 
         IReadOnlyDictionary<string, TsType>? environment = null;
         TsType[] canonicalArguments;
-        if (arguments.Count == _declaration.TypeParameters.Count)
+        if (arguments.Count == effectiveParameters.Count)
         {
             canonicalArguments = arguments as TsType[] ?? arguments.ToArray();
             var key = BuildInstantiationKey(canonicalArguments);
@@ -358,7 +374,7 @@ public sealed class InterfaceSymbol : TypeSymbol
             try
             {
                 environment = _resolver.CreateEnvironment(
-                    _declaration.TypeParameters,
+                    effectiveParameters,
                     arguments,
                     initialEnvironment =>
                     {
@@ -385,7 +401,7 @@ public sealed class InterfaceSymbol : TypeSymbol
             }
         }
 
-        environment = _resolver.CreateEnvironment(_declaration.TypeParameters, arguments, constraintOwner: this);
+        environment = _resolver.CreateEnvironment(effectiveParameters, arguments, constraintOwner: this);
         canonicalArguments = CanonicalArguments(environment);
 
         var fallbackKey = BuildInstantiationKey(canonicalArguments);
@@ -404,7 +420,7 @@ public sealed class InterfaceSymbol : TypeSymbol
 
     private TsType[] CanonicalArguments(IReadOnlyDictionary<string, TsType> environment)
     {
-        var parameters = _declaration.TypeParameters;
+        var parameters = EffectiveTypeParameters;
         var arguments = new TsType[parameters.Count];
         for (var i = 0; i < arguments.Length; i++)
         {
@@ -442,9 +458,10 @@ public sealed class InterfaceSymbol : TypeSymbol
 
     internal IReadOnlyList<TsType?> GetInstantiationConstraints(ObjectType instance)
     {
-        if (_declaration.TypeParameters.Count == 0 ||
+        var effectiveParameters = EffectiveTypeParameters;
+        if (effectiveParameters.Count == 0 ||
             instance.GenericArguments is not { Count: > 0 } arguments ||
-            arguments.Count != _declaration.TypeParameters.Count)
+            arguments.Count != effectiveParameters.Count)
         {
             return [];
         }
@@ -452,7 +469,7 @@ public sealed class InterfaceSymbol : TypeSymbol
         if (instance.TypeArguments is not TypeParameterEnvironment parameterEnvironment)
         {
             var resolvedEnvironment = _resolver.CreateEnvironment(
-                _declaration.TypeParameters,
+                effectiveParameters,
                 arguments,
                 constraintOwner: this) as TypeParameterEnvironment;
             if (resolvedEnvironment is null)
@@ -463,7 +480,7 @@ public sealed class InterfaceSymbol : TypeSymbol
             parameterEnvironment = resolvedEnvironment;
         }
 
-        return _declaration.TypeParameters
+        return effectiveParameters
             .Select(parameter => parameterEnvironment.DeclaredConstraints.TryGetValue(parameter.Name.Value, out var constraint)
                 ? constraint
                 : null)
@@ -607,7 +624,11 @@ public sealed class InterfaceSymbol : TypeSymbol
             }
             else
             {
-                properties[existingIndex] = property;
+                // Provenance: pinned typescript-go internal/checker/checker.go
+                // mergeSymbol keeps the first declaration's ValueDeclaration for a
+                // redeclared property and reports the later declaration separately.
+                // Keep the existing property type when two own declarations conflict.
+                continue;
             }
         }
 

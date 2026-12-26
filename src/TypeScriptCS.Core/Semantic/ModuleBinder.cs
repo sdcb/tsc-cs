@@ -1432,7 +1432,160 @@ internal sealed partial class ModuleBinder
             }
         }
 
+        // `export import Alias = Target` aliases are bound by BindImports before the
+        // program global namespace projection runs, but their direct exports are normally
+        // installed later in BindExports. Project exported aliases here as well so ambient
+        // `export = Namespace` flattening observes the same alias members as direct access.
+        var statements = _module.Syntax.Statements;
+        for (var i = 0; i < statements.Count; i++)
+        {
+            if (statements[i] is not ImportEqualsDeclarationSyntax importEquals ||
+                !IsExported(importEquals.Modifiers))
+            {
+                continue;
+            }
+
+            var aliasName = importEquals.Name.Value;
+            if (_module.Types.TryGetValue(aliasName, out var aliasType))
+            {
+                scope.Types.TryAdd(aliasName, aliasType);
+                scope.ExportedTypes.TryAdd(aliasName, aliasType);
+            }
+
+            if (_module.Values.TryGetValue(aliasName, out var aliasValue))
+            {
+                scope.Values.TryAdd(aliasName, aliasValue);
+                scope.ExportedValues.TryAdd(aliasName, aliasValue);
+            }
+        }
+
         return scope;
+    }
+
+    private ModuleBinder GetProgramNamespaceValueOwner(ValueSymbol? value)
+    {
+        if (value is not null &&
+            Context.Libraries is { } libraries &&
+            libraries.TryGetProgramNamespaceValueOwner(value, out var owner))
+        {
+            return owner;
+        }
+
+        return this;
+    }
+
+    internal void ApplyProgramNamespaceMerges(BundledLibraryLoader libraries)
+    {
+        Dictionary<TypeSymbol, TypeSymbol>? replacements = null;
+        foreach (var state in libraries.ProgramNamespaceMergeStates.Values)
+        {
+            if (state.Replacements.Count == 0)
+            {
+                continue;
+            }
+
+            replacements ??= new Dictionary<TypeSymbol, TypeSymbol>(ReferenceEqualityComparer.Instance);
+            foreach (var pair in state.Replacements)
+            {
+                replacements[pair.Key] = pair.Value;
+            }
+        }
+
+        foreach (var pair in libraries.ProgramNamespaceMergeStates)
+        {
+            _resolver.ApplyProgramNamespaceExports(pair.Key, pair.Value.ExportedTypes);
+        }
+
+        if (replacements is { Count: > 0 })
+        {
+            ApplyTypeSymbolReplacements(replacements);
+            _resolver.ReplaceNamespaceTypeSymbols(replacements);
+        }
+
+        var programNamespaceName = GetProgramNamespaceStateName();
+        if (programNamespaceName is not null &&
+            libraries.ProgramNamespaceMergeStates.TryGetValue(programNamespaceName, out var namespaceState))
+        {
+            ApplyMergedNamespaceTypes(namespaceState);
+        }
+
+        if (_nestedNamespaceBinders is not null)
+        {
+            foreach (var nested in _nestedNamespaceBinders)
+            {
+                nested.ApplyProgramNamespaceMerges(libraries);
+            }
+        }
+    }
+
+    private string? GetProgramNamespaceStateName() => NamespacePath.Count switch
+    {
+        >= 2 when string.Equals(NamespacePath[0], "global", StringComparison.Ordinal) => NamespacePath[1],
+        >= 1 when !string.Equals(NamespacePath[0], "global", StringComparison.Ordinal) => NamespacePath[0],
+        _ => null,
+    };
+
+    private void ApplyMergedNamespaceTypes(BundledLibraryLoader.ProgramNamespaceMergeState state)
+    {
+        var ownExportedNames = state.ExportedTypeNamesByBinder.GetValueOrDefault(this);
+        foreach (var pair in state.ExportedTypes)
+        {
+            var name = pair.Key;
+            var canonical = pair.Value;
+            if (_module.Types.TryGetValue(name, out var existing))
+            {
+                if (state.Replacements.TryGetValue(existing, out var replacement))
+                {
+                    _module.Types[name] = replacement;
+                }
+                else if (ownExportedNames?.Contains(name) == true)
+                {
+                    _module.Types[name] = canonical;
+                }
+            }
+            else
+            {
+                // Cross-file namespace members are visible unqualified inside every
+                // declaration block of the same global namespace. Adding absent exported
+                // types is needed when `interface Arg extends Base` in one file refers to
+                // `Base` from another file of `declare namespace Ns`.
+                _module.Types[name] = canonical;
+            }
+        }
+    }
+
+    private void ApplyTypeSymbolReplacements(IReadOnlyDictionary<TypeSymbol, TypeSymbol> replacements)
+    {
+        if (_directExports is not null)
+        {
+            foreach (var exportName in _directExports.Keys.ToArray())
+            {
+                var binding = _directExports[exportName];
+                if (binding.TypeSymbol is { } typeSymbol &&
+                    replacements.TryGetValue(typeSymbol, out var replacement))
+                {
+                    _directExports[exportName] = new ExportBinding(
+                        binding.Owner,
+                        replacement,
+                        binding.ValueSymbol,
+                        binding.IsTypeOnly);
+                }
+            }
+        }
+
+        foreach (var valueSymbol in _module.Values.Values)
+        {
+            if (valueSymbol.DeclarationTypeSymbol is { } declarationType &&
+                replacements.TryGetValue(declarationType, out var replacement))
+            {
+                valueSymbol.DeclarationTypeSymbol = replacement;
+                if (valueSymbol.IsTypeResolved)
+                {
+                    valueSymbol.IsTypeResolved = false;
+                    valueSymbol.Type = PrimitiveType.Any;
+                }
+            }
+        }
     }
 
     public void RegisterDeclarations()
@@ -4074,6 +4227,12 @@ internal sealed partial class ModuleBinder
             var exportedScope = CreateExportedNamespaceScope(NamespacePath[^1]);
             _resolver.RegisterExportedNamespaceScope(NamespacePath, exportedScope);
             RegisterNestedExportedNamespaceScopes(this, NamespacePath, exportedScope);
+            if (Context.Libraries is { } libraries &&
+                GetProgramNamespaceStateName() is { } programNamespaceName &&
+                libraries.ProgramNamespaceMergeStates.TryGetValue(programNamespaceName, out var namespaceState))
+            {
+                _resolver.ApplyProgramNamespaceExports(programNamespaceName, namespaceState.ExportedTypes);
+            }
         }
 
         if (_nestedNamespaceBinders is not null)
@@ -4220,14 +4379,29 @@ internal sealed partial class ModuleBinder
             // Ambient external modules in declaration packages often merge with a global
             // class/namespace (`declare namespace Mocha { ... }` + `export = Mocha`).
             // Re-expose the merged global namespace's exported members on the module face.
-            foreach (var pair in globalNamespaceScope.ExportedTypes)
+            // Preserve the declaring namespace binder as each value's Owner so lazy
+            // signature resolution uses the namespace's declaration context instead of
+            // treating namespace-local annotations as any.
+            var exportedTypes = globalNamespaceScope.ExportedTypes;
+            var exportedValues = globalNamespaceScope.ExportedValues;
+            foreach (var pair in exportedTypes)
             {
-                AddDirectExport(pair.Key, pair.Value, valueSymbol: null);
+                var valueSymbol = exportedValues.GetValueOrDefault(pair.Key);
+                AddDirectExport(
+                    pair.Key,
+                    new ExportBinding(GetProgramNamespaceValueOwner(valueSymbol), pair.Value, valueSymbol, isTypeOnly: false));
             }
 
-            foreach (var pair in globalNamespaceScope.ExportedValues)
+            foreach (var pair in exportedValues)
             {
-                AddDirectExport(pair.Key, typeSymbol: null, pair.Value);
+                if (exportedTypes.ContainsKey(pair.Key))
+                {
+                    continue;
+                }
+
+                AddDirectExport(
+                    pair.Key,
+                    new ExportBinding(GetProgramNamespaceValueOwner(pair.Value), typeSymbol: null, pair.Value, isTypeOnly: false));
             }
 
             return;

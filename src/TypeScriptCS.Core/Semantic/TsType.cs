@@ -11024,7 +11024,7 @@ public static class TypeRelations
         switch (symbol)
         {
             case InterfaceSymbol interfaceSymbol:
-                parameters = interfaceSymbol.Declaration.TypeParameters;
+                parameters = interfaceSymbol.EffectiveTypeParameters;
                 return true;
             case TypeAliasSymbol aliasSymbol:
                 parameters = aliasSymbol.Declaration.TypeParameters;

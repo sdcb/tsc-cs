@@ -63,7 +63,32 @@ internal sealed class BundledLibraryLoader(CompilerOptions options, IReadOnlyLis
     private readonly Dictionary<string, NamespaceScope> _programNamespaceScopes = new(StringComparer.Ordinal);
     private readonly Dictionary<string, NamespaceScope> _mergedNamespaceScopes = new(StringComparer.Ordinal);
     private readonly Dictionary<string, ValueSymbol> _mergedNamespaceValues = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, ProgramNamespaceMergeState> _programNamespaceMergeStates = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, ProgramNamespaceTypeGroup> _programNamespaceTypeGroups = new(StringComparer.Ordinal);
+    private readonly Dictionary<ValueSymbol, ModuleBinder> _programNamespaceValueOwners =
+        new(ReferenceEqualityComparer.Instance);
     private Dictionary<string, List<string>>? _declarationIndex;
+
+    internal sealed class ProgramNamespaceMergeState
+    {
+        public Dictionary<string, TypeSymbol> ExportedTypes { get; } = new(StringComparer.Ordinal);
+
+        public Dictionary<TypeSymbol, TypeSymbol> Replacements { get; } =
+            new(ReferenceEqualityComparer.Instance);
+
+        public Dictionary<ModuleBinder, HashSet<string>> ExportedTypeNamesByBinder { get; } =
+            new(ReferenceEqualityComparer.Instance);
+    }
+
+    private sealed class ProgramNamespaceTypeGroup
+    {
+        public List<TypeSymbol> OriginalSymbols { get; } = [];
+
+        public TypeSymbol Canonical { get; set; } = null!;
+    }
+
+    internal IReadOnlyDictionary<string, ProgramNamespaceMergeState> ProgramNamespaceMergeStates =>
+        _programNamespaceMergeStates;
 
     public IReadOnlyList<string> LoadedFileNames => _loadedFileNames;
 
@@ -92,7 +117,7 @@ internal sealed class BundledLibraryLoader(CompilerOptions options, IReadOnlyLis
         _programValues.TryAdd(symbol.Name, symbol);
     }
 
-    internal void MergeProgramNamespace(string name, NamespaceScope source)
+    internal void MergeProgramNamespace(string name, NamespaceScope source, ModuleBinder owner)
     {
         ThrowIfInParallelReadOnlyCheck();
         _mergedNamespaceScopes.Remove(name);
@@ -102,25 +127,209 @@ internal sealed class BundledLibraryLoader(CompilerOptions options, IReadOnlyLis
             _programNamespaceScopes[name] = target;
         }
 
+        if (!_programNamespaceMergeStates.TryGetValue(name, out var state))
+        {
+            state = new ProgramNamespaceMergeState();
+            _programNamespaceMergeStates[name] = state;
+        }
+
+        if (!state.ExportedTypeNamesByBinder.TryGetValue(owner, out var ownerExportedNames))
+        {
+            ownerExportedNames = new HashSet<string>(StringComparer.Ordinal);
+            state.ExportedTypeNamesByBinder[owner] = ownerExportedNames;
+        }
+
+        ownerExportedNames.UnionWith(source.ExportedTypes.Keys);
+
         foreach (var pair in source.Types)
         {
-            target.Types.TryAdd(pair.Key, pair.Value);
+            var canonical = MergeProgramNamespaceType(name, pair.Key, pair.Value, state);
+            target.Types[pair.Key] = canonical;
         }
 
         foreach (var pair in source.ExportedTypes)
         {
-            target.ExportedTypes.TryAdd(pair.Key, pair.Value);
+            var canonical = MergeProgramNamespaceType(name, pair.Key, pair.Value, state);
+            target.ExportedTypes[pair.Key] = canonical;
+            state.ExportedTypes[pair.Key] = canonical;
         }
 
         foreach (var pair in source.Values)
         {
             target.Values.TryAdd(pair.Key, pair.Value);
+            _programNamespaceValueOwners.TryAdd(pair.Value, owner);
         }
 
         foreach (var pair in source.ExportedValues)
         {
             target.ExportedValues.TryAdd(pair.Key, pair.Value);
+            _programNamespaceValueOwners.TryAdd(pair.Value, owner);
         }
+    }
+
+    internal bool TryGetProgramNamespaceValueOwner(ValueSymbol value, out ModuleBinder owner) =>
+        _programNamespaceValueOwners.TryGetValue(value, out owner!);
+
+    private TypeSymbol MergeProgramNamespaceType(
+        string namespaceName,
+        string typeName,
+        TypeSymbol incoming,
+        ProgramNamespaceMergeState state)
+    {
+        var key = namespaceName + "\0" + typeName;
+        if (!_programNamespaceTypeGroups.TryGetValue(key, out var group))
+        {
+            group = new ProgramNamespaceTypeGroup { Canonical = incoming };
+            group.OriginalSymbols.Add(incoming);
+            _programNamespaceTypeGroups[key] = group;
+            return incoming;
+        }
+
+        if (group.OriginalSymbols.Any(existing => ReferenceEquals(existing, incoming)))
+        {
+            return group.Canonical;
+        }
+
+        group.OriginalSymbols.Add(incoming);
+        var canonical = BuildCanonicalProgramNamespaceType(group.OriginalSymbols);
+        if (!ReferenceEquals(canonical, group.Canonical))
+        {
+            if (!ReferenceEquals(group.Canonical, canonical))
+            {
+                state.Replacements[group.Canonical] = canonical;
+            }
+
+            group.Canonical = canonical;
+        }
+
+        foreach (var original in group.OriginalSymbols)
+        {
+            if (!ReferenceEquals(original, canonical))
+            {
+                state.Replacements[original] = canonical;
+            }
+        }
+
+        return canonical;
+    }
+
+    private static TypeSymbol BuildCanonicalProgramNamespaceType(IReadOnlyList<TypeSymbol> symbols)
+    {
+        if (symbols.Count <= 1)
+        {
+            return symbols[0];
+        }
+
+        var classSymbol = symbols.OfType<ClassSymbol>().FirstOrDefault();
+        if (classSymbol is not null)
+        {
+            // Provenance: pinned typescript-go internal/checker/checker.go
+            // mergeSymbol merges a class and compatible interface declarations into one
+            // symbol whose members include both class and interface declarations.
+            var mergedClass = new ClassSymbol(classSymbol.Name, classSymbol.Declaration, classSymbol.Resolver);
+            foreach (var (declaration, resolver) in classSymbol.MergedInterfaces)
+            {
+                mergedClass.AddMergedInterface(declaration, resolver);
+            }
+
+            foreach (var symbol in symbols)
+            {
+                if (symbol is not InterfaceSymbol mergedInterface)
+                {
+                    continue;
+                }
+
+                foreach (var (declaration, resolver) in mergedInterface.AllDeclarations)
+                {
+                    mergedClass.AddMergedInterface(declaration, resolver);
+                }
+            }
+
+            return mergedClass;
+        }
+
+        if (symbols.All(static symbol => symbol is InterfaceSymbol))
+        {
+            return BuildMergedProgramInterface(symbols.Cast<InterfaceSymbol>().ToArray());
+        }
+
+        if (symbols.All(static symbol => symbol is EnumSymbol))
+        {
+            var firstEnum = (EnumSymbol)symbols[0];
+            var mergedEnum = new EnumSymbol(firstEnum.Declaration);
+            foreach (var symbol in symbols.Cast<EnumSymbol>())
+            {
+                foreach (var declaration in symbol.AllDeclarations)
+                {
+                    if (!ReferenceEquals(declaration, firstEnum.Declaration))
+                    {
+                        mergedEnum.AddMergedDeclaration(declaration);
+                    }
+                }
+            }
+
+            return mergedEnum;
+        }
+
+        return symbols[0];
+    }
+
+    private static InterfaceSymbol BuildMergedProgramInterface(IReadOnlyList<InterfaceSymbol> symbols)
+    {
+        var declarations = new List<(InterfaceDeclarationSyntax Declaration, TypeResolver Resolver)>();
+        foreach (var symbol in symbols)
+        {
+            foreach (var declaration in symbol.AllDeclarations)
+            {
+                if (!declarations.Any(existing => ReferenceEquals(existing.Declaration, declaration.Declaration)))
+                {
+                    declarations.Add(declaration);
+                }
+            }
+        }
+
+        if (declarations.Count <= 1)
+        {
+            return symbols[0];
+        }
+
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // getLocalTypeParametersOfClassOrInterfaceOrTypeAlias and
+        // getTypeParameterFromDeclarations merge parameter symbols by name; a later
+        // declaration may add a default/constraint, while a distinct name adds an arity slot.
+        var baseDeclaration = declarations
+            .OrderByDescending(static item => item.Declaration.TypeParameters.Count)
+            .ThenByDescending(static item => item.Declaration.TypeParameters.Count(static parameter => parameter.Default is not null))
+            .ThenByDescending(static item => item.Declaration.TypeParameters.Count(static parameter => parameter.Constraint is not null))
+            .First();
+        var merged = new InterfaceSymbol(baseDeclaration.Declaration, baseDeclaration.Resolver);
+        var effectiveParameters = new List<TypeParameterSyntax>(baseDeclaration.Declaration.TypeParameters);
+        foreach (var declaration in declarations)
+        {
+            foreach (var parameter in declaration.Declaration.TypeParameters)
+            {
+                if (!effectiveParameters.Any(existing =>
+                        string.Equals(existing.Name.Value, parameter.Name.Value, StringComparison.Ordinal)))
+                {
+                    effectiveParameters.Add(parameter);
+                }
+            }
+        }
+
+        if (effectiveParameters.Count != baseDeclaration.Declaration.TypeParameters.Count)
+        {
+            merged.SetEffectiveTypeParameters(effectiveParameters);
+        }
+
+        foreach (var declaration in declarations)
+        {
+            if (!ReferenceEquals(declaration.Declaration, baseDeclaration.Declaration))
+            {
+                merged.AddMergedDeclaration(declaration.Declaration, declaration.Resolver);
+            }
+        }
+
+        return merged;
     }
 
     internal NamespaceScope? GetProgramNamespaceScope(string name)

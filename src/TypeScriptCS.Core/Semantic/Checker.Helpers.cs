@@ -397,7 +397,7 @@ public sealed partial class Checker
         // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
         // internal/checker/checker.go areTypeParametersIdentical accepts an augmentation
         // whose arity lies between the canonical declaration's required and maximum arity.
-        var parameters = canonical.Declaration.TypeParameters;
+        var parameters = canonical.EffectiveTypeParameters;
         var maximum = parameters.Count;
         var minimum = 0;
         for (var i = 0; i < parameters.Count; i++)
@@ -2750,7 +2750,7 @@ public sealed partial class Checker
             return false;
         }
 
-        var instantiated = arrayInterface.Declaration.TypeParameters.Count == 0
+        var instantiated = arrayInterface.EffectiveTypeParameters.Count == 0
             ? arrayInterface.Type
             : arrayInterface.Instantiate([elementType]);
         return instantiated is ObjectType arrayObject &&
@@ -11385,7 +11385,7 @@ public sealed partial class Checker
 
     private static TsType InstantiateJsxIntrinsicType(TypeSymbol symbol, TsType? hostType)
     {
-        if (symbol is InterfaceSymbol interfaceSymbol && interfaceSymbol.Declaration.TypeParameters.Count > 0)
+        if (symbol is InterfaceSymbol interfaceSymbol && interfaceSymbol.EffectiveTypeParameters.Count > 0)
         {
             return interfaceSymbol.Instantiate(hostType is null ? [] : [hostType]);
         }

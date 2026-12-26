@@ -17521,7 +17521,7 @@ public sealed partial class Checker
             if (receiverObject.GenericSymbol is InterfaceSymbol genericSymbol &&
                 receiverObject.GenericArguments is { Count: > 0 } genericArguments)
             {
-                var parameters = genericSymbol.Declaration.TypeParameters;
+                var parameters = genericSymbol.EffectiveTypeParameters;
                 for (var i = 0; i < parameters.Count && i < genericArguments.Count; i++)
                 {
                     environment[parameters[i].Name.Value] = genericArguments[i];
@@ -24606,7 +24606,7 @@ public sealed partial class Checker
                 return null;
             }
 
-            var arrayOwner = arrayInterface.Declaration.TypeParameters.Count == 0
+            var arrayOwner = arrayInterface.EffectiveTypeParameters.Count == 0
                 ? arrayInterface.Type
                 : arrayInterface.Instantiate([arrayType.ElementType]);
             if (arrayOwner is not ObjectType arrayObject)
@@ -24948,7 +24948,7 @@ public sealed partial class Checker
         string propertyName,
         out TsType propertyType)
     {
-        var instantiated = interfaceSymbol.Declaration.TypeParameters.Count == 0
+        var instantiated = interfaceSymbol.EffectiveTypeParameters.Count == 0
             ? interfaceSymbol.Type
             : interfaceSymbol.Instantiate([elementType]);
         if (instantiated is ObjectType objectType)
@@ -30207,6 +30207,14 @@ public sealed partial class Checker
             }
         }
 
+        if (_libraries is not null)
+        {
+            foreach (var module in globalModules)
+            {
+                module.Binder?.ApplyProgramNamespaceMerges(_libraries);
+            }
+        }
+
         return scope;
     }
 
@@ -30283,7 +30291,8 @@ public sealed partial class Checker
                 {
                     _libraries?.MergeProgramNamespace(
                         namespaceName.Value,
-                        namespaceBinder.CreateExportedNamespaceScope(namespaceName.Value));
+                        namespaceBinder.CreateExportedNamespaceScope(namespaceName.Value),
+                        namespaceBinder);
                     var namespaceValue = new ValueSymbol(namespaceName.Value, namespaceName.Span)
                     {
                         Type = new ModuleNamespaceType(namespaceBinder, isTypeOnlyImport: false),

@@ -5213,6 +5213,102 @@ public sealed class TypeResolver
         }
     }
 
+    internal void ReplaceNamespaceTypeSymbols(IReadOnlyDictionary<TypeSymbol, TypeSymbol> replacements)
+    {
+        if (replacements.Count == 0)
+        {
+            return;
+        }
+
+        _globalNamespaceScopes.Clear();
+        var visited = new HashSet<NamespaceScope>(ReferenceEqualityComparer.Instance);
+        foreach (var scope in _namespaces.Values)
+        {
+            ReplaceScope(scope);
+        }
+
+        foreach (var scope in _namespaceBlockScopes.Values)
+        {
+            ReplaceScope(scope);
+        }
+
+        foreach (var scope in _declarationNamespaces.Values)
+        {
+            ReplaceScope(scope);
+        }
+
+        return;
+
+        void ReplaceScope(NamespaceScope scope)
+        {
+            if (!visited.Add(scope))
+            {
+                return;
+            }
+
+            ReplaceTypes(scope.Types);
+            ReplaceTypes(scope.ExportedTypes);
+            foreach (var nested in scope.Namespaces.Values)
+            {
+                ReplaceScope(nested);
+            }
+
+            if (scope.Parent is not null)
+            {
+                ReplaceScope(scope.Parent);
+            }
+
+            if (scope.BlockParent is not null)
+            {
+                ReplaceScope(scope.BlockParent);
+            }
+        }
+
+        void ReplaceTypes(Dictionary<string, TypeSymbol> types)
+        {
+            foreach (var pair in types.ToArray())
+            {
+                if (replacements.TryGetValue(pair.Value, out var replacement))
+                {
+                    types[pair.Key] = replacement;
+                }
+            }
+        }
+    }
+
+    internal void ApplyProgramNamespaceExports(
+        string namespaceName,
+        IReadOnlyDictionary<string, TypeSymbol> exportedTypes)
+    {
+        if (!_namespaces.TryGetValue(namespaceName, out var scope))
+        {
+            return;
+        }
+
+        scope = ResolveNamespaceAlias(scope);
+        foreach (var pair in exportedTypes)
+        {
+            if (scope.Types.TryGetValue(pair.Key, out var existing))
+            {
+                if (!scope.ExportedTypes.ContainsKey(pair.Key) || ReferenceEquals(existing, pair.Value))
+                {
+                    // Keep non-exported local declarations as local shadows. Exported
+                    // namespace members receive the cross-file canonical symbol.
+                    continue;
+                }
+
+                scope.Types[pair.Key] = pair.Value;
+                scope.ExportedTypes[pair.Key] = pair.Value;
+                continue;
+            }
+
+            scope.Types[pair.Key] = pair.Value;
+            scope.ExportedTypes[pair.Key] = pair.Value;
+        }
+
+        _globalNamespaceScopes.Clear();
+    }
+
     internal void RegisterNamespaceAlias(
         IReadOnlyList<string> namespacePath,
         string aliasName,
@@ -6815,7 +6911,7 @@ public sealed class TypeResolver
             return;
         }
 
-        var instantiated = arrayInterface.Declaration.TypeParameters.Count == 0
+        var instantiated = arrayInterface.EffectiveTypeParameters.Count == 0
             ? arrayInterface.Type
             : arrayInterface.Instantiate([arrayType.ElementType]);
         if (instantiated is not ObjectType arrayObject)
@@ -6933,7 +7029,7 @@ public sealed class TypeResolver
             return null;
         }
 
-        var instantiated = arrayInterface.Declaration.TypeParameters.Count == 0
+        var instantiated = arrayInterface.EffectiveTypeParameters.Count == 0
             ? arrayInterface.Type
             : arrayInterface.Instantiate([arrayType.ElementType]);
         return instantiated is ObjectType arrayObject
@@ -10249,7 +10345,7 @@ public sealed class TypeResolver
         symbol = unwrapped;
         var typeParameters = symbol switch
         {
-            InterfaceSymbol scannedInterface => scannedInterface.Declaration.TypeParameters,
+            InterfaceSymbol scannedInterface => scannedInterface.EffectiveTypeParameters,
             ClassSymbol scannedClass => scannedClass.Declaration.TypeParameters,
             TypeAliasSymbol aliasSymbol => aliasSymbol.Declaration.TypeParameters,
             _ => null,
@@ -10302,12 +10398,12 @@ public sealed class TypeResolver
         {
             var completedArguments = interfaceSymbol.Resolver.CompleteInterfaceTypeArguments(
                 interfaceSymbol,
-                interfaceSymbol.Declaration.TypeParameters,
+                interfaceSymbol.EffectiveTypeParameters,
                 arguments);
             return TypeRelations.WithInstantiationIdentity(
                 interfaceSymbol.Instantiate(completedArguments),
                 interfaceSymbol,
-                interfaceSymbol.Declaration.TypeParameters,
+                interfaceSymbol.EffectiveTypeParameters,
                 completedArguments);
         }
 
@@ -13695,7 +13791,7 @@ public sealed class TypeResolver
 
         var typeParameters = symbol switch
         {
-            InterfaceSymbol interfaceSymbol => interfaceSymbol.Declaration.TypeParameters,
+            InterfaceSymbol interfaceSymbol => interfaceSymbol.EffectiveTypeParameters,
             ClassSymbol classSymbol => classSymbol.Declaration.TypeParameters,
             TypeAliasSymbol aliasSymbol => aliasSymbol.Declaration.TypeParameters,
             _ => null,
