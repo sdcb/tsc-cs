@@ -76,6 +76,11 @@ public sealed class DeclarationEmitterResidualRegressionTests
             "    x: [number, number, number];\n" +
             "};\n",
             EmitDeclaration("export const { x: [a, ...rest] } = { x: [1, 2, 3] };\n"));
+        Assert.Equal(
+            "export declare const { x: [...rest] }: {\n" +
+            "    x: number[];\n" +
+            "};\n",
+            EmitDeclaration("export const { x: [...rest] } = { x: [1, 2, 3] };\n"));
 
         Assert.Equal(
             "export declare const [...a]: number[];\n",

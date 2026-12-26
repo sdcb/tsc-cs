@@ -121,9 +121,14 @@ public sealed partial class DeclarationEmitter
         NameSyntax bindingName,
         InferenceScope? scope)
     {
-        if (bindingName is ArrayBindingPatternSyntax &&
+        if (bindingName is ArrayBindingPatternSyntax arrayBindingPattern &&
             expression is ArrayLiteralExpressionSyntax arrayLiteral)
         {
+            if (arrayBindingPattern.Elements.Count == 1 && arrayBindingPattern.Elements[0].IsRest)
+            {
+                return InferArrayLiteralType(arrayLiteral, scope);
+            }
+
             return InferArrayBindingLiteralType(arrayLiteral, scope);
         }
 
