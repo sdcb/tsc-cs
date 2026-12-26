@@ -14949,6 +14949,7 @@ public sealed partial class Checker
                         isRest: false,
                         out _,
                         out _,
+                        out _,
                         out _);
                 for (var index = 0; index < arrayPattern.Elements.Count; index++)
                 {
@@ -14960,6 +14961,7 @@ public sealed partial class Checker
                             index,
                             element.IsRest,
                             out var resolvedElementType,
+                            out _,
                             out _,
                             out _))
                     {
@@ -28292,6 +28294,7 @@ public sealed partial class Checker
                 isRest: false,
                 out _,
                 out _,
+                out _,
                 out _);
             if (!isIterable)
             {
@@ -28309,13 +28312,18 @@ public sealed partial class Checker
                         element.IsRest,
                         out var resolvedElementType,
                         out var tupleOutOfBounds,
-                        out var tuple))
+                        out var tuple,
+                        out var unionTupleOutOfBounds))
                 {
-                    if (tupleOutOfBounds && tuple is not null)
+                    if (element.Initializer is null)
                     {
-                        if (element.Initializer is null)
+                        if (tupleOutOfBounds && tuple is not null)
                         {
                             ReportDestructuringTupleIndexError(tuple, index, element.Name.Span);
+                        }
+                        else if (unionTupleOutOfBounds is not null)
+                        {
+                            ReportDestructuringUnionTupleIndexError(unionTupleOutOfBounds, index, element.Name.Span);
                         }
                     }
 
@@ -28568,66 +28576,10 @@ public sealed partial class Checker
             isRest,
             out var elementType,
             out _,
+            out _,
             out _)
             ? elementType
             : PrimitiveType.Any;
-
-    private TsType ResolveArrayBindingElementTypeCore(
-        TsType type,
-        int index,
-        bool missingAsUndefined)
-    {
-        type = TypeRelations.Materialize(type);
-        if (type is UnionType union)
-        {
-            var parts = union.Types
-                .Select(member => ResolveArrayBindingElementTypeCore(TypeRelations.Materialize(member), index, missingAsUndefined: true))
-                .Where(static part => part is not PrimitiveType { IsNever: true })
-                .ToArray();
-            return parts.Length == 0
-                ? PrimitiveType.Never
-                : parts.Length == 1 ? parts[0] : new UnionType(parts);
-        }
-
-        if (type is TypeParameterType { Constraint: not null } parameter)
-        {
-            return ResolveArrayBindingElementTypeCore(parameter.Constraint, index, missingAsUndefined);
-        }
-
-        if (type is ArrayType array)
-        {
-            return array.ElementType;
-        }
-
-        if (type is TupleType tuple && tuple.ElementTypes.Count > 0)
-        {
-            if (index < tuple.ElementTypes.Count)
-            {
-                var element = tuple.ElementTypes[index];
-                return tuple.IsRestElement(index) &&
-                    TryGetIterableElementType(element, out var projectedRestElement)
-                    ? projectedRestElement
-                    : element;
-            }
-
-            var lastIndex = tuple.ElementTypes.Count - 1;
-            var last = tuple.ElementTypes[^1];
-            if (tuple.IsRestElement(lastIndex) &&
-                TryGetIterableElementType(last, out var projectedTrailingRestElement))
-            {
-                return projectedTrailingRestElement;
-            }
-
-            return last is ArrayType rest ? rest.ElementType : last;
-        }
-
-        if (type is PrimitiveType { DisplayName: "null" or "undefined" })
-        {
-            return PrimitiveType.Undefined;
-        }
-
-        return missingAsUndefined ? PrimitiveType.Undefined : PrimitiveType.Any;
-    }
 
     private TsType CheckAssertion(AsExpressionSyntax assertion, TsType? contextualType = null)
     {
@@ -30547,6 +30499,7 @@ public sealed partial class Checker
                 isRest: false,
                 out _,
                 out _,
+                out _,
                 out _);
             if (!isIterable)
             {
@@ -30564,13 +30517,18 @@ public sealed partial class Checker
                         element.IsRest,
                         out var resolvedElementType,
                         out var tupleOutOfBounds,
-                        out var tuple))
+                        out var tuple,
+                        out var unionTupleOutOfBounds))
                 {
-                    if (tupleOutOfBounds && tuple is not null)
+                    if (element.Initializer is null)
                     {
-                        if (element.Initializer is null)
+                        if (tupleOutOfBounds && tuple is not null)
                         {
                             ReportDestructuringTupleIndexError(tuple, index, element.Name.Span);
+                        }
+                        else if (unionTupleOutOfBounds is not null)
+                        {
+                            ReportDestructuringUnionTupleIndexError(unionTupleOutOfBounds, index, element.Name.Span);
                         }
                     }
 

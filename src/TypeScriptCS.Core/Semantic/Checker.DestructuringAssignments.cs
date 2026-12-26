@@ -429,6 +429,7 @@ public sealed partial class Checker
             isRest: false,
             out _,
             out _,
+            out _,
             out _);
         if (!isIterable)
         {
@@ -485,12 +486,18 @@ public sealed partial class Checker
                         isRest: true,
                         out var resolvedRestType,
                         out _,
+                        out _,
                         out _)
                     ? resolvedRestType
                     : PrimitiveType.Any;
-                var restUpdates = flowUpdates is null
-                    ? null
-                    : new List<DestructuringAssignmentFlowUpdate>();
+                if (materializedSource.IsAny)
+                {
+                    // Provenance: pinned typescript-go internal/checker/checker.go
+                    // checkArrayLiteralAssignment creates an array of the iterated element type
+                    // for an array rest assignment, even when the source type is any.
+                    restType = new ArrayType(PrimitiveType.Any);
+                }
+                var restUpdates = new List<DestructuringAssignmentFlowUpdate>();
                 CheckDestructuringAssignmentPattern(
                     spread.Expression,
                     restType,
@@ -498,30 +505,38 @@ public sealed partial class Checker
                     patternDepth: patternDepth,
                     flowUpdates: restUpdates,
                     isObjectRestTarget: isObjectRestTarget);
-                if (restUpdates is not null && flowUpdates is not null)
+                var shouldAppendRestUpdates = true;
+                if (!isObjectRestTarget)
                 {
-                    if (!isObjectRestTarget)
+                    var oracleRestFlowType = GetDestructuringArrayRestFlowType(
+                        materializedSource,
+                        restType);
+                    if (!FlowTypesMatch(oracleRestFlowType, restType))
                     {
-                        var oracleRestFlowType = GetDestructuringArrayRestFlowType(
-                            materializedSource,
-                            restType);
-                        if (!FlowTypesMatch(oracleRestFlowType, restType))
+                        var restTarget = UnwrapParentheses(spread.Expression);
+                        if (restTarget is IdentifierExpressionSyntax or
+                            PropertyAccessExpressionSyntax or
+                            ElementAccessExpressionSyntax)
                         {
-                            var restTarget = UnwrapParentheses(spread.Expression);
-                            if (restTarget is IdentifierExpressionSyntax or
-                                PropertyAccessExpressionSyntax or
-                                ElementAccessExpressionSyntax)
+                            foreach (var update in restUpdates)
                             {
-                                foreach (var update in restUpdates)
+                                var retyped = RetypeDestructuringAssignmentFlowUpdate(
+                                    update,
+                                    oracleRestFlowType);
+                                if (flowUpdates is not null)
                                 {
-                                    flowUpdates.Add(RetypeDestructuringAssignmentFlowUpdate(
-                                        update,
-                                        oracleRestFlowType));
+                                    flowUpdates.Add(retyped);
                                 }
-
-                                continue;
+                                else
+                                {
+                                    ApplyDestructuringAssignmentFlowUpdate(_flow, retyped);
+                                }
                             }
 
+                            shouldAppendRestUpdates = false;
+                        }
+                        else
+                        {
                             var canReuseTupleSliceUpdates =
                                 restTarget is ArrayLiteralExpressionSyntax &&
                                 materializedSource is TupleType tupleSource &&
@@ -530,13 +545,13 @@ public sealed partial class Checker
                                 oracleRestFlowType is ArrayType arrayRestFlowType &&
                                 tupleSource.ElementTypes.All(elementType =>
                                     FlowTypesMatch(elementType, arrayRestFlowType.ElementType));
-                            if (!canReuseTupleSliceUpdates)
-                            {
-                                continue;
-                            }
+                            shouldAppendRestUpdates = canReuseTupleSliceUpdates;
                         }
                     }
+                }
 
+                if (shouldAppendRestUpdates && flowUpdates is not null)
+                {
                     flowUpdates.AddRange(restUpdates);
                 }
 
@@ -551,20 +566,25 @@ public sealed partial class Checker
                     isRest: false,
                     out var resolvedElementType,
                     out var tupleOutOfBounds,
-                    out var tuple))
+                    out var tuple,
+                    out var unionTupleOutOfBounds))
             {
-                if (tupleOutOfBounds && tuple is not null)
+                var hasDefault = UnwrapParentheses(element) is BinaryExpressionSyntax
                 {
-                    var hasDefault = UnwrapParentheses(element) is BinaryExpressionSyntax
-                    {
-                        OperatorToken: SyntaxKind.EqualsToken,
-                    } or AssignmentExpressionSyntax
-                    {
-                        OperatorToken: SyntaxKind.EqualsToken,
-                    };
-                    if (!hasDefault)
+                    OperatorToken: SyntaxKind.EqualsToken,
+                } or AssignmentExpressionSyntax
+                {
+                    OperatorToken: SyntaxKind.EqualsToken,
+                };
+                if (!hasDefault)
+                {
+                    if (tupleOutOfBounds && tuple is not null)
                     {
                         ReportDestructuringTupleIndexError(tuple, i, element.Span);
+                    }
+                    else if (unionTupleOutOfBounds is not null)
+                    {
+                        ReportDestructuringUnionTupleIndexError(unionTupleOutOfBounds, i, element.Span);
                     }
                 }
 
@@ -835,50 +855,17 @@ public sealed partial class Checker
         }
     }
 
-    private TsType GetDestructuringElementType(TsType rawSource, int index)
-    {
-        var source = TypeRelations.Materialize(rawSource);
-        switch (source)
-        {
-            case ArrayType array:
-                return TypeRelations.Materialize(array.ElementType);
-            case TupleType tuple:
-                if (index < tuple.ElementTypes.Count)
-                {
-                    var element = TypeRelations.Materialize(tuple.ElementTypes[index]);
-                    if (tuple.IsOptionalElement(index) && StrictNullChecks)
-                    {
-                        return CombineDestructuringTypes(element, PrimitiveType.Undefined);
-                    }
-
-                    return element;
-                }
-
-                return tuple.ElementTypes.Count > 0
-                    ? TypeRelations.Materialize(tuple.ElementTypes[^1])
-                    : PrimitiveType.Undefined;
-            case PrimitiveType { IsAny: true }:
-                return PrimitiveType.Any;
-            case PrimitiveType { DisplayName: "string" }:
-                return PrimitiveType.String;
-            case UnionType union:
-                var members = new List<TsType>(union.Types.Count);
-                foreach (var member in union.Types)
-                {
-                    var element = GetDestructuringElementType(member, index);
-                    if (!element.IsNever && element is not PrimitiveType { DisplayName: "undefined" })
-                    {
-                        members.Add(element);
-                    }
-                }
-
-                return members.Count == 0
-                    ? PrimitiveType.Any
-                    : CombineDestructuringTypes(members.ToArray());
-            default:
-                return PrimitiveType.Any;
-        }
-    }
+    private TsType GetDestructuringElementType(TsType rawSource, int index) =>
+        TryResolveDestructuringElementType(
+            rawSource,
+            index,
+            isRest: false,
+            out var elementType,
+            out _,
+            out _,
+            out _)
+            ? elementType
+            : PrimitiveType.Any;
 
     private TsType GetDestructuringPropertyType(TsType rawSource, string propertyName)
     {
@@ -1001,10 +988,12 @@ public sealed partial class Checker
         bool isRest,
         out TsType elementType,
         out bool tupleOutOfBounds,
-        out TupleType? tuple)
+        out TupleType? tuple,
+        out UnionType? unionTupleOutOfBounds)
     {
         tupleOutOfBounds = false;
         tuple = null;
+        unionTupleOutOfBounds = null;
         var source = TypeRelations.Materialize(rawSource);
         if (source.IsAny || source is ErrorType)
         {
@@ -1020,7 +1009,245 @@ public sealed partial class Checker
                 isRest,
                 out elementType,
                 out tupleOutOfBounds,
-                out tuple);
+                out tuple,
+                out unionTupleOutOfBounds);
+        }
+
+        var tupleMembers = new List<TupleType>();
+        if (TryCollectDestructuringTupleMembers(source, tupleMembers))
+        {
+            if (isRest)
+            {
+                var slices = new TsType[tupleMembers.Count];
+                for (var i = 0; i < tupleMembers.Count; i++)
+                {
+                    slices[i] = SliceTupleForDestructuring(tupleMembers[i], index);
+                }
+
+                elementType = CombineDestructuringTypes(slices);
+                return true;
+            }
+
+            var hasFixedNumericProperty = false;
+            for (var i = 0; i < tupleMembers.Count; i++)
+            {
+                if (index >= 0 && index < GetDestructuringTupleFixedLength(tupleMembers[i]))
+                {
+                    hasFixedNumericProperty = true;
+                    break;
+                }
+            }
+
+            if (tupleMembers.Count > 1 && hasFixedNumericProperty)
+            {
+                // Provenance: pinned typescript-go internal/checker/checker.go
+                // createUnionOrIntersectionProperty creates a non-partial numeric property
+                // from fixed tuple elements plus each remaining tuple's rest type.
+                var propertyParts = new TsType[tupleMembers.Count];
+                for (var i = 0; i < tupleMembers.Count; i++)
+                {
+                    var member = tupleMembers[i];
+                    propertyParts[i] = index >= 0 && index < GetDestructuringTupleFixedLength(member)
+                        ? GetDestructuringTupleElementType(member, index)
+                        : FindDestructuringTupleRestIndex(member) >= 0
+                            ? GetDestructuringTupleRestType(member)
+                            : PrimitiveType.Undefined;
+                }
+
+                elementType = CombineDestructuringTypes(propertyParts);
+                return true;
+            }
+
+            var projected = new TsType[tupleMembers.Count];
+            var anyOutOfBounds = false;
+            var anyVariable = false;
+            var maxFixedArity = 0;
+            for (var i = 0; i < tupleMembers.Count; i++)
+            {
+                var member = tupleMembers[i];
+                if (FindDestructuringTupleRestIndex(member) >= 0)
+                {
+                    anyVariable = true;
+                }
+                else
+                {
+                    maxFixedArity = Math.Max(maxFixedArity, member.ElementTypes.Count);
+                }
+
+                projected[i] = ProjectDestructuringTupleElement(member, index, out var memberOutOfBounds);
+                anyOutOfBounds |= memberOutOfBounds;
+            }
+
+            elementType = CombineDestructuringTypes(projected);
+            if (tupleMembers.Count == 1)
+            {
+                tuple = tupleMembers[0];
+                tupleOutOfBounds = anyOutOfBounds;
+            }
+            else if (!anyVariable && index >= maxFixedArity)
+            {
+                // Provenance: pinned typescript-go internal/checker/checker.go
+                // getPropertyTypeForIndexType reports TS2339 when no member of a union
+                // of fixed tuples has the requested numeric property.
+                unionTupleOutOfBounds = source as UnionType;
+            }
+
+            return true;
+        }
+
+        if (!isRest &&
+            source is UnionType arrayLikeUnion &&
+            arrayLikeUnion.Types.All(static member => IsDestructuringArrayLikeSource(member)))
+        {
+            // Provenance: pinned typescript-go internal/checker/checker.go
+            // getPropertyTypeForIndexType and createUnionOrIntersectionProperty keep
+            // per-member numeric projections for array-like unions. When no constituent
+            // declares the numeric property, the union's numeric index signature is used.
+            var members = new TsType[arrayLikeUnion.Types.Count];
+            for (var i = 0; i < members.Length; i++)
+            {
+                members[i] = UnwrapDestructuringArrayLikeSource(arrayLikeUnion.Types[i]);
+            }
+
+            var hasFixedNumericProperty = false;
+            for (var i = 0; i < members.Length; i++)
+            {
+                if (members[i] is TupleType memberTuple &&
+                    index >= 0 &&
+                    index < GetDestructuringTupleFixedLength(memberTuple))
+                {
+                    hasFixedNumericProperty = true;
+                    break;
+                }
+            }
+
+            var parts = new List<TsType>(members.Length);
+            foreach (var member in members)
+            {
+                if (member is TupleType memberTuple)
+                {
+                    if (index >= 0 && index < GetDestructuringTupleFixedLength(memberTuple))
+                    {
+                        parts.Add(GetDestructuringTupleElementType(memberTuple, index));
+                    }
+                    else if (hasFixedNumericProperty)
+                    {
+                        parts.Add(FindDestructuringTupleRestIndex(memberTuple) >= 0
+                            ? GetDestructuringTupleRestType(memberTuple)
+                            : PrimitiveType.Undefined);
+                    }
+                    else
+                    {
+                        parts.Add(GetForOfTupleElementType(memberTuple));
+                    }
+                }
+                else if (member is ArrayType array)
+                {
+                    parts.Add(array.ElementType);
+                }
+            }
+
+            elementType = CombineDestructuringTypes(parts.ToArray());
+            if (!hasFixedNumericProperty)
+            {
+                elementType = AddDestructuringUncheckedUndefined(elementType);
+            }
+
+            return true;
+        }
+
+        if (!TryGetDestructuringIteratedElementType(source, out var iteratedElementType))
+        {
+            elementType = PrimitiveType.Any;
+            return false;
+        }
+
+        elementType = isRest
+            ? new ArrayType(iteratedElementType)
+            : AddDestructuringUncheckedUndefined(iteratedElementType);
+        return true;
+    }
+
+    private static bool IsDestructuringArrayLikeSource(TsType rawSource)
+    {
+        return UnwrapDestructuringArrayLikeSource(rawSource) switch
+        {
+            ArrayType or TupleType => true,
+            _ => false,
+        };
+    }
+
+    private static TsType UnwrapDestructuringArrayLikeSource(TsType rawSource)
+    {
+        var source = TypeRelations.Materialize(rawSource);
+        return source is TypeParameterType { Constraint: not null } parameter
+            ? UnwrapDestructuringArrayLikeSource(parameter.Constraint)
+            : source;
+    }
+
+    private static int GetDestructuringTupleFixedLength(TupleType tuple)
+    {
+        var restIndex = FindDestructuringTupleRestIndex(tuple);
+        return restIndex >= 0 ? restIndex : tuple.ElementTypes.Count;
+    }
+
+    private bool TryCollectDestructuringTupleMembers(TsType rawSource, List<TupleType> tuples)
+    {
+        var source = TypeRelations.Materialize(rawSource);
+        if (source is TypeParameterType { Constraint: not null } parameter)
+        {
+            return TryCollectDestructuringTupleMembers(parameter.Constraint, tuples);
+        }
+
+        if (source is TupleType tuple)
+        {
+            tuples.Add(tuple);
+            return true;
+        }
+
+        if (source is not UnionType union)
+        {
+            return false;
+        }
+
+        var members = new List<TupleType>(union.Types.Count);
+        foreach (var unionMember in union.Types)
+        {
+            var member = TypeRelations.Materialize(unionMember);
+            if (!StrictNullChecks &&
+                member is PrimitiveType { DisplayName: "null" or "undefined" })
+            {
+                continue;
+            }
+
+            if (!TryCollectDestructuringTupleMembers(member, members))
+            {
+                return false;
+            }
+        }
+
+        tuples.AddRange(members);
+        return members.Count > 0;
+    }
+
+    private bool TryGetDestructuringIteratedElementType(TsType rawSource, out TsType elementType)
+    {
+        var source = TypeRelations.Materialize(rawSource);
+        if (source.IsAny || source is ErrorType)
+        {
+            elementType = PrimitiveType.Any;
+            return true;
+        }
+
+        if (source is TypeParameterType { Constraint: not null } parameter)
+        {
+            return TryGetDestructuringIteratedElementType(parameter.Constraint, out elementType);
+        }
+
+        if (source is TupleType tuple)
+        {
+            elementType = GetForOfTupleElementType(tuple);
+            return true;
         }
 
         if (source is UnionType union)
@@ -1035,13 +1262,7 @@ public sealed partial class Checker
                     continue;
                 }
 
-                if (!TryResolveDestructuringElementType(
-                        materializedMember,
-                        index,
-                        isRest,
-                        out var memberType,
-                        out _,
-                        out _))
+                if (!TryGetDestructuringIteratedElementType(materializedMember, out var memberType))
                 {
                     elementType = PrimitiveType.Any;
                     return false;
@@ -1056,65 +1277,88 @@ public sealed partial class Checker
             return true;
         }
 
-        if (source is TupleType sourceTuple)
+        return TryGetIterableElementType(source, out elementType);
+    }
+
+    private TsType ProjectDestructuringTupleElement(TupleType tuple, int index, out bool outOfBounds)
+    {
+        outOfBounds = false;
+        var restIndex = FindDestructuringTupleRestIndex(tuple);
+        if (restIndex >= 0)
         {
-            tuple = sourceTuple;
-            if (isRest)
+            if (index >= 0 && index < restIndex)
             {
-                elementType = SliceTupleForDestructuring(sourceTuple, index);
-                return true;
+                return GetDestructuringTupleElementType(tuple, index);
             }
 
-            var restIndex = FindDestructuringTupleRestIndex(sourceTuple);
-            if (restIndex >= 0 && index >= restIndex)
+            // Provenance: pinned typescript-go internal/checker/checker.go
+            // getTupleElementTypeOutOfStartCount projects every position at or after the
+            // first variable element from the tuple's rest type.
+            var restType = GetDestructuringTupleRestType(tuple);
+            if (NoUncheckedIndexedAccess && index >= GetDestructuringTupleTotalFixedElementCount(tuple))
             {
-                elementType = ProjectDestructuringRestElement(sourceTuple.ElementTypes[restIndex]);
-                return true;
+                return CombineDestructuringTypes(restType, PrimitiveType.Undefined);
             }
 
-            if (index >= 0 && index < sourceTuple.ElementTypes.Count)
-            {
-                elementType = sourceTuple.ElementTypes[index];
-                if (sourceTuple.IsOptionalElement(index))
-                {
-                    elementType = CombineDestructuringTypes(elementType, PrimitiveType.Undefined);
-                }
+            return restType;
+        }
 
-                return true;
+        if (index >= 0 && index < tuple.ElementTypes.Count)
+        {
+            return GetDestructuringTupleElementType(tuple, index);
+        }
+
+        outOfBounds = true;
+        return PrimitiveType.Undefined;
+    }
+
+    private static TsType GetDestructuringTupleElementType(TupleType tuple, int index)
+    {
+        var element = tuple.ElementTypes[index];
+        return tuple.IsOptionalElement(index)
+            ? CombineDestructuringTypes(element, PrimitiveType.Undefined)
+            : element;
+    }
+
+    private static TsType GetDestructuringTupleRestType(TupleType tuple)
+    {
+        var restIndex = FindDestructuringTupleRestIndex(tuple);
+        if (restIndex < 0)
+        {
+            return PrimitiveType.Never;
+        }
+
+        var parts = new List<TsType>(tuple.ElementTypes.Count - restIndex);
+        for (var i = restIndex; i < tuple.ElementTypes.Count; i++)
+        {
+            parts.Add(tuple.IsRestElement(i)
+                ? ProjectDestructuringRestElement(tuple.ElementTypes[i])
+                : GetDestructuringTupleElementType(tuple, i));
+        }
+
+        return CombineDestructuringTypes(parts.ToArray());
+    }
+
+    private static int GetDestructuringTupleTotalFixedElementCount(TupleType tuple)
+    {
+        var restIndex = FindDestructuringTupleRestIndex(tuple);
+        if (restIndex < 0)
+        {
+            return tuple.ElementTypes.Count;
+        }
+
+        var trailingFixed = 0;
+        for (var i = tuple.ElementTypes.Count - 1; i >= restIndex; i--)
+        {
+            if (tuple.IsRestElement(i))
+            {
+                break;
             }
 
-            tupleOutOfBounds = true;
-            elementType = PrimitiveType.Undefined;
-            return true;
+            trailingFixed++;
         }
 
-        if (source is ArrayType sourceArray)
-        {
-            elementType = isRest
-                ? new ArrayType(sourceArray.ElementType)
-                : AddDestructuringUncheckedUndefined(sourceArray.ElementType);
-            return true;
-        }
-
-        if (source is PrimitiveType { DisplayName: "string" } ||
-            source is LiteralType { BaseType.DisplayName: "string" })
-        {
-            elementType = isRest
-                ? new ArrayType(PrimitiveType.String)
-                : PrimitiveType.String;
-            return true;
-        }
-
-        if (TryGetIterableElementType(source, out var iterableElementType))
-        {
-            elementType = isRest
-                ? new ArrayType(iterableElementType)
-                : AddDestructuringUncheckedUndefined(iterableElementType);
-            return true;
-        }
-
-        elementType = PrimitiveType.Any;
-        return false;
+        return restIndex + trailingFixed;
     }
 
     private TsType AddDestructuringUncheckedUndefined(TsType elementType)
@@ -1287,18 +1531,24 @@ public sealed partial class Checker
     private static TsType SliceTupleForDestructuring(TupleType tuple, int start)
     {
         start = Math.Max(0, start);
+        var arity = tuple.ElementTypes.Count;
         var restIndex = FindDestructuringTupleRestIndex(tuple);
-        if (restIndex >= 0 && start >= restIndex)
+        var fixedLength = restIndex >= 0 ? restIndex : arity;
+        if (start > fixedLength)
         {
-            return new ArrayType(ProjectDestructuringRestElement(tuple.ElementTypes[restIndex]));
+            // Provenance: pinned typescript-go internal/checker/relater.go sliceTupleType
+            // returns the tuple's rest array once the slice starts beyond its fixed prefix.
+            return restIndex >= 0
+                ? new ArrayType(GetDestructuringTupleRestType(tuple))
+                : new TupleType([]);
         }
 
-        if (start >= tuple.ElementTypes.Count)
+        if (start >= arity)
         {
             return new TupleType([]);
         }
 
-        var count = tuple.ElementTypes.Count - start;
+        var count = arity - start;
         var elementTypes = tuple.ElementTypes.Skip(start).ToArray();
         var optionalElements = tuple.OptionalElements is null
             ? null
@@ -1311,7 +1561,7 @@ public sealed partial class Checker
             : tuple.RestElements.Skip(start).Take(count).ToArray();
         return new TupleType(
             elementTypes,
-            tuple.IsReadonly,
+            isReadonly: false,
             optionalElements,
             declaredElementTypes,
             restElements);
@@ -1570,6 +1820,20 @@ public sealed partial class Checker
                     tuple.DisplayName,
                     tuple.ElementTypes.Count,
                     index.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+        }
+    }
+
+    private void ReportDestructuringUnionTupleIndexError(UnionType tupleUnion, int index, TextSpan span)
+    {
+        if (_reportedTupleDestructuringErrors.Add((span.Start, index)))
+        {
+            Report(
+                span,
+                2339,
+                DiagnosticMessages.Format(
+                    2339,
+                    index.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    tupleUnion.DisplayName));
         }
     }
 }

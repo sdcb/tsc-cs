@@ -24,7 +24,8 @@ internal static class TestCompiler
         bool? allowUnusedLabels = null,
         bool? allowUnreachableCode = null,
         bool? noImplicitReturns = null,
-        bool? noImplicitAny = null)
+        bool? noImplicitAny = null,
+        bool? noUncheckedIndexedAccess = null)
     {
         var result = CompileSingleFile(
             source,
@@ -37,7 +38,8 @@ internal static class TestCompiler
             allowUnusedLabels,
             allowUnreachableCode,
             noImplicitReturns,
-            noImplicitAny);
+            noImplicitAny,
+            noUncheckedIndexedAccess);
         var diagnostics = sortByFile
             ? result.Diagnostics
                 .OrderBy(static diagnostic => diagnostic.FilePath, StringComparer.Ordinal)
@@ -61,7 +63,8 @@ internal static class TestCompiler
         bool? allowUnusedLabels = null,
         bool? allowUnreachableCode = null,
         bool? noImplicitReturns = null,
-        bool? noImplicitAny = null)
+        bool? noImplicitAny = null,
+        bool? noUncheckedIndexedAccess = null)
     {
         var result = CompileSingleFile(
             source,
@@ -74,7 +77,8 @@ internal static class TestCompiler
             allowUnusedLabels,
             allowUnreachableCode,
             noImplicitReturns,
-            noImplicitAny);
+            noImplicitAny,
+            noUncheckedIndexedAccess);
         var diagnostics = sortByFile
             ? result.Diagnostics
                 .OrderBy(static diagnostic => diagnostic.FilePath, StringComparer.Ordinal)
@@ -123,7 +127,8 @@ internal static class TestCompiler
         bool? allowUnusedLabels = null,
         bool? allowUnreachableCode = null,
         bool? noImplicitReturns = null,
-        bool? noImplicitAny = null)
+        bool? noImplicitAny = null,
+        bool? noUncheckedIndexedAccess = null)
     {
         var compilerOptions = new Dictionary<string, object?>
         {
@@ -174,6 +179,11 @@ internal static class TestCompiler
         if (noImplicitAny.HasValue)
         {
             compilerOptions["noImplicitAny"] = noImplicitAny.Value;
+        }
+
+        if (noUncheckedIndexedAccess.HasValue)
+        {
+            compilerOptions["noUncheckedIndexedAccess"] = noUncheckedIndexedAccess.Value;
         }
 
         var config = JsonSerializer.Serialize(new Dictionary<string, object?>
