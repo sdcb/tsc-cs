@@ -312,11 +312,23 @@ public static partial class ProjectLoader
             catch (Exception exception) when (
                 exception is ArgumentException or NotSupportedException or PathTooLongException)
             {
-                return spec;
+                return CombinePathText(configDirectory, normalized);
             }
         }
 
         return spec;
+    }
+
+    internal static string CombinePathText(string baseDirectory, string path)
+    {
+        var normalizedPath = path.Replace('\\', '/');
+        if (normalizedPath.StartsWith('/', StringComparison.Ordinal) ||
+            normalizedPath.Length >= 2 && char.IsAsciiLetter(normalizedPath[0]) && normalizedPath[1] == ':')
+        {
+            return NormalizeAbsolutePattern(normalizedPath);
+        }
+
+        return NormalizeAbsolutePattern(baseDirectory.Replace('\\', '/') + "/" + normalizedPath);
     }
 
     private static IReadOnlyList<string> ReadExtends(JsonElement root)
@@ -388,7 +400,15 @@ public static partial class ProjectLoader
             normalized.StartsWith("." + Path.DirectorySeparatorChar, StringComparison.Ordinal) ||
             normalized.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal))
         {
-            return ResolveConfigCandidate(Path.GetFullPath(Path.Combine(configDirectory, normalized)));
+            try
+            {
+                return ResolveConfigCandidate(Path.GetFullPath(Path.Combine(configDirectory, normalized)));
+            }
+            catch (Exception exception) when (
+                exception is ArgumentException or NotSupportedException or PathTooLongException)
+            {
+                return null;
+            }
         }
 
         for (var directory = new DirectoryInfo(configDirectory); directory is not null; directory = directory.Parent)

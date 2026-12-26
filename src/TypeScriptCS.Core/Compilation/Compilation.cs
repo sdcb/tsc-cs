@@ -672,10 +672,18 @@ public sealed partial class Compiler
         string? rootDirectory;
         if (options.RootDir is not null)
         {
-            rootDirectory = Path.GetFullPath(
-                Path.IsPathRooted(options.RootDir)
-                    ? options.RootDir
-                    : Path.Combine(project.Directory, options.RootDir));
+            try
+            {
+                rootDirectory = Path.GetFullPath(
+                    Path.IsPathRooted(options.RootDir)
+                        ? options.RootDir
+                        : Path.Combine(project.Directory, options.RootDir));
+            }
+            catch (Exception exception) when (
+                exception is ArgumentException or NotSupportedException or PathTooLongException)
+            {
+                rootDirectory = ProjectLoader.CombinePathText(project.Directory, options.RootDir);
+            }
         }
         else if (!string.IsNullOrEmpty(project.ConfigPath) &&
                  (!string.IsNullOrEmpty(options.OutDir) ||

@@ -45,9 +45,19 @@ public static partial class ProjectLoader
             foreach (var file in effective.Files)
             {
                 var substituted = ReplaceConfigDirTemplate(file, projectDirectory);
-                var fullFilePath = Path.GetFullPath(
-                    Path.Combine(projectDirectory, substituted.Replace('/', Path.DirectorySeparatorChar)));
-                if (File.Exists(fullFilePath))
+                string fullFilePath;
+                try
+                {
+                    fullFilePath = Path.GetFullPath(
+                        Path.Combine(projectDirectory, substituted.Replace('/', Path.DirectorySeparatorChar)));
+                }
+                catch (Exception exception) when (
+                    exception is ArgumentException or NotSupportedException or PathTooLongException)
+                {
+                    fullFilePath = CombinePathText(projectDirectory, substituted);
+                }
+
+                if (fullFilePath.IndexOf('\0') < 0 && File.Exists(fullFilePath))
                 {
                     fullFilePath = NormalizeExistingPathCasing(fullFilePath);
                     literalFiles.Add(fullFilePath);
@@ -1072,7 +1082,19 @@ public static partial class ProjectLoader
             var firstWildcard = pattern.IndexOfAny('*', '?');
             if (firstWildcard < 0)
             {
-                var exactPath = Path.GetFullPath(ReplaceConfigDirTemplate(pattern.Replace('/', Path.DirectorySeparatorChar), projectDirectory));
+                string exactPath;
+                try
+                {
+                    exactPath = Path.GetFullPath(ReplaceConfigDirTemplate(
+                        pattern.Replace('/', Path.DirectorySeparatorChar),
+                        projectDirectory));
+                }
+                catch (Exception exception) when (
+                    exception is ArgumentException or NotSupportedException or PathTooLongException)
+                {
+                    continue;
+                }
+
                 if (File.Exists(exactPath) &&
                     includeRegexes.Any(regex => regex.IsMatch(NormalizeAbsolutePattern(exactPath))) &&
                     !excludeRegexes.Any(regex => regex.IsMatch(NormalizeAbsolutePattern(exactPath))))
