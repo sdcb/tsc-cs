@@ -69,11 +69,13 @@ public static class ModuleFormatHelpers
                 try
                 {
                     using var document = JsonDocument.Parse(File.ReadAllBytes(packageJsonPath), PackageJsonOptions);
-                    return document.RootElement.TryGetProperty("type", out var type) && type.ValueKind == JsonValueKind.String
+                    var root = document.RootElement;
+                    return root.ValueKind == JsonValueKind.Object &&
+                           root.TryGetProperty("type", out var type) && type.ValueKind == JsonValueKind.String
                         ? type.GetString()
                         : null;
                 }
-                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException)
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
                 {
                     return null;
                 }

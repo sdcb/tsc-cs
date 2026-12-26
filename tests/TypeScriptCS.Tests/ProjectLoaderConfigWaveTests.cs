@@ -1,3 +1,4 @@
+using TypeScriptCS.Compilation;
 using TypeScriptCS.Project;
 
 namespace TypeScriptCS.Tests;
@@ -738,6 +739,26 @@ public sealed class ProjectLoaderConfigWaveTests
         Assert.Empty(loaded.ConfigDiagnostics);
         Assert.False(loaded.Options.EffectiveStrict);
         Assert.Equal("es2021", loaded.Options.Target);
+    }
+
+    [Theory]
+    [InlineData("[]")]
+    [InlineData("\"x\"")]
+    [InlineData("null")]
+    [InlineData("123")]
+    public void ScalarPackageJsonRootIsIgnoredWithoutCrashing(string packageJson)
+    {
+        using var project = TemporaryProject.Create(
+            ("package.json", packageJson),
+            ("tsconfig.json", """
+                { "compilerOptions": { "module": "nodenext", "moduleResolution": "nodenext", "noEmit": true, "skipLibCheck": true }, "files": ["main.ts"] }
+                """),
+            ("main.ts", "export const x = 1;\n"));
+
+        var loaded = ProjectLoader.Load(project.Directory);
+        var result = Compiler.CompileProject(loaded, emit: false);
+
+        Assert.False(result.HasErrors);
     }
 
     private sealed class TemporaryProject : IDisposable

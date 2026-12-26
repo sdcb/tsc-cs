@@ -89,6 +89,17 @@ internal sealed class PackageJsonLookup
             {
                 using var document = JsonDocument.Parse(File.ReadAllBytes(packageJsonPath), ParseOptions);
                 var root = document.RootElement;
+                if (root.ValueKind != JsonValueKind.Object)
+                {
+                    info = new PackageJsonInfo
+                    {
+                        PackageDirectory = normalizedDirectory,
+                        PackageJsonPath = packageJsonPath,
+                        Exists = true,
+                    };
+                    return _cache.GetOrAdd(normalizedDirectory, info);
+                }
+
                 info = new PackageJsonInfo
                 {
                     PackageDirectory = normalizedDirectory,
@@ -105,7 +116,7 @@ internal sealed class PackageJsonLookup
                     TypesVersions = CloneIfPresent(root, "typesVersions"),
                 };
             }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException)
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
             {
                 info = new PackageJsonInfo
                 {
