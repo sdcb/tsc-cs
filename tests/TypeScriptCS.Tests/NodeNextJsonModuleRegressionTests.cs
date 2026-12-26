@@ -17,6 +17,15 @@ public sealed class NodeNextJsonModuleRegressionTests
     private const string Ts2857 =
         "Import attributes cannot be used with type-only imports or exports.";
 
+    private const string DoubleQuotesExpected =
+        "String literal with double quotes expected.";
+
+    private const string UnterminatedStringLiteral =
+        "Unterminated string literal.";
+
+    private const string PropertyValueExpected =
+        "Property value can only be string literal, numeric literal, 'true', 'false', 'null', object literal or array literal.";
+
     private const string ConfigJson = """
         {
           "version": 1
@@ -258,6 +267,87 @@ public sealed class NodeNextJsonModuleRegressionTests
                 new CompiledDiagnostic("data.json", 1, 9, 1002, "Unterminated string literal."),
             ],
             CompileProject(config, ("data.json", "{\"a\":'b}")));
+    }
+
+    [Fact]
+    public void SingleQuotedJsonKeysAndValuesReportEachString()
+    {
+        const string config = """
+            { "compilerOptions": { "resolveJsonModule": true, "noEmit": true }, "files": ["data.json"] }
+            """;
+
+        Assert.Equal(
+            [
+                new CompiledDiagnostic("data.json", 1, 2, 1327, DoubleQuotesExpected),
+                new CompiledDiagnostic("data.json", 1, 6, 1327, DoubleQuotesExpected),
+            ],
+            CompileProject(config, ("data.json", "{'a':'b'}")));
+        Assert.Equal(
+            [
+                new CompiledDiagnostic("data.json", 1, 2, 1327, DoubleQuotesExpected),
+                new CompiledDiagnostic("data.json", 1, 6, 1327, DoubleQuotesExpected),
+                new CompiledDiagnostic("data.json", 1, 10, 1327, DoubleQuotesExpected),
+                new CompiledDiagnostic("data.json", 1, 14, 1327, DoubleQuotesExpected),
+            ],
+            CompileProject(config, ("data.json", "{'a':'b','c':'d'}")));
+        Assert.Equal(
+            [
+                new CompiledDiagnostic("data.json", 1, 2, 1327, DoubleQuotesExpected),
+                new CompiledDiagnostic("data.json", 1, 8, 1327, DoubleQuotesExpected),
+            ],
+            CompileProject(config, ("data.json", "{'a':1,'b':2}")));
+        Assert.Equal(
+            [new CompiledDiagnostic("data.json", 1, 2, 1327, DoubleQuotesExpected)],
+            CompileProject(config, ("data.json", "{'a\\'b':1}")));
+    }
+
+    [Fact]
+    public void UnterminatedSingleQuotedJsonRecoveryMatchesOracle()
+    {
+        const string config = """
+            { "compilerOptions": { "resolveJsonModule": true, "noEmit": true }, "files": ["data.json"] }
+            """;
+
+        Assert.Equal(
+            [
+                new CompiledDiagnostic("data.json", 1, 2, 1327, DoubleQuotesExpected),
+                new CompiledDiagnostic("data.json", 1, 6, 1327, DoubleQuotesExpected),
+                new CompiledDiagnostic("data.json", 1, 9, 1002, UnterminatedStringLiteral),
+            ],
+            CompileProject(config, ("data.json", "['a','b]")));
+        Assert.Equal(
+            [
+                new CompiledDiagnostic("data.json", 1, 6, 1327, DoubleQuotesExpected),
+                new CompiledDiagnostic("data.json", 1, 8, 1002, UnterminatedStringLiteral),
+                new CompiledDiagnostic("data.json", 2, 1, 1005, "',' expected."),
+                new CompiledDiagnostic("data.json", 2, 3, 1002, UnterminatedStringLiteral),
+                new CompiledDiagnostic("data.json", 2, 3, 1005, "':' expected."),
+                new CompiledDiagnostic("data.json", 2, 3, 1328, PropertyValueExpected),
+            ],
+            CompileProject(config, ("data.json", "{\"a\":'b\n\"}")));
+        Assert.Equal(
+            [
+                new CompiledDiagnostic("data.json", 1, 6, 1327, DoubleQuotesExpected),
+                new CompiledDiagnostic("data.json", 1, 8, 1002, UnterminatedStringLiteral),
+                new CompiledDiagnostic("data.json", 2, 1, 1005, "',' expected."),
+                new CompiledDiagnostic("data.json", 2, 3, 1002, UnterminatedStringLiteral),
+                new CompiledDiagnostic("data.json", 2, 3, 1005, "':' expected."),
+                new CompiledDiagnostic("data.json", 2, 3, 1328, PropertyValueExpected),
+            ],
+            CompileProject(config, ("data.json", "{\"a\":'b\r\n\"}")));
+        Assert.Equal(
+            [
+                new CompiledDiagnostic("data.json", 1, 6, 1327, DoubleQuotesExpected),
+                new CompiledDiagnostic("data.json", 1, 9, 1126, "Unexpected end of text."),
+            ],
+            CompileProject(config, ("data.json", "{\"a\":'b\\")));
+        Assert.Equal(
+            [
+                new CompiledDiagnostic("data.json", 1, 2, 1327, DoubleQuotesExpected),
+                new CompiledDiagnostic("data.json", 1, 7, 1002, UnterminatedStringLiteral),
+                new CompiledDiagnostic("data.json", 1, 7, 1328, PropertyValueExpected),
+            ],
+            CompileProject(config, ("data.json", "{'a:1}")));
     }
 
     [Fact]

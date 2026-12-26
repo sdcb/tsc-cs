@@ -36,6 +36,7 @@ internal sealed class JsonModuleParser
     private readonly ReadOnlyMemory<byte> _bytes;
     private readonly DiagnosticBag? _diagnostics;
     private int _position;
+    private bool _lastValueEndedAtEof;
 
     private JsonModuleParser(SourceText source, DiagnosticBag? diagnostics)
     {
@@ -69,6 +70,7 @@ internal sealed class JsonModuleParser
 
     private JsonModuleNode ParseValue()
     {
+        _lastValueEndedAtEof = false;
         SkipWhitespace();
         if (_position >= _bytes.Length)
         {
@@ -91,8 +93,11 @@ internal sealed class JsonModuleParser
     {
         var start = _position++;
         var obj = new JsonModuleObjectNode(new TextSpan(start, 0));
+        var continuedAfterMissingComma = false;
         while (true)
         {
+            var entryFollowedMissingComma = continuedAfterMissingComma;
+            continuedAfterMissingComma = false;
             SkipWhitespace();
             if (_position >= _bytes.Length)
             {
@@ -113,7 +118,8 @@ internal sealed class JsonModuleParser
                 continue;
             }
 
-            if (_bytes.Span[_position] != (byte)'"')
+            var nameStartByte = _bytes.Span[_position];
+            if (nameStartByte is not ((byte)'"' or (byte)'\''))
             {
                 var invalidNameStart = _position;
                 while (_position < _bytes.Length &&
@@ -128,10 +134,35 @@ internal sealed class JsonModuleParser
             }
 
             var nameStart = _position;
-            var rawName = ReadStringToken(out var decodedName);
+            string rawName;
+            string decodedName;
+            bool nameEndedAtEof;
+            if (nameStartByte == (byte)'"')
+            {
+                rawName = ReadStringToken(out decodedName, out nameEndedAtEof);
+            }
+            else
+            {
+                var nameToken = ReadSingleQuotedStringToken(out decodedName);
+                rawName = nameToken.RawText;
+                nameEndedAtEof = nameToken.EndedAtEof;
+                Report(1327, nameToken.Start, nameToken.Length);
+            }
+
             SkipWhitespace();
             if (_position >= _bytes.Length || _bytes.Span[_position] != (byte)':')
             {
+                if (_position >= _bytes.Length && nameEndedAtEof)
+                {
+                    if (entryFollowedMissingComma)
+                    {
+                        Report(1005, _position, 0, ":");
+                    }
+
+                    Report(1328, _position, 0);
+                    break;
+                }
+
                 Report(1005, _position, 0, ":");
                 RecoverObjectEntry();
                 continue;
@@ -139,6 +170,7 @@ internal sealed class JsonModuleParser
 
             _position++;
             var value = ParseValue();
+            var valueEndedAtEof = _lastValueEndedAtEof;
             obj.Properties.Add(new JsonModulePropertyNode(
                 rawName,
                 decodedName,
@@ -146,11 +178,7 @@ internal sealed class JsonModuleParser
                 TextSpan.FromBounds(nameStart, Math.Max(_position, value.Span.End))));
 
             SkipWhitespace();
-            if (_position >= _bytes.Length &&
-                value is JsonModulePrimitiveNode { RawText: var rawValue } &&
-                rawValue.Length > 0 &&
-                rawValue[0] == '\'' &&
-                !(rawValue.Length > 1 && rawValue[^1] == '\''))
+            if (_position >= _bytes.Length && valueEndedAtEof)
             {
                 break;
             }
@@ -170,6 +198,12 @@ internal sealed class JsonModuleParser
             if (_position < _bytes.Length)
             {
                 Report(1005, _position, 0, ",");
+                if (_bytes.Span[_position] is (byte)'"' or (byte)'\'')
+                {
+                    continuedAfterMissingComma = true;
+                    continue;
+                }
+
                 RecoverObjectEntry();
             }
         }
@@ -205,8 +239,15 @@ internal sealed class JsonModuleParser
                 continue;
             }
 
-            array.Elements.Add(ParseValue());
+            var element = ParseValue();
+            var elementEndedAtEof = _lastValueEndedAtEof;
+            array.Elements.Add(element);
             SkipWhitespace();
+            if (_position >= _bytes.Length && elementEndedAtEof)
+            {
+                break;
+            }
+
             if (_position < _bytes.Length && _bytes.Span[_position] == (byte)',')
             {
                 _position++;
@@ -234,27 +275,49 @@ internal sealed class JsonModuleParser
     private JsonModulePrimitiveNode ParseStringPrimitive()
     {
         var start = _position;
-        var raw = ReadStringToken(out _);
+        var raw = ReadStringToken(out _, out var endedAtEof);
+        _lastValueEndedAtEof = endedAtEof;
         return new JsonModulePrimitiveNode(raw, new TextSpan(start, _position - start));
     }
 
     private JsonModulePrimitiveNode ParseSingleQuotedString()
     {
+        var token = ReadSingleQuotedStringToken(out _);
+        _lastValueEndedAtEof = token.EndedAtEof;
+        Report(1327, token.Start, token.Length);
+        return new JsonModulePrimitiveNode(token.RawText, new TextSpan(token.Start, token.Length));
+    }
+
+    private QuotedStringToken ReadSingleQuotedStringToken(out string decoded)
+    {
         var start = _position++;
+        var builder = new StringBuilder();
         while (_position < _bytes.Length)
         {
             var value = _bytes.Span[_position++];
             if (value == (byte)'\'')
             {
-                var length = _position - start;
-                Report(1327, start, length);
-                return new JsonModulePrimitiveNode(
+                decoded = builder.ToString();
+                return new QuotedStringToken(
                     Encoding.UTF8.GetString(_bytes.Span[start.._position]),
-                    new TextSpan(start, length));
+                    start,
+                    _position - start,
+                    EndedAtEof: false);
             }
 
-            if (value == (byte)'\\' && _position < _bytes.Length)
+            if (value == (byte)'\\')
             {
+                if (_position >= _bytes.Length)
+                {
+                    Report(1126, _position, 0);
+                    decoded = builder.ToString();
+                    return new QuotedStringToken(
+                        Encoding.UTF8.GetString(_bytes.Span[start.._position]),
+                        start,
+                        _position - start,
+                        EndedAtEof: true);
+                }
+
                 var escape = _bytes.Span[_position++];
                 if (escape == (byte)'\r' &&
                     _position < _bytes.Length &&
@@ -263,29 +326,83 @@ internal sealed class JsonModuleParser
                     _position++;
                 }
 
+                if (escape is (byte)'\r' or (byte)'\n')
+                {
+                    continue;
+                }
+
+                switch (escape)
+                {
+                    case (byte)'\'': builder.Append('\''); break;
+                    case (byte)'"': builder.Append('"'); break;
+                    case (byte)'\\': builder.Append('\\'); break;
+                    case (byte)'/': builder.Append('/'); break;
+                    case (byte)'b': builder.Append('\b'); break;
+                    case (byte)'f': builder.Append('\f'); break;
+                    case (byte)'n': builder.Append('\n'); break;
+                    case (byte)'r': builder.Append('\r'); break;
+                    case (byte)'t': builder.Append('\t'); break;
+                    case (byte)'u' when _position + 4 <= _bytes.Length:
+                        if (int.TryParse(
+                                Encoding.ASCII.GetString(_bytes.Span.Slice(_position, 4)),
+                                System.Globalization.NumberStyles.HexNumber,
+                                System.Globalization.CultureInfo.InvariantCulture,
+                                out var codeUnit))
+                        {
+                            builder.Append((char)codeUnit);
+                            _position += 4;
+                        }
+
+                        break;
+                    default:
+                        builder.Append((char)escape);
+                        break;
+                }
+
                 continue;
             }
 
             if (value is (byte)'\r' or (byte)'\n')
             {
                 var lineBreak = _position - 1;
-                Report(1327, start, Math.Max(1, lineBreak - start));
+                _position = lineBreak;
                 Report(1002, lineBreak, 0);
-                return new JsonModulePrimitiveNode(
+                decoded = builder.ToString();
+                return new QuotedStringToken(
                     Encoding.UTF8.GetString(_bytes.Span[start..lineBreak]),
-                    new TextSpan(start, lineBreak - start));
+                    start,
+                    Math.Max(1, lineBreak - start),
+                    EndedAtEof: false);
+            }
+
+            if (value < 0x80)
+            {
+                builder.Append((char)value);
+            }
+            else
+            {
+                var byteStart = _position - 1;
+                while (_position < _bytes.Length && (_bytes.Span[_position] & 0xC0) == 0x80)
+                {
+                    _position++;
+                }
+
+                builder.Append(Encoding.UTF8.GetString(_bytes.Span[byteStart.._position]));
             }
         }
 
-        Report(1327, start, Math.Max(1, _position - start));
         Report(1002, _position, 0);
-        return new JsonModulePrimitiveNode(
+        decoded = builder.ToString();
+        return new QuotedStringToken(
             Encoding.UTF8.GetString(_bytes.Span[start.._position]),
-            new TextSpan(start, _position - start));
+            start,
+            Math.Max(1, _position - start),
+            EndedAtEof: true);
     }
 
-    private string ReadStringToken(out string decoded)
+    private string ReadStringToken(out string decoded, out bool endedAtEof)
     {
+        endedAtEof = false;
         var start = _position++;
         var builder = new StringBuilder();
         while (_position < _bytes.Length)
@@ -346,7 +463,8 @@ internal sealed class JsonModuleParser
             }
         }
 
-        Report(1002, start, Math.Max(1, _position - start));
+        endedAtEof = true;
+        Report(1002, _position, 0);
         decoded = builder.ToString();
         return Encoding.UTF8.GetString(_bytes.Span[start.._position]);
     }
@@ -485,4 +603,10 @@ internal sealed class JsonModuleParser
             code,
             DiagnosticMessages.Format(code, arguments));
     }
+
+    private readonly record struct QuotedStringToken(
+        string RawText,
+        int Start,
+        int Length,
+        bool EndedAtEof);
 }
