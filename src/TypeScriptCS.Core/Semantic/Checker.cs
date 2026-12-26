@@ -6525,7 +6525,9 @@ public sealed partial class Checker
                 {
                     var destructuringFlowUpdates = new List<DestructuringAssignmentFlowUpdate>();
                     var previousDefaultFlow = _destructuringDefaultFlowSnapshot;
+                    var previousMergeSnapshot = _mergeDestructuringDefaultSnapshot;
                     _destructuringDefaultFlowSnapshot = _flow.Clone();
+                    _mergeDestructuringDefaultSnapshot = true;
                     try
                     {
                         CheckDestructuringAssignmentPattern(
@@ -6537,6 +6539,7 @@ public sealed partial class Checker
                     finally
                     {
                         _destructuringDefaultFlowSnapshot = previousDefaultFlow;
+                        _mergeDestructuringDefaultSnapshot = previousMergeSnapshot;
                     }
 
                     if (destructuringFlowUpdates.Count > 0)

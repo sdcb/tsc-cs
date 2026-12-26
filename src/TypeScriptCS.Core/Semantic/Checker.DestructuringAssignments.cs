@@ -12,6 +12,7 @@ public sealed partial class Checker
         TsType Type);
 
     private FlowState? _destructuringDefaultFlowSnapshot;
+    private bool _mergeDestructuringDefaultSnapshot;
 
     private TsType CheckDestructuringDefaultExpression(ExpressionSyntax expression)
     {
@@ -116,6 +117,11 @@ public sealed partial class Checker
         bool isObjectRestTarget = false)
     {
         ApplyDestructuringAssignmentFlowUpdate(_flow, update);
+        if (_mergeDestructuringDefaultSnapshot && _destructuringDefaultFlowSnapshot is { } snapshot)
+        {
+            MergeLoopHeaderTargetIntoDefaultSnapshot(snapshot, update);
+        }
+
         if (flowUpdates is null)
         {
             return;
@@ -136,13 +142,42 @@ public sealed partial class Checker
         flowUpdates.Add(update);
     }
 
+    private void MergeLoopHeaderTargetIntoDefaultSnapshot(
+        FlowState snapshot,
+        DestructuringAssignmentFlowUpdate update)
+    {
+        if (update.Symbol is { } symbol)
+        {
+            var existing = GetFlowTypeForState(snapshot, symbol);
+            var combined = CombineDestructuringTypes(existing, update.Type);
+            snapshot.Assigned[symbol] = true;
+            if (FlowTypesMatch(combined, symbol.Type))
+            {
+                snapshot.Narrowed.Remove(symbol);
+            }
+            else
+            {
+                snapshot.Narrowed[symbol] = combined;
+            }
+        }
+        else if (update.Path is { Root: not null } path)
+        {
+            var existing = snapshot.Paths.TryGetValue(path, out var current)
+                ? current
+                : GetDeclaredFlowPathType(path);
+            snapshot.Paths.SetWithOrigin(path, CombineDestructuringTypes(existing, update.Type), assigned: false);
+        }
+    }
+
     private TsType CheckDestructuringAssignment(AssignmentExpressionSyntax assignment, TsType? contextualType)
     {
         var rightType = contextualType is null
             ? CheckExpression(assignment.Right)
             : CheckExpressionWithContextPropagated(assignment.Right, contextualType).Type;
         var previousDefaultFlow = _destructuringDefaultFlowSnapshot;
+        var previousMergeSnapshot = _mergeDestructuringDefaultSnapshot;
         _destructuringDefaultFlowSnapshot = _flow.Clone();
+        _mergeDestructuringDefaultSnapshot = false;
         try
         {
             CheckDestructuringAssignmentPattern(assignment.Left, rightType, assignment.Right);
@@ -150,6 +185,7 @@ public sealed partial class Checker
         finally
         {
             _destructuringDefaultFlowSnapshot = previousDefaultFlow;
+            _mergeDestructuringDefaultSnapshot = previousMergeSnapshot;
         }
 
         return rightType;

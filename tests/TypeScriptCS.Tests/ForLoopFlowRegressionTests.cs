@@ -446,6 +446,46 @@ public sealed class ForLoopFlowRegressionTests
         Assert.Equal(2339, call.Code);
     }
 
+    [Fact]
+    public void LoopHeaderSnapshotMergesPrenarrowedTargetsWithIteratorUpdates()
+    {
+        var stringLength = Assert.Single(CompileCheck("""
+            declare let a: number | string;
+            declare let b: number;
+            declare const rows: { x?: number; y?: number }[];
+            if (typeof a === "string") {
+              for ({ x: a = 1, y: b = a.length } of rows) {
+                a.toFixed();
+                b.toFixed();
+              }
+            }
+            """));
+        Assert.Equal(2339, stringLength.Code);
+
+        var pathLength = Assert.Single(CompileCheck("""
+            declare let holder: { a: number | string; b: number };
+            declare const rows: { x?: number; y?: number }[];
+            if (typeof holder.a === "string") {
+              for ({ x: holder.a = 1, y: holder.b = holder.a.length } of rows) {
+                holder.a.toFixed();
+                holder.b.toFixed();
+              }
+            }
+            """));
+        Assert.Equal(2339, pathLength.Code);
+
+        Assert.Empty(CompileCheck("""
+            declare let a: number | string;
+            declare let b: number;
+            declare const row: { x?: number; y?: number };
+            if (typeof a === "string") {
+              ({ x: a = 1, y: b = a.length } = row);
+              a.toFixed();
+              b.toFixed();
+            }
+            """));
+    }
+
     private static (int Line, int Column, int Code, string Message)[] CompileCheck(string source) =>
         TestCompiler.CompileDiagnosticsWithPositions(source, sortByFile: false);
 }
