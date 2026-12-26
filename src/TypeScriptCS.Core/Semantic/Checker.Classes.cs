@@ -10132,6 +10132,17 @@ public sealed partial class Checker
                         namespacePath,
                         inAmbientContext);
                 }
+                else if (NoImplicitAny &&
+                         methodDeclaration.Body is null &&
+                         methodDeclaration.Name.Value.Length > 0 &&
+                         !(inAmbientContext &&
+                           (methodDeclaration.Modifiers & SyntaxModifiers.Private) != 0))
+                {
+                    Report(
+                        methodDeclaration.Name.Span,
+                        7010,
+                        DiagnosticMessages.Format(7010, methodDeclaration.Name.Value, "any"));
+                }
 
                 if (methodDeclaration.Body is not null)
                 {

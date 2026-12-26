@@ -44,6 +44,43 @@ public sealed class AmbientGrammarResidualRegressionTests
             strict: true));
     }
 
+    [Fact]
+    public void ReturnlessAbstractAndOverloadClassMethodsReportTs7010()
+    {
+        var diagnostics = TestCompiler.CompileDiagnosticsWithPositions("""
+            abstract class C {
+              abstract async *m();
+            }
+            abstract class D {
+              abstract m();
+            }
+            """,
+            target: "esnext",
+            strict: true);
+
+        Assert.Equal(
+            [(2, 12, 1243), (2, 19, 7010), (5, 12, 7010)],
+            diagnostics.Select(static diagnostic => (diagnostic.Line, diagnostic.Column, diagnostic.Code)));
+    }
+
+    [Fact]
+    public void AmbientPrivateMethodIsExemptFromTs7010ButPublicAndProtectedAreNot()
+    {
+        var diagnostics = TestCompiler.CompileDiagnosticsWithPositions("""
+            declare class Ambient {
+              public pub();
+              protected prot();
+              private priv();
+            }
+            """,
+            target: "esnext",
+            strict: true);
+
+        Assert.Equal(
+            [(2, 10, 7010), (3, 13, 7010)],
+            diagnostics.Select(static diagnostic => (diagnostic.Line, diagnostic.Column, diagnostic.Code)));
+    }
+
     private const string AmbientInitializer = "Initializers are not allowed in ambient contexts.";
     private const string AmbientImplementation = "An implementation cannot be declared in ambient contexts.";
     private const string AmbientStatement = "Statements are not allowed in ambient contexts.";
