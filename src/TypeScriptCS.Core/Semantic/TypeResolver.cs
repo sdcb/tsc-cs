@@ -1153,13 +1153,16 @@ internal static class TypeSubstitutionHelpers
 internal sealed class IntersectionAwareIndexedAccess(
     TsType objectType,
     TsType indexType,
-    string? uniqueSymbolPropertyName = null) : DeferredType
+    string? uniqueSymbolPropertyName = null,
+    bool preserveConditionalWrapperDiagnostic = false) : DeferredType
 {
     public TsType ObjectType { get; } = objectType;
 
     public TsType IndexType { get; } = indexType;
 
     public string? UniqueSymbolPropertyName { get; } = uniqueSymbolPropertyName;
+
+    internal bool PreserveConditionalWrapperDiagnostic { get; } = preserveConditionalWrapperDiagnostic;
 
     public override string DisplayName => $"{ObjectType.DisplayName}[{IndexType.DisplayName}]";
 
@@ -1304,7 +1307,11 @@ internal sealed class IntersectionAwareIndexedAccess(
         var indexType = substituter.Apply(IndexType);
         return ReferenceEquals(objectType, ObjectType) && ReferenceEquals(indexType, IndexType)
             ? this
-            : new IntersectionAwareIndexedAccess(objectType, indexType, UniqueSymbolPropertyName);
+            : new IntersectionAwareIndexedAccess(
+                objectType,
+                indexType,
+                UniqueSymbolPropertyName,
+                PreserveConditionalWrapperDiagnostic);
     }
 }
 
@@ -6377,7 +6384,10 @@ public sealed class TypeResolver
         return false;
     }
 
-    internal TsType ResolveTypeAlias(TypeAliasDeclarationSyntax declaration, IReadOnlyDictionary<string, TsType> environment)
+    internal TsType ResolveTypeAlias(
+        TypeAliasDeclarationSyntax declaration,
+        IReadOnlyDictionary<string, TsType> environment,
+        TypeAliasSymbol? alias = null)
     {
         if (TryResolveStringMappingIntrinsic(declaration, environment, out var stringMappingResult))
         {
@@ -6399,6 +6409,21 @@ public sealed class TypeResolver
         try
         {
             var resolved = ResolveType(declaration.Type, environment);
+            if (resolved is ConditionalType { AliasDisplayName: null } conditional)
+            {
+                conditional.AliasDisplayName = declaration.TypeParameters.Count == 0
+                    ? declaration.Name.Value
+                    : $"{declaration.Name.Value}<{string.Join(", ", declaration.TypeParameters.Select(parameter =>
+                        environment.TryGetValue(parameter.Name.Value, out var argument)
+                            ? argument.DisplayName
+                            : parameter.Name.Value))}>";
+            }
+            if (alias is not null &&
+                resolved is MappedType resolvedMapped &&
+                IsSelfIndexedMappedTemplate(alias, resolvedMapped))
+            {
+                resolvedMapped.IsSelfIndexedRecursiveAlias = true;
+            }
             if (resolved is IntersectionType intersection)
             {
                 // Generic mapped intersections keep an intersection source for relations while
@@ -10758,7 +10783,7 @@ public sealed class TypeResolver
             _source,
             typeSpan,
             2615,
-            DiagnosticMessages.Format(2615, displayName, TypeOperations.FormatMappedType(mapped)));
+            DiagnosticMessages.Format(2615, displayName, TypeOperations.FormatCircularMappedType(mapped)));
         return true;
     }
 
@@ -10992,7 +11017,7 @@ public sealed class TypeResolver
         var argumentsKey = TypeSymbol.BuildInstantiationKey(arguments);
         if (!IsArrayWrapperAliasDeclaration(alias.Declaration.Type))
         {
-            return InstantiateTypeAliasWithDeferredPropertyReferences(alias, arguments, argumentsKey);
+            return InstantiateTypeAliasWithPossibleMappedSlot(alias, arguments, argumentsKey);
         }
 
         if (alias.Links.IsResolving ||
@@ -11033,6 +11058,250 @@ public sealed class TypeResolver
                 activeSlots.Remove(argumentsKey);
             }
         }
+    }
+
+    private static TsType InstantiateTypeAliasWithPossibleMappedSlot(
+        TypeAliasSymbol alias,
+        IReadOnlyList<TsType> arguments,
+        string argumentsKey)
+    {
+        if (!IsRecursiveMappedAliasInstantiation(alias.Declaration) ||
+            alias.Links.ActiveRecursiveInstantiations?.ContainsKey(argumentsKey) == true)
+        {
+            return InstantiateTypeAliasWithDeferredPropertyReferences(alias, arguments, argumentsKey);
+        }
+
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // resolveMappedTypeMembers publishes the member table before resolving templates.
+        // Seeding the existing alias recursion slot here keeps direct source projections
+        // and remapped mapped aliases legal without adding a second mutable registry inside
+        // TypeOperations. Self-indexed projections stay on the deferred alias-reference path
+        // below so their members resolve lazily and report circular properties on access.
+        var displayName = $"{alias.Name}<{string.Join(", ", arguments.Select(static argument => argument.DisplayName))}>";
+        var slot = new RecursiveAliasInstantiation(displayName);
+        var activeSlots = alias.Links.ActiveRecursiveInstantiations ??=
+            new Dictionary<string, RecursiveAliasInstantiation>(StringComparer.Ordinal);
+        activeSlots[argumentsKey] = slot;
+        try
+        {
+            var instantiated = InstantiateTypeAliasWithDeferredPropertyReferences(alias, arguments, argumentsKey);
+            slot.Resolve(instantiated);
+            return instantiated;
+        }
+        finally
+        {
+            if (activeSlots.TryGetValue(argumentsKey, out var current) &&
+                ReferenceEquals(current, slot))
+            {
+                activeSlots.Remove(argumentsKey);
+            }
+        }
+    }
+
+    private static bool IsRecursiveMappedAliasInstantiation(TypeAliasDeclarationSyntax declaration)
+    {
+        var type = UnwrapParentheses(declaration.Type);
+        if (type is not MappedTypeSyntax mapped ||
+            mapped.Type is null ||
+            !TryGetKeyOfAliasParameter(mapped.Constraint, out var sourceParameter) ||
+            !declaration.TypeParameters.Any(parameter => parameter.Name.Value == sourceParameter))
+        {
+            return false;
+        }
+
+        // Remapped homomorphic instantiations (including remaps over arrays, tuples, and
+        // any) instantiate as anonymous mapped objects. Upstream resolveMappedTypeMembers
+        // publishes members before resolving templates, so a self-reference in a template is
+        // a legal structural recursion. Without a remap, only a direct T[K] projection needs
+        // this alias slot; Self<T>[K] is resolved through TypeAliasReference and the lazy
+        // mapped-member path in TypeOperations.
+        if (mapped.NameType is not null)
+        {
+            return true;
+        }
+
+        var value = UnwrapParentheses(mapped.Type);
+        if (value is not IndexedAccessTypeSyntax indexed ||
+            !IsSimpleTypeReference(indexed.IndexType, mapped.TypeParameterName.Value))
+        {
+            return false;
+        }
+
+        return IsSimpleTypeReference(indexed.ObjectType, sourceParameter);
+    }
+
+    private static bool IsSelfIndexedMappedTemplate(TypeAliasSymbol alias, MappedType mapped)
+    {
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // resolveMappedTypeMembers publishes an empty member table before resolving templates,
+        // and getTypeOfMappedSymbol resolves each template through the mapped symbol's active
+        // resolution guard. A mapped template enters that guard only when it indexes its own
+        // instantiated alias; detect that structurally instead of matching one spelling.
+        if (UnwrapParentheses(alias.Declaration.Type) is not MappedTypeSyntax mappedSyntax ||
+            mappedSyntax.Type is null)
+        {
+            return false;
+        }
+
+        return ContainsSelfIndexedAccess(alias, mapped.ValueType, new HashSet<TsType>(ReferenceEqualityComparer.Instance), 0) ||
+            ContainsSelfIndexedAccessSyntax(alias, mappedSyntax.Type, 0);
+    }
+
+    private static bool ContainsSelfIndexedAccess(
+        TypeAliasSymbol alias,
+        TsType? type,
+        HashSet<TsType> active,
+        int depth)
+    {
+        if (type is null || depth > 32 || !active.Add(type))
+        {
+            return false;
+        }
+
+        try
+        {
+            switch (type)
+            {
+                case IndexedAccessType indexed:
+                    return ReferencesAlias(indexed.ObjectType, alias) ||
+                        ContainsSelfIndexedAccess(alias, indexed.IndexType, active, depth + 1);
+                case IntersectionAwareIndexedAccess indexed:
+                    return ReferencesAlias(indexed.ObjectType, alias) ||
+                        ContainsSelfIndexedAccess(alias, indexed.IndexType, active, depth + 1);
+                case UnionType union:
+                    return union.Types.Any(member => ContainsSelfIndexedAccess(alias, member, active, depth + 1));
+                case IntersectionType intersection:
+                    return intersection.Types.Any(member => ContainsSelfIndexedAccess(alias, member, active, depth + 1));
+                case ArrayType array:
+                    return ContainsSelfIndexedAccess(alias, array.ElementType, active, depth + 1);
+                case TupleType tuple:
+                    return tuple.ElementTypes.Any(member => ContainsSelfIndexedAccess(alias, member, active, depth + 1));
+                case ConditionalType conditional:
+                    return ContainsSelfIndexedAccess(alias, conditional.CheckType, active, depth + 1) ||
+                        ContainsSelfIndexedAccess(alias, conditional.ExtendsType, active, depth + 1) ||
+                        ContainsSelfIndexedAccess(alias, conditional.ResolvedTrueType, active, depth + 1) ||
+                        ContainsSelfIndexedAccess(alias, conditional.ResolvedFalseType, active, depth + 1);
+                case KeyOfType keyOf:
+                    return ContainsSelfIndexedAccess(alias, keyOf.Target, active, depth + 1);
+                case NoInferType noInfer:
+                    return ContainsSelfIndexedAccess(alias, noInfer.Inner, active, depth + 1);
+                case MappedType nestedMapped:
+                    return ContainsSelfIndexedAccess(alias, nestedMapped.Constraint, active, depth + 1) ||
+                        ContainsSelfIndexedAccess(alias, nestedMapped.NameType, active, depth + 1) ||
+                        ContainsSelfIndexedAccess(alias, nestedMapped.ValueType, active, depth + 1);
+                default:
+                    return false;
+            }
+        }
+        finally
+        {
+            active.Remove(type);
+        }
+    }
+
+    private static bool ReferencesAlias(TsType? rawType, TypeAliasSymbol alias, int depth = 0)
+    {
+        if (rawType is null || depth > 16)
+        {
+            return false;
+        }
+
+        return rawType switch
+        {
+            TypeAliasReference reference => ReferenceEquals(reference.Alias, alias),
+            NoInferType noInfer => ReferencesAlias(noInfer.Inner, alias, depth + 1),
+            _ => false,
+        };
+    }
+
+    private static bool ContainsSelfIndexedAccessSyntax(TypeAliasSymbol alias, TypeSyntax type, int depth)
+    {
+        if (depth > 32)
+        {
+            return false;
+        }
+
+        type = UnwrapParentheses(type);
+        switch (type)
+        {
+            case IndexedAccessTypeSyntax indexed:
+                return IsReferenceToAlias(alias, indexed.ObjectType) ||
+                    ContainsSelfIndexedAccessSyntax(alias, indexed.ObjectType, depth + 1) ||
+                    ContainsSelfIndexedAccessSyntax(alias, indexed.IndexType, depth + 1);
+            case UnionTypeSyntax union:
+                return union.Types.Any(member => ContainsSelfIndexedAccessSyntax(alias, member, depth + 1));
+            case IntersectionTypeSyntax intersection:
+                return intersection.Types.Any(member => ContainsSelfIndexedAccessSyntax(alias, member, depth + 1));
+            case ArrayTypeSyntax array:
+                return ContainsSelfIndexedAccessSyntax(alias, array.ElementType, depth + 1);
+            case ConditionalTypeSyntax conditional:
+                return ContainsSelfIndexedAccessSyntax(alias, conditional.CheckType, depth + 1) ||
+                    ContainsSelfIndexedAccessSyntax(alias, conditional.ExtendsType, depth + 1) ||
+                    ContainsSelfIndexedAccessSyntax(alias, conditional.TrueType, depth + 1) ||
+                    ContainsSelfIndexedAccessSyntax(alias, conditional.FalseType, depth + 1);
+            case TypeOperatorSyntax typeOperator:
+                return ContainsSelfIndexedAccessSyntax(alias, typeOperator.Type, depth + 1);
+            case OptionalTypeSyntax optional:
+                return ContainsSelfIndexedAccessSyntax(alias, optional.Type, depth + 1);
+            case RestTypeSyntax rest:
+                return ContainsSelfIndexedAccessSyntax(alias, rest.Type, depth + 1);
+            case NamedTupleMemberSyntax named:
+                return ContainsSelfIndexedAccessSyntax(alias, named.Type, depth + 1);
+            case MappedTypeSyntax nestedMapped when nestedMapped.Type is not null:
+                return ContainsSelfIndexedAccessSyntax(alias, nestedMapped.Type, depth + 1);
+            default:
+                return false;
+        }
+    }
+
+    private static bool IsReferenceToAlias(TypeAliasSymbol alias, TypeSyntax type)
+    {
+        if (UnwrapParentheses(type) is not TypeReferenceSyntax reference)
+        {
+            return false;
+        }
+
+        var name = reference.TypeName switch
+        {
+            QualifiedNameSyntax qualified => qualified.Right.Value,
+            IdentifierNameSyntax identifier => identifier.Value,
+            _ => null,
+        };
+        return string.Equals(name, alias.Name, StringComparison.Ordinal);
+    }
+
+    private static bool TryGetKeyOfAliasParameter(TypeSyntax type, out string parameter)
+    {
+        type = UnwrapParentheses(type);
+        TypeSyntax? operand = type switch
+        {
+            KeyOfTypeSyntax keyOf => keyOf.Type,
+            TypeOperatorSyntax { OperatorToken: SyntaxKind.KeyOfKeyword } typeOperator => typeOperator.Type,
+            _ => null,
+        };
+        if (operand is not null &&
+            UnwrapParentheses(operand) is TypeReferenceSyntax { TypeArguments.Count: 0 } reference)
+        {
+            parameter = reference.TypeName.Value;
+            return true;
+        }
+
+        parameter = string.Empty;
+        return false;
+    }
+
+    private static bool IsSimpleTypeReference(TypeSyntax type, string name) =>
+        UnwrapParentheses(type) is TypeReferenceSyntax { TypeArguments.Count: 0 } reference &&
+        reference.TypeName.Value == name;
+
+    private static TypeSyntax UnwrapParentheses(TypeSyntax type)
+    {
+        while (type is ParenthesizedTypeSyntax parenthesized)
+        {
+            type = parenthesized.Type;
+        }
+
+        return type;
     }
 
     private bool ShouldInstantiateRecursiveConditionalAliasForBranchDiagnostics(
@@ -11119,7 +11388,7 @@ public sealed class TypeResolver
         try
         {
             var environment = CreateEnvironment(alias.Declaration.TypeParameters, arguments);
-            var resolved = ResolveTypeAlias(alias.Declaration, environment);
+            var resolved = ResolveTypeAlias(alias.Declaration, environment, alias);
             if (resolved is DeferredType)
             {
                 var materialized = TypeRelations.MaterializeFresh(resolved);
@@ -11192,7 +11461,29 @@ public sealed class TypeResolver
         for (var i = active.Count - 1; i >= 0; i--)
         {
             var frame = active[i];
-            if (!ReferenceEquals(frame.Alias, alias) || frame.ArgumentsKey != argumentsKey)
+            if (!ReferenceEquals(frame.Alias, alias))
+            {
+                continue;
+            }
+
+            // Provenance: pinned typescript-go resolveMappedTypeMembers publishes the mapped
+            // member table before resolving name/value templates. While the mapped body is
+            // inside its deferred template boundary, recurse through a lazy alias reference,
+            // including qualified references and reordered/mutated type arguments, instead of
+            // eagerly expanding the recursive mapped instantiation.
+            if (UnwrapParentheses(alias.Declaration.Type) is MappedTypeSyntax mappedDeclaration &&
+                mappedDeclaration.Type is not null &&
+                ContainsSelfIndexedAccessSyntax(alias, mappedDeclaration.Type, 0) &&
+                TypeAliasSymbol.HasDeferredBoundarySince(alias))
+            {
+                return TypeRelations.WithInstantiationIdentity(
+                    new TypeAliasReference(alias, arguments),
+                    alias,
+                    alias.Declaration.TypeParameters,
+                    arguments);
+            }
+
+            if (frame.ArgumentsKey != argumentsKey)
             {
                 continue;
             }
@@ -13008,7 +13299,7 @@ public sealed class TypeResolver
                     aliasReference.Alias.Declaration.TypeParameters,
                     aliasReference.Arguments);
                 var next = TypeRelations.MaterializeFresh(
-                    ResolveTypeAlias(aliasReference.Alias.Declaration, environment));
+                    ResolveTypeAlias(aliasReference.Alias.Declaration, environment, aliasReference.Alias));
                 if (ReferenceEquals(next, materialized))
                 {
                     break;

@@ -8070,7 +8070,8 @@ public sealed partial class Checker
                         type,
                         key,
                         reportErrors: true,
-                        allowMissing: allowMissingBinding);
+                        allowMissing: allowMissingBinding,
+                        diagnosticSpan: element.Name.Span);
                 }
 
                 if (element.Initializer is not null)
@@ -8751,11 +8752,12 @@ public sealed partial class Checker
         TsType rawSource,
         ObjectDestructuringKey key,
         bool reportErrors,
-        bool allowMissing = false)
+        bool allowMissing = false,
+        TextSpan? diagnosticSpan = null)
     {
         if (key.PropertyName is { } propertyName)
         {
-            return ResolveObjectBindingElementType(rawSource, propertyName, allowMissing);
+            return ResolveObjectBindingElementType(rawSource, propertyName, allowMissing, diagnosticSpan);
         }
 
         return ResolveDynamicObjectBindingElementType(rawSource, key, reportErrors, out _);
@@ -11716,6 +11718,7 @@ public sealed partial class Checker
                 mapped.DiagnosticResolver)
             {
                 AliasDisplayName = aliasDisplayName,
+                IsSelfIndexedRecursiveAlias = mapped.IsSelfIndexedRecursiveAlias,
             },
             _ => type,
         };

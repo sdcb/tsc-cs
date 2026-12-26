@@ -132,11 +132,21 @@ internal sealed class KeyOfType(TsType target, TypeResolver? resolver = null) : 
     }
 }
 
-internal sealed class IndexedAccessType(TsType objectType, TsType indexType) : DeferredType
+internal sealed class IndexedAccessType(
+    TsType objectType,
+    TsType indexType,
+    bool preserveConditionalWrapperDiagnostic = false) : DeferredType
 {
     public TsType ObjectType { get; } = objectType;
 
     public TsType IndexType { get; } = indexType;
+
+    // Provenance: pinned typescript-go internal/checker/checker.go
+    // getSimplifiedIndexedAccessType + relater.go reportErrorResults retain the normalized
+    // conditional as the outer assertion diagnostic, while an ordinary parameter read reports
+    // the conditional's default constraint directly. Keep that checker-origin distinction on
+    // assertion-produced indexed accesses instead of changing the relation rule globally.
+    internal bool PreserveConditionalWrapperDiagnostic { get; } = preserveConditionalWrapperDiagnostic;
 
     public override string DisplayName => $"{ObjectType.DisplayName}[{IndexType.DisplayName}]";
 
@@ -148,7 +158,7 @@ internal sealed class IndexedAccessType(TsType objectType, TsType indexType) : D
         var indexType = substituter.Apply(IndexType);
         return ReferenceEquals(objectType, ObjectType) && ReferenceEquals(indexType, IndexType)
             ? this
-            : new IndexedAccessType(objectType, indexType);
+            : new IndexedAccessType(objectType, indexType, PreserveConditionalWrapperDiagnostic);
     }
 }
 
@@ -163,10 +173,12 @@ internal sealed class ConditionalType(
     string? displayText = null,
     string? trueDisplayText = null,
     string? falseDisplayText = null,
-    TypeParameterType? checkParameter = null) : DeferredType
+    TypeParameterType? checkParameter = null,
+    bool preserveConditionalWrapperDiagnostic = false) : DeferredType
 {
     private TsType? _trueType = trueType;
     private TsType? _falseType = falseType;
+    private TsType? _defaultConstraint;
     private readonly Func<TsType>? _trueTypeResolver = trueTypeResolver;
     private readonly Func<TsType>? _falseTypeResolver = falseTypeResolver;
 
@@ -185,6 +197,9 @@ internal sealed class ConditionalType(
     internal bool HasLazyTrueType => _trueType is null && _trueTypeResolver is not null;
 
     internal bool HasLazyFalseType => _falseType is null && _falseTypeResolver is not null;
+
+    internal TsType GetDefaultConstraint() =>
+        _defaultConstraint ??= TypeOperations.GetDefaultConditionalConstraint(this);
 
     public object? CheckParameterIdentity { get; } = checkParameterIdentity;
 
@@ -206,7 +221,11 @@ internal sealed class ConditionalType(
 
     public string? FalseDisplayText { get; } = falseDisplayText;
 
-    public override string DisplayName => DisplayText ??
+    public string? AliasDisplayName { get; internal set; }
+
+    internal bool PreserveConditionalWrapperDiagnostic { get; } = preserveConditionalWrapperDiagnostic;
+
+    public override string DisplayName => AliasDisplayName ?? DisplayText ??
         $"{CheckType.DisplayName} extends {ExtendsType.DisplayName} ? {TrueDisplayText ?? TrueType.DisplayName} : {FalseDisplayText ?? FalseType.DisplayName}";
 
     internal override TsType Materialize() => TypeOperations.ResolveConditional(this) ?? this;
@@ -275,11 +294,38 @@ internal sealed class ConditionalType(
             displayText: DisplayText,
             trueDisplayText: TrueDisplayText,
             falseDisplayText: FalseDisplayText,
-            checkParameter: CheckParameter);
+            checkParameter: CheckParameter,
+            preserveConditionalWrapperDiagnostic: PreserveConditionalWrapperDiagnostic);
         substitutedConditional.DistributiveAlias = DistributiveAlias;
         substitutedConditional.DistributiveArguments = distributiveArguments ?? DistributiveArguments;
         substitutedConditional.DistributiveArgumentIndex = DistributiveArgumentIndex;
+        substitutedConditional.AliasDisplayName = AliasDisplayName;
         return TypeOperations.ResolveConditional(substitutedConditional) ?? substitutedConditional;
+    }
+
+    internal ConditionalType WithPreservedConditionalWrapperDiagnostic()
+    {
+        var preserved = new ConditionalType(
+            CheckType,
+            ExtendsType,
+            _trueType,
+            _falseType,
+            CheckParameterIdentity,
+            _trueTypeResolver,
+            _falseTypeResolver,
+            DisplayText,
+            TrueDisplayText,
+            FalseDisplayText,
+            CheckParameter,
+            preserveConditionalWrapperDiagnostic: true)
+        {
+            DistributiveAlias = DistributiveAlias,
+            DistributiveArguments = DistributiveArguments,
+            DistributiveArgumentIndex = DistributiveArgumentIndex,
+            AliasDisplayName = AliasDisplayName,
+        };
+        preserved._defaultConstraint = _defaultConstraint;
+        return preserved;
     }
 }
 
@@ -355,6 +401,20 @@ internal sealed class MappedType(
     // keyof operand is an actual type parameter. A concrete `[K in keyof Concrete]` is an
     // ordinary mapped object over Concrete's key set.
     public bool IsHomomorphic => HomomorphicSource is not null;
+
+    // Provenance: pinned typescript-go internal/checker/checker.go getTypeOfMappedSymbol.
+    // A mapped alias whose template indexes its own instantiation must publish its members
+    // lazily; resolving a member through that instantiation is the circular-property case
+    // reported when the member symbol is requested.
+    internal bool IsSelfIndexedRecursiveAlias { get; set; }
+
+    private HashSet<string>? _recordedCircularProperties;
+
+    internal bool HasRecordedCircularProperty(string propertyName) =>
+        _recordedCircularProperties?.Contains(propertyName) == true;
+
+    internal bool TryRecordCircularProperty(string propertyName) =>
+        (_recordedCircularProperties ??= new HashSet<string>(StringComparer.Ordinal)).Add(propertyName);
 
     public string DisplayText { get; } = displayText;
 
@@ -489,6 +549,7 @@ internal sealed class MappedType(
             DiagnosticResolver)
         {
             AliasDisplayName = AliasDisplayName,
+            IsSelfIndexedRecursiveAlias = IsSelfIndexedRecursiveAlias,
         };
         return next;
     }
@@ -585,6 +646,12 @@ internal static class TypeOperations
     [ThreadStatic]
     private static List<MappedPropertyContext>? t_mappedPropertyContexts;
 
+    [ThreadStatic]
+    private static HashSet<(MappedType Mapped, string PropertyName)>? t_activeSelfIndexedMappedProperties;
+
+    [ThreadStatic]
+    private static int t_unreportedCircularMappedPropertySerial;
+
     public static TsType? ResolveKeyOf(KeyOfType keyOf)
     {
         // Provenance: pinned typescript-go internal/checker/checker.go getIndexTypeEx keeps
@@ -618,6 +685,11 @@ internal static class TypeOperations
 
         if (target is ObjectType obj)
         {
+            if (obj.MappedKeyOfConstraint is { } mappedKeys)
+            {
+                return mappedKeys;
+            }
+
             if (ReferenceEquals(obj.Properties, ProvisionalTypeList<TsProperty>.Instance))
             {
                 return null;
@@ -667,9 +739,42 @@ internal static class TypeOperations
 
         if (target is TupleType tuple)
         {
-            var keys = new List<TsType> { StringLiteral("length") };
+            var keys = new List<TsType>();
+            var elementTypes = tuple.ElementTypes;
+            var elementType = elementTypes.Count switch
+            {
+                0 => PrimitiveType.Never,
+                1 => elementTypes[0],
+                _ => new UnionType(elementTypes),
+            };
+            var apparentArray = new ArrayType(elementType, tuple.IsReadonly);
+            if (keyOf.Resolver?.ResolveArrayKeyOf(apparentArray) is { } apparentKeys)
+            {
+                if (apparentKeys is UnionType apparentUnion)
+                {
+                    keys.AddRange(apparentUnion.Types);
+                }
+                else
+                {
+                    keys.Add(apparentKeys);
+                }
+            }
+            else
+            {
+                keys.Add(StringLiteral("length"));
+            }
+
+            // Provenance: pinned typescript-go internal/checker/checker.go
+            // forEachMappedTypePropertyKeyTypeAndIndexSignatureKeyType and
+            // getLiteralTypeFromProperties observe a tuple's apparent Array members in addition
+            // to fixed numeric slots. Elements in the variable/rest tail have no fixed key.
             for (var i = 0; i < tuple.ElementTypes.Count; i++)
             {
+                if (tuple.IsRestElement(i))
+                {
+                    break;
+                }
+
                 keys.Add(StringLiteral(i.ToString(System.Globalization.CultureInfo.InvariantCulture)));
             }
 
@@ -811,6 +916,38 @@ internal static class TypeOperations
         UnionType union => union.Types.All(static member => member is LiteralType),
         _ => false,
     };
+
+    internal static TsType? SimplifyIndexedAccessOverGenericMappedType(TsType rawObjectType, TsType indexType)
+    {
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // substituteIndexedMappedType / getSimplifiedIndexedAccessType. For a generic mapped
+        // object without a renaming as-clause, `{ [P in K]: E }[X]` simplifies to E with
+        // P -> X even when X is itself deferred (for example keyof T). Return only unresolved
+        // conditional templates so unrelated generic mapped indexed accesses retain their
+        // existing relation behavior.
+        var obj = TypeRelations.Materialize(rawObjectType);
+        if (obj is not MappedType mapped ||
+            mapped.NameType is not null && !IsMappedParameter(mapped.NameType, mapped.Parameter))
+        {
+            return null;
+        }
+
+        var valueType = mapped.ValueType ?? PrimitiveType.Any;
+        var substituted = TypeRelations.Substitute(
+            valueType,
+            TypeMapper.Simple(mapped.Parameter, indexType));
+        var simplified = Checker.MaterializeNestedDeferredTypes(substituted);
+        if (simplified is not ConditionalType conditional)
+        {
+            return null;
+        }
+
+        var checkType = TypeRelations.Materialize(conditional.CheckType);
+        return checkType is TypeParameterType or InferTypePlaceholder or KeyOfType or IndexedAccessType ||
+            IsStructuredConditionalCheckDeferred(checkType)
+                ? simplified
+                : null;
+    }
 
     public static TsType? ResolveIndexedAccess(IndexedAccessType access)
     {
@@ -1172,7 +1309,8 @@ internal static class TypeOperations
         // merely because ContainsUnresolved walks its members.
         var extendsTypeUnresolved = checkType is PrimitiveType { DisplayName: "any" or "unknown" }
             ? IsGenericConditionalExtendsOperand(extendsType)
-            : ContainsUnresolved(extendsType);
+            : IsGenericConditionalOperand(extendsType);
+        var checkTypeStructurallyUnresolved = IsStructuredConditionalCheckDeferred(checkType);
         // EvaluateConditionalBranch defers naked type parameters and symbolic unions, but
         // reading conditional.TrueType/FalseType forces their lazy resolvers with the
         // un-narrowed environment. Reject those operands first so the diagnostic-only
@@ -1182,6 +1320,7 @@ internal static class TypeOperations
         if ((checkType is DeferredType && checkType is not TemplateLiteralType) ||
             (extendsType is DeferredType && extendsType is not TemplateLiteralType) ||
             extendsTypeUnresolved ||
+            checkTypeStructurallyUnresolved ||
             checkType is TypeParameterType or InferTypePlaceholder ||
             checkType is UnionType checkUnion &&
             checkUnion.Types.Any(static member =>
@@ -1248,7 +1387,142 @@ internal static class TypeOperations
             return PrimitiveType.Never;
         }
 
-        return EvaluateConditionalBranch(checkType, extendsType, conditional.TrueType, conditional.FalseType);
+        return EvaluateConditionalBranch(
+            checkType,
+            extendsType,
+            conditional.TrueType,
+            conditional.FalseType);
+    }
+
+    private static readonly HashSet<object> s_conditionalCheckBoundTypeParameters =
+        new(ReferenceEqualityComparer.Instance) { TypeResolver.ThisTypeIdentity };
+
+    private static bool IsStructuredConditionalCheckDeferred(TsType type)
+    {
+        // Provenance: pinned typescript-go internal/checker/checker.go isDeferredType.
+        // A tuple/object/array/intersection check type remains deferred while its structure
+        // still contains a free type parameter. Polymorphic `this` is an enclosing receiver,
+        // not a free parameter for this decision, so reuse the bounded unresolved walk with
+        // only that identity bound.
+        if (type is not (ArrayType or TupleType or ObjectType or IntersectionType or UnionType or
+            FunctionType or ConstructorType or TemplateLiteralType or NoInferType))
+        {
+            return false;
+        }
+
+        var cached = type.ConditionalCheckUnresolvedCache;
+        if (cached != 0)
+        {
+            return cached == 2;
+        }
+
+        var path = t_containsUnresolvedPath ??= new List<TsType>(32);
+        var baseIndex = path.Count;
+        var outerSawProvisional = t_containsUnresolvedSawProvisional;
+        var outerHitDepthLimit = t_containsUnresolvedHitDepthLimit;
+        t_containsUnresolvedSawProvisional = false;
+        t_containsUnresolvedHitDepthLimit = false;
+        bool result;
+        bool sawProvisional;
+        bool hitDepthLimit;
+        try
+        {
+            result = ContainsUnresolved(
+                type,
+                path,
+                baseIndex,
+                s_conditionalCheckBoundTypeParameters,
+                depth: 0,
+                includeDeferredOperands: true);
+            sawProvisional = t_containsUnresolvedSawProvisional;
+            hitDepthLimit = t_containsUnresolvedHitDepthLimit;
+        }
+        finally
+        {
+            t_containsUnresolvedSawProvisional = outerSawProvisional;
+            t_containsUnresolvedHitDepthLimit = outerHitDepthLimit;
+            if (path.Count > baseIndex)
+            {
+                path.RemoveRange(baseIndex, path.Count - baseIndex);
+            }
+        }
+
+        if (!sawProvisional && !hitDepthLimit)
+        {
+            type.ConditionalCheckUnresolvedCache = result ? (sbyte)2 : (sbyte)1;
+        }
+
+        return result;
+    }
+
+    internal static TsType GetDefaultConditionalConstraint(ConditionalType conditional)
+    {
+        var trueType = conditional.TrueType;
+        if (TryGetImpliedTrueBranchConstraint(conditional.CheckType, conditional.ExtendsType) is { } narrowed)
+        {
+            var mapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance)
+            {
+                [narrowed.Identity] = narrowed,
+            };
+            trueType = TypeRelations.Substitute(trueType, mapping);
+        }
+
+        var trueConstraint = TypeRelations.Materialize(trueType);
+        var falseConstraint = TypeRelations.Materialize(conditional.FalseType);
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // getDefaultConstraintOfConditionalType elides an any branch instead of letting the
+        // conditional's constraint become viral any.
+        if (trueConstraint.IsAny)
+        {
+            return falseConstraint;
+        }
+
+        if (falseConstraint.IsAny)
+        {
+            return trueConstraint;
+        }
+
+        return new UnionType([trueConstraint, falseConstraint]);
+    }
+
+    private static TypeParameterType? TryGetImpliedTrueBranchConstraint(TsType rawCheckType, TsType rawExtendsType)
+    {
+        // Provenance: pinned typescript-go internal/checker/checker.go getImpliedConstraint /
+        // getSubstitutionType. Unwrap matching unary tuple checks so the true branch narrows
+        // the checked type parameter to the extends element while preserving its identity.
+        // Optional tuples do not narrow, while a rest tuple unwraps an array carrier on both
+        // sides (for example [...T[]] extends [...string[]] implies T extends string).
+        var checkType = TypeRelations.Materialize(rawCheckType);
+        var extendsType = TypeRelations.Materialize(rawExtendsType);
+        while (checkType is TupleType { ElementTypes.Count: 1 } checkTuple &&
+               extendsType is TupleType { ElementTypes.Count: 1 } extendsTuple &&
+               !checkTuple.IsOptionalElement(0) &&
+               !extendsTuple.IsOptionalElement(0) &&
+               checkTuple.IsRestElement(0) == extendsTuple.IsRestElement(0))
+        {
+            var nextCheck = TypeRelations.Materialize(checkTuple.ElementTypes[0]);
+            var nextExtends = TypeRelations.Materialize(extendsTuple.ElementTypes[0]);
+            if (checkTuple.IsRestElement(0) &&
+                nextCheck is ArrayType checkArray &&
+                nextExtends is ArrayType extendsArray)
+            {
+                nextCheck = TypeRelations.Materialize(checkArray.ElementType);
+                nextExtends = TypeRelations.Materialize(extendsArray.ElementType);
+            }
+
+            checkType = nextCheck;
+            extendsType = nextExtends;
+        }
+
+        if (checkType is not TypeParameterType parameter ||
+            TypeMapper.IsThisTypeParameter(parameter) ||
+            ReferenceEquals(extendsType, parameter) ||
+            extendsType is PrimitiveType { IsAny: true } or PrimitiveType { DisplayName: "unknown" })
+        {
+            return null;
+        }
+
+        return parameter.Narrow(extendsType);
     }
 
     private static bool IsGenericConditionalExtendsOperand(TsType type)
@@ -1272,7 +1546,26 @@ internal static class TypeOperations
         }
     }
 
-    private static TsType? EvaluateConditionalBranch(TsType checkType, TsType extendsType, TsType trueType, TsType falseType)
+    private static bool IsGenericConditionalOperand(TsType type)
+    {
+        switch (type)
+        {
+            case TemplateLiteralType templateLiteral:
+                return ContainsUnresolved(templateLiteral);
+            case TypeParameterType:
+            case InferTypePlaceholder:
+            case DeferredType:
+                return true;
+        }
+
+        return IsStructuredConditionalCheckDeferred(type);
+    }
+
+    private static TsType? EvaluateConditionalBranch(
+        TsType checkType,
+        TsType extendsType,
+        TsType trueType,
+        TsType falseType)
     {
         // A concrete object type may contain self-referential members (for example `this` in
         // a fluent interface) while still having enough structure to decide this conditional.
@@ -1340,6 +1633,11 @@ internal static class TypeOperations
 
     private static TsType? ResolveMappedCore(MappedType mapped)
     {
+        if (mapped.IsSelfIndexedRecursiveAlias)
+        {
+            return ResolveSelfIndexedMappedObject(mapped);
+        }
+
         if (mapped.IsHomomorphic)
         {
             var homomorphicSource = mapped.HomomorphicSource ??
@@ -1377,15 +1675,152 @@ internal static class TypeOperations
         }
 
         var keyTypes = resolvedConstraint is UnionType union ? union.Types.ToArray() : [resolvedConstraint];
+        return ResolveMappedObjectMembers(
+            mapped,
+            keyTypes,
+            mapped.NameType is null ? resolvedConstraint : null,
+            useProjectedSource: true);
+    }
+
+    private static ObjectType ResolveSelfIndexedMappedObject(MappedType mapped)
+    {
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // resolveMappedTypeMembers publishes the member table before resolving templates, and
+        // getTypeOfMappedSymbol resolves each member lazily. Keep that ordering for a mapped
+        // alias whose template indexes itself, so only a requested property enters its
+        // own template and observes the circular mapped-property resolution.
+        var source = mapped.HomomorphicSource is not null
+            ? TypeRelations.Materialize(mapped.HomomorphicSource)
+            : mapped.Constraint is KeyOfType keyOf
+                ? TypeRelations.Materialize(keyOf.Target)
+                : null;
+        var keyOfConstraint = mapped.NameType is null
+            ? source is not null
+                ? ResolveKeyOf(new KeyOfType(source, mapped.DiagnosticResolver)) ?? PrimitiveType.Never
+                : TypeRelations.Materialize(mapped.Constraint)
+            : ResolveSelfIndexedMappedRemappedKeys(mapped, source);
+        return new ObjectType(
+            null,
+            aliasDisplayName: mapped.AliasDisplayName,
+            propertyLookup: propertyName => ResolveSelfIndexedMappedProperty(mapped, propertyName))
+        {
+            AliasDisplayName = mapped.AliasDisplayName,
+            IsMaterializedMappedType = true,
+            MappedKeyOfConstraint = keyOfConstraint,
+            SourceMappedType = mapped,
+        };
+    }
+
+    private static TsType ResolveSelfIndexedMappedRemappedKeys(MappedType mapped, TsType? source)
+    {
+        var keys = new List<TsType>();
+        if (source is ObjectType obj)
+        {
+            foreach (var property in obj.Properties)
+            {
+                AddMappedNameTypeForKeyOf(mapped, StringLiteral(property.Name), keys);
+            }
+
+            foreach (var signature in obj.IndexSignatures)
+            {
+                AddMappedNameTypeForKeyOf(mapped, signature.KeyType, keys);
+            }
+        }
+        else if (source is not null &&
+                 ResolveKeyOf(new KeyOfType(source, mapped.DiagnosticResolver)) is { } sourceKeys)
+        {
+            var keyTypes = sourceKeys is UnionType union ? union.Types : [sourceKeys];
+            foreach (var key in keyTypes)
+            {
+                AddMappedNameTypeForKeyOf(mapped, key, keys);
+            }
+        }
+
+        return keys.Count == 0
+            ? PrimitiveType.Never
+            : keys.Count == 1
+                ? keys[0]
+                : new UnionType(keys);
+    }
+
+    private static TsProperty? ResolveSelfIndexedMappedProperty(MappedType mapped, string propertyName)
+    {
+        // Provenance: pinned typescript-go internal/checker/checker.go getTypeOfMappedSymbol.
+        // pushTypeResolution tracks the active mapped property symbol. Propagate an unreported
+        // error so an earlier precheck cannot cache and swallow the access-site TS2615.
+        var unreportedBefore = t_unreportedCircularMappedPropertySerial;
+        var active = t_activeSelfIndexedMappedProperties ??= [];
+        var activeKey = (mapped, propertyName);
+        if (!active.Add(activeKey))
+        {
+            return ReportCircularSelfIndexedMappedProperty(mapped, propertyName);
+        }
+
+        try
+        {
+            if (!TryResolveMappedProperty(mapped, propertyName, out var property))
+            {
+                return null;
+            }
+
+            return t_unreportedCircularMappedPropertySerial != unreportedBefore
+                ? property with { IsUnreportedCircularMappedProperty = true }
+                : property;
+        }
+        finally
+        {
+            active.Remove(activeKey);
+        }
+    }
+
+    private static TsProperty ReportCircularSelfIndexedMappedProperty(MappedType mapped, string propertyName)
+    {
+        var diagnosticContext = SemanticDiagnosticContext.Current;
+        var reported = mapped.HasRecordedCircularProperty(propertyName);
+        if (!reported &&
+            diagnosticContext?.CurrentMemberRequest is { } request &&
+            (request.PropertyName is null ||
+             string.Equals(request.PropertyName, propertyName, StringComparison.Ordinal)))
+        {
+            reported = mapped.TryRecordCircularProperty(propertyName);
+            if (reported)
+            {
+                diagnosticContext.ReportError(
+                    request.Span,
+                    2615,
+                    DiagnosticMessages.Format(2615, propertyName, FormatCircularMappedType(mapped)));
+            }
+        }
+
+        if (!reported)
+        {
+            t_unreportedCircularMappedPropertySerial++;
+        }
+
+        return new TsProperty(
+            propertyName,
+            ErrorType.Instance,
+            IsOptional: mapped.IsOptional && !mapped.RemoveOptional,
+            IsReadonly: mapped.IsReadonly && !mapped.RemoveReadonly,
+            IsUnreportedCircularMappedProperty: !reported);
+    }
+
+    private static ObjectType ResolveMappedObjectMembers(
+        MappedType mapped,
+        IReadOnlyList<TsType> keyTypes,
+        TsType? mappedKeyOfConstraint,
+        bool useProjectedSource)
+    {
         var properties = new List<TsProperty>();
         var propertyIndexes = new Dictionary<string, int>(StringComparer.Ordinal);
         var indexSignatures = new List<IndexSignatureType>();
         var indexKeys = new HashSet<string>(StringComparer.Ordinal);
+        List<TsType>? keyOfMembers = mappedKeyOfConstraint is null ? [] : null;
         // `Pick<T, K>` with `K extends keyof T` and similar aliases stay homomorphic even after
         // K is instantiated to a concrete union (for example Exclude<keyof T, "path">). The
         // mapped syntax no longer contains keyof directly, so recover the source object from the
         // `T[P]` value shape and preserve its property modifiers on the projected keys.
-        var projectedSource = GetProjectedMappedSource(mapped);
+        var projectedSource = useProjectedSource ? GetProjectedMappedSource(mapped) : null;
         foreach (var keyType in keyTypes)
         {
             // Provenance: pinned typescript-go internal/checker/checker.go
@@ -1402,8 +1837,10 @@ internal static class TypeOperations
                 continue;
             }
 
-            foreach (var nameTypeCandidate in EnumerateMappedPropertyNameTypes(nameType))
+            var nameTypeCandidates = EnumerateMappedPropertyNameTypes(nameType);
+            foreach (var nameTypeCandidate in nameTypeCandidates)
             {
+                keyOfMembers?.Add(NormalizeMappedPropertyNameForKeyOf(nameTypeCandidate));
                 var normalizedIndexKey = NormalizeMappedIndexKey(nameTypeCandidate);
                 if (normalizedIndexKey is null || UnquoteLiteralKey(nameTypeCandidate) is not null)
                 {
@@ -1460,6 +1897,10 @@ internal static class TypeOperations
         var stringIndex = indexSignatures
             .FirstOrDefault(static signature => signature.KeyType.DisplayName == "string")
             ?.ValueType;
+        var keyOfConstraint = mappedKeyOfConstraint ??
+            (keyOfMembers is { Count: > 0 }
+                ? new UnionType(keyOfMembers)
+                : PrimitiveType.Never);
         return new ObjectType(
             null,
             () => properties,
@@ -1469,7 +1910,18 @@ internal static class TypeOperations
         {
             AliasDisplayName = mapped.AliasDisplayName,
             IsMaterializedMappedType = true,
+            MappedKeyOfConstraint = keyOfConstraint,
         };
+    }
+
+    private static TsType NormalizeMappedPropertyNameForKeyOf(TsType rawNameType)
+    {
+        var nameType = TypeRelations.Materialize(rawNameType);
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // getIndexTypeForMappedType turns a mapped string index key into string | number.
+        return nameType is PrimitiveType { DisplayName: "string" }
+            ? new UnionType([PrimitiveType.String, PrimitiveType.Number])
+            : nameType;
     }
 
     private static bool NeedsDeferredHomomorphicSource(TsType rawSource)
@@ -1699,7 +2151,7 @@ internal static class TypeOperations
                 diagnosticContext.ReportError(
                     typeSpan,
                     2615,
-                    DiagnosticMessages.Format(2615, displayName, FormatMappedType(context.Mapped)));
+                    DiagnosticMessages.Format(2615, displayName, FormatCircularMappedType(context.Mapped)));
             }
         }
 
@@ -1715,6 +2167,11 @@ internal static class TypeOperations
         var value = mapped.ValueType?.DisplayName ?? "any";
         return $"{{ [{mapped.Parameter.Name} in {constraint}]: {value}; }}";
     }
+
+    internal static string FormatCircularMappedType(MappedType mapped) =>
+        mapped.IsSelfIndexedRecursiveAlias && mapped.AliasDisplayName is not null
+            ? mapped.AliasDisplayName
+            : FormatMappedType(mapped);
 
     private static void PushMappedPropertyContext(ObjectType source, TsProperty property, MappedType mapped) =>
         (t_mappedPropertyContexts ??= []).Add(new MappedPropertyContext(source, property, mapped));
@@ -1893,7 +2350,7 @@ internal static class TypeOperations
 
         var bound = BindHomomorphicSource(mapped, source, preserveAliasDisplayName: !isConstituent);
 
-        if (source is ArrayType array)
+        if (source is ArrayType array && bound.NameType is null)
         {
             var element = SubstituteMappedParameter(bound, PrimitiveType.Number);
             if (bound.RemoveOptional)
@@ -1905,7 +2362,7 @@ internal static class TypeOperations
             return new ArrayType(element, isReadonly);
         }
 
-        if (source is TupleType tuple)
+        if (source is TupleType tuple && bound.NameType is null)
         {
             var elements = new List<TsType>(tuple.ElementTypes.Count);
             var optionalElements = new List<bool>(tuple.ElementTypes.Count);
@@ -1985,11 +2442,20 @@ internal static class TypeOperations
                 tuple.RestElements);
         }
 
+        if (source is ArrayType or TupleType)
+        {
+            var keyConstraint = ResolveKeyOf(new KeyOfType(source, bound.DiagnosticResolver));
+            return keyConstraint is null
+                ? source
+                : ResolveHomomorphicKeyObject(bound, keyConstraint);
+        }
+
         if (source is ObjectType obj)
         {
             var properties = new List<TsProperty>();
             var propertyIndexes = new Dictionary<string, int>(StringComparer.Ordinal);
             var useDirectSourceProperties = useDirectSourcePropertiesOverride || IsDirectMappedAccess(bound, obj);
+            List<TsType>? keyOfMembers = bound.NameType is null ? null : [];
             foreach (var property in obj.Properties)
             {
                 if (IsNonPublicMember(property))
@@ -1998,6 +2464,11 @@ internal static class TypeOperations
                 }
 
                 var keyType = StringLiteral(property.Name);
+                if (keyOfMembers is not null)
+                {
+                    AddMappedNameTypeForKeyOf(bound, keyType, keyOfMembers);
+                }
+
                 PushMappedPropertyContext(obj, property, bound);
                 IReadOnlyList<TsProperty> mappedProperties;
                 try
@@ -2033,6 +2504,11 @@ internal static class TypeOperations
             foreach (var signature in obj.IndexSignatures)
             {
                 var key = signature.KeyType is PrimitiveType primitive ? primitive : PrimitiveType.String;
+                if (keyOfMembers is not null)
+                {
+                    AddMappedNameTypeForKeyOf(bound, key, keyOfMembers);
+                }
+
                 var value = bound.IsOptional && !bound.RemoveOptional
                     ? new UnionType([SubstituteMappedParameter(bound, key), PrimitiveType.Undefined])
                     : SubstituteMappedParameter(bound, key);
@@ -2050,6 +2526,11 @@ internal static class TypeOperations
             }
 
             var stringIndex = indexSignatures.FirstOrDefault(static signature => signature.KeyType.DisplayName == "string")?.ValueType;
+            var keyOfConstraint = bound.NameType is null
+                ? ResolveKeyOf(new KeyOfType(source, bound.DiagnosticResolver)) ?? PrimitiveType.Never
+                : keyOfMembers is { Count: > 0 }
+                    ? new UnionType(keyOfMembers)
+                    : PrimitiveType.Never;
             return new ObjectType(
                 null,
                 () => properties,
@@ -2058,6 +2539,7 @@ internal static class TypeOperations
             {
                 AliasDisplayName = bound.AliasDisplayName,
                 IsMaterializedMappedType = true,
+                MappedKeyOfConstraint = keyOfConstraint,
             };
         }
 
@@ -2066,12 +2548,21 @@ internal static class TypeOperations
             var constraint = mapped.HomomorphicConstraint is null
                 ? null
                 : TypeRelations.Materialize(mapped.HomomorphicConstraint);
-            if (constraint is ArrayType or TupleType)
+            if (bound.NameType is null)
             {
-                return ResolveHomomorphicArrayAny(bound, constraint);
+                if (constraint is not null && IsArrayOrTupleTypeConstraint(constraint))
+                {
+                    return ResolveHomomorphicArrayAny(bound, constraint);
+                }
+
+                return ResolveHomomorphicKeyObject(
+                    bound,
+                    PrimitiveType.String,
+                    ResolveKeyOf(new KeyOfType(source, bound.DiagnosticResolver)) ??
+                        new UnionType([PrimitiveType.String, PrimitiveType.Number, PrimitiveType.Symbol]));
             }
 
-            return ResolveIndexMapped(bound, PrimitiveType.String, null);
+            return ResolveHomomorphicKeyObject(bound, PrimitiveType.String);
         }
 
         if (source is PrimitiveType { DisplayName: "unknown" })
@@ -2093,6 +2584,57 @@ internal static class TypeOperations
         // Provenance: instantiateConstituent returns primitive/non-mappable constituents
         // unchanged, preserving string/number/boolean literal unions and nullish members.
         return source;
+    }
+
+    private static bool IsArrayOrTupleTypeConstraint(TsType? rawConstraint)
+    {
+        if (rawConstraint is null)
+        {
+            return false;
+        }
+
+        var constraint = TypeRelations.Materialize(rawConstraint);
+        if (constraint is UnionType union)
+        {
+            return union.Types.Count > 0 &&
+                union.Types.All(static member => TypeRelations.Materialize(member) is ArrayType or TupleType);
+        }
+
+        return constraint is ArrayType or TupleType;
+    }
+
+    private static void AddMappedNameTypeForKeyOf(
+        MappedType mapped,
+        TsType keyType,
+        List<TsType> keyOfMembers)
+    {
+        var nameType = mapped.NameType is null
+            ? keyType
+            : TypeRelations.Materialize(TypeRelations.Substitute(
+                mapped.NameType,
+                TypeMapper.Simple(mapped.Parameter, keyType)));
+        foreach (var candidate in EnumerateMappedPropertyNameTypes(nameType))
+        {
+            keyOfMembers.Add(NormalizeMappedPropertyNameForKeyOf(candidate));
+        }
+    }
+
+    private static TsType ResolveHomomorphicKeyObject(
+        MappedType mapped,
+        TsType keyConstraint,
+        TsType? keyOfConstraint = null)
+    {
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // instantiateMappedType routes remapped arrays/tuples and non-array any sources
+        // through instantiateAnonymousType, then resolves the finite key union through
+        // resolveMappedTypeMembers. Map members directly with the bound key set instead of
+        // manufacturing and re-entering another MappedType.
+        var keyTypes = keyConstraint is UnionType union ? union.Types.ToArray() : [keyConstraint];
+        return ResolveMappedObjectMembers(
+            mapped,
+            keyTypes,
+            keyOfConstraint,
+            useProjectedSource: false);
     }
 
     private static TsType ResolveHomomorphicTupleVariableElement(MappedType mapped, TsType element)
@@ -2387,6 +2929,7 @@ internal static class TypeOperations
                     diagnosticResolver: mapped.DiagnosticResolver)
                 {
                     AliasDisplayName = preserveAliasDisplayName ? mapped.AliasDisplayName : null,
+                    IsSelfIndexedRecursiveAlias = mapped.IsSelfIndexedRecursiveAlias,
                 };
             }
 
@@ -2417,6 +2960,7 @@ internal static class TypeOperations
             diagnosticResolver: mapped.DiagnosticResolver)
         {
             AliasDisplayName = preserveAliasDisplayName ? mapped.AliasDisplayName : null,
+            IsSelfIndexedRecursiveAlias = mapped.IsSelfIndexedRecursiveAlias,
         };
     }
 
@@ -3728,7 +4272,13 @@ internal static class TypeOperations
         t_containsUnresolvedHitDepthLimit = false;
         try
         {
-            var result = ContainsUnresolved(type, path, baseIndex, boundTypeParameterIdentities: null, depth: 0);
+            var result = ContainsUnresolved(
+                type,
+                path,
+                baseIndex,
+                boundTypeParameterIdentities: null,
+                depth: 0,
+                includeDeferredOperands: false);
             if (!t_containsUnresolvedSawProvisional && !t_containsUnresolvedHitDepthLimit)
             {
                 type.ContainsUnresolvedCache = result ? (sbyte)2 : (sbyte)1;
@@ -3752,7 +4302,8 @@ internal static class TypeOperations
         List<TsType> active,
         int baseIndex,
         HashSet<object>? boundTypeParameterIdentities,
-        int depth)
+        int depth,
+        bool includeDeferredOperands)
     {
         if (depth > 512)
         {
@@ -3769,10 +4320,26 @@ internal static class TypeOperations
             case InferTypePlaceholder:
                 return true;
             case NoInferType noInfer:
-                return ContainsUnresolved(noInfer.Inner, active, baseIndex, boundTypeParameterIdentities, depth + 1);
+                return ContainsUnresolved(
+                    noInfer.Inner,
+                    active,
+                    baseIndex,
+                    boundTypeParameterIdentities,
+                    depth + 1,
+                    includeDeferredOperands);
             case TemplateLiteralType:
             case ConditionalType:
                 break;
+            case DeferredType when includeDeferredOperands:
+                var materializedDeferred = TypeRelations.Materialize(type);
+                return ReferenceEquals(materializedDeferred, type) ||
+                    ContainsUnresolved(
+                        materializedDeferred,
+                        active,
+                        baseIndex,
+                        boundTypeParameterIdentities,
+                        depth + 1,
+                        includeDeferredOperands);
             case DeferredType:
             case PrimitiveType:
             case LiteralType:
@@ -3796,11 +4363,23 @@ internal static class TypeOperations
             switch (type)
             {
                 case ArrayType array:
-                    return ContainsUnresolved(array.ElementType, active, baseIndex, boundTypeParameterIdentities, depth + 1);
+                    return ContainsUnresolved(
+                        array.ElementType,
+                        active,
+                        baseIndex,
+                        boundTypeParameterIdentities,
+                        depth + 1,
+                        includeDeferredOperands);
                 case TupleType tuple:
                     for (var i = 0; i < tuple.ElementTypes.Count; i++)
                     {
-                        if (ContainsUnresolved(tuple.ElementTypes[i], active, baseIndex, boundTypeParameterIdentities, depth + 1))
+                        if (ContainsUnresolved(
+                                tuple.ElementTypes[i],
+                                active,
+                                baseIndex,
+                                boundTypeParameterIdentities,
+                                depth + 1,
+                                includeDeferredOperands))
                         {
                             return true;
                         }
@@ -3810,7 +4389,13 @@ internal static class TypeOperations
                 case UnionType union:
                     for (var i = 0; i < union.Types.Count; i++)
                     {
-                        if (ContainsUnresolved(union.Types[i], active, baseIndex, boundTypeParameterIdentities, depth + 1))
+                        if (ContainsUnresolved(
+                                union.Types[i],
+                                active,
+                                baseIndex,
+                                boundTypeParameterIdentities,
+                                depth + 1,
+                                includeDeferredOperands))
                         {
                             return true;
                         }
@@ -3820,7 +4405,13 @@ internal static class TypeOperations
                 case IntersectionType intersection:
                     for (var i = 0; i < intersection.Types.Count; i++)
                     {
-                        if (ContainsUnresolved(intersection.Types[i], active, baseIndex, boundTypeParameterIdentities, depth + 1))
+                        if (ContainsUnresolved(
+                                intersection.Types[i],
+                                active,
+                                baseIndex,
+                                boundTypeParameterIdentities,
+                                depth + 1,
+                                includeDeferredOperands))
                         {
                             return true;
                         }
@@ -3830,7 +4421,13 @@ internal static class TypeOperations
                 case TemplateLiteralType templateLiteral:
                     for (var i = 0; i < templateLiteral.Types.Count; i++)
                     {
-                        if (ContainsUnresolved(templateLiteral.Types[i], active, baseIndex, boundTypeParameterIdentities, depth + 1))
+                        if (ContainsUnresolved(
+                                templateLiteral.Types[i],
+                                active,
+                                baseIndex,
+                                boundTypeParameterIdentities,
+                                depth + 1,
+                                includeDeferredOperands))
                         {
                             return true;
                         }
@@ -3842,24 +4439,60 @@ internal static class TypeOperations
                     // parameter (for example the mapped key K in Exclude<keyof T, K>).
                     // Do not treat that deferred wrapper as resolved merely because it is nested
                     // inside a union key constraint.
-                    if (ContainsUnresolved(conditional.CheckType, active, baseIndex, boundTypeParameterIdentities, depth + 1) ||
-                        ContainsUnresolved(conditional.ExtendsType, active, baseIndex, boundTypeParameterIdentities, depth + 1))
+                    if (ContainsUnresolved(
+                            conditional.CheckType,
+                            active,
+                            baseIndex,
+                            boundTypeParameterIdentities,
+                            depth + 1,
+                            includeDeferredOperands) ||
+                        ContainsUnresolved(
+                            conditional.ExtendsType,
+                            active,
+                            baseIndex,
+                            boundTypeParameterIdentities,
+                            depth + 1,
+                            includeDeferredOperands))
                     {
                         return true;
                     }
 
                     if (conditional.ResolvedTrueType is { } trueType &&
-                        ContainsUnresolved(trueType, active, baseIndex, boundTypeParameterIdentities, depth + 1))
+                        ContainsUnresolved(
+                            trueType,
+                            active,
+                            baseIndex,
+                            boundTypeParameterIdentities,
+                            depth + 1,
+                            includeDeferredOperands))
                     {
                         return true;
                     }
 
                     return conditional.ResolvedFalseType is { } falseType &&
-                        ContainsUnresolved(falseType, active, baseIndex, boundTypeParameterIdentities, depth + 1);
+                        ContainsUnresolved(
+                            falseType,
+                            active,
+                            baseIndex,
+                            boundTypeParameterIdentities,
+                            depth + 1,
+                            includeDeferredOperands);
                 case FunctionType function:
-                    return ContainsUnresolvedFunction(function, active, baseIndex, boundTypeParameterIdentities, depth);
+                    return ContainsUnresolvedFunction(
+                        function,
+                        active,
+                        baseIndex,
+                        boundTypeParameterIdentities,
+                        depth,
+                        includeDeferredOperands);
                 case ConstructorType constructor:
-                    return ContainsUnresolvedConstructor(constructor, active, baseIndex, boundTypeParameterIdentities, depth);
+                    return ContainsUnresolvedConstructor(
+                        constructor,
+                        active,
+                        baseIndex,
+                        boundTypeParameterIdentities,
+                        depth,
+                        includeDeferredOperands);
                 case ObjectType obj:
                     if (obj.MappedIntersectionSource is { } mappedIntersectionSource)
                     {
@@ -3868,7 +4501,8 @@ internal static class TypeOperations
                             active,
                             baseIndex,
                             boundTypeParameterIdentities,
-                            depth + 1);
+                            depth + 1,
+                            includeDeferredOperands);
                     }
 
                     var properties = obj.Properties;
@@ -3880,7 +4514,13 @@ internal static class TypeOperations
 
                     for (var i = 0; i < properties.Count; i++)
                     {
-                        if (ContainsUnresolved(properties[i].Type, active, baseIndex, boundTypeParameterIdentities, depth + 1))
+                        if (ContainsUnresolved(
+                                properties[i].Type,
+                                active,
+                                baseIndex,
+                                boundTypeParameterIdentities,
+                                depth + 1,
+                                includeDeferredOperands))
                         {
                             return true;
                         }
@@ -3902,24 +4542,43 @@ internal static class TypeOperations
         List<TsType> active,
         int baseIndex,
         HashSet<object>? boundTypeParameterIdentities,
-        int depth)
+        int depth,
+        bool includeDeferredOperands)
     {
         var innerBound = AddBoundTypeParameters(boundTypeParameterIdentities, function.TypeParameters);
-        if (ContainsUnresolved(function.ReturnType, active, baseIndex, innerBound, depth + 1))
+        if (ContainsUnresolved(
+                function.ReturnType,
+                active,
+                baseIndex,
+                innerBound,
+                depth + 1,
+                includeDeferredOperands))
         {
             return true;
         }
 
         for (var i = 0; i < function.Parameters.Count; i++)
         {
-            if (ContainsUnresolved(function.Parameters[i].Type, active, baseIndex, innerBound, depth + 1))
+            if (ContainsUnresolved(
+                    function.Parameters[i].Type,
+                    active,
+                    baseIndex,
+                    innerBound,
+                    depth + 1,
+                    includeDeferredOperands))
             {
                 return true;
             }
         }
 
         return function.TypePredicate is { } predicate &&
-            ContainsUnresolved(predicate.AssertedType, active, baseIndex, innerBound, depth + 1);
+            ContainsUnresolved(
+                predicate.AssertedType,
+                active,
+                baseIndex,
+                innerBound,
+                depth + 1,
+                includeDeferredOperands);
     }
 
     private static bool ContainsUnresolvedConstructor(
@@ -3927,17 +4586,30 @@ internal static class TypeOperations
         List<TsType> active,
         int baseIndex,
         HashSet<object>? boundTypeParameterIdentities,
-        int depth)
+        int depth,
+        bool includeDeferredOperands)
     {
         var innerBound = AddBoundTypeParameters(boundTypeParameterIdentities, constructor.TypeParameters);
-        if (ContainsUnresolved(constructor.InstanceType, active, baseIndex, innerBound, depth + 1))
+        if (ContainsUnresolved(
+                constructor.InstanceType,
+                active,
+                baseIndex,
+                innerBound,
+                depth + 1,
+                includeDeferredOperands))
         {
             return true;
         }
 
         for (var i = 0; i < constructor.Parameters.Count; i++)
         {
-            if (ContainsUnresolved(constructor.Parameters[i].Type, active, baseIndex, innerBound, depth + 1))
+            if (ContainsUnresolved(
+                    constructor.Parameters[i].Type,
+                    active,
+                    baseIndex,
+                    innerBound,
+                    depth + 1,
+                    includeDeferredOperands))
             {
                 return true;
             }

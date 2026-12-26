@@ -840,7 +840,8 @@ public sealed partial class Checker
                     var propertyType = ResolveObjectBindingElementTypeForKey(
                         materializedSource,
                         propertyKey,
-                        reportErrors: true);
+                        reportErrors: true,
+                        diagnosticSpan: pattern.Span);
                     CheckDestructuringAssignmentPattern(
                         assignment.Initializer,
                         propertyType,
@@ -867,7 +868,8 @@ public sealed partial class Checker
                     var shorthandType = ResolveObjectBindingElementTypeForKey(
                         materializedSource,
                         shorthandKey,
-                        reportErrors: true);
+                        reportErrors: true,
+                        diagnosticSpan: pattern.Span);
                     IReadOnlyList<TsType>? shorthandRelationBranches = null;
                     if (shorthand.Initializer is { } initializer)
                     {
