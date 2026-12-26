@@ -132,9 +132,10 @@ remain unavailable, not counted as passes.
   plus one overlap, ModuleResolver 8/8, Modules/OptionalChains 5/5, emit 13/13,
   private/static 7/7, checker delta 8/8, residual semantics 5/5, semantic2 11/11 and
   ObjectRest 7/7; compilation-residual and JSX audits were added as 13:20 work continued
-  (`Jsx.Helpers` 1–751 full, `LogicalAssignments` 1–785 combined full, 2 High findings pending).
-  The live ledger at 13:24 has 75 entries (18 fixed-pending, 26 confirmed should-fix,
-  26 pending independent verification, 1 confirmed-blocker). A separate verifier
+  (`Jsx.Helpers` 1–751 full, `LogicalAssignments` 1–785 combined full, 2 High findings
+  confirmed by verifier-jsx-1230, with AJ1230-02 linked to JSE4-06). The live ledger at
+  13:25 has 75 entries (18 fixed-pending, 27 confirmed should-fix, 25 pending independent
+  verification, 1 confirmed-blocker). A separate verifier
   checked all 10 frozen-AOT conformance summaries and 16 robustness reports: candidate hash,
   counts, logs and post-AOT timestamps are consistent.
 - Final ledger and matrix counts are in `docs/research/feature-audit-status.md` and

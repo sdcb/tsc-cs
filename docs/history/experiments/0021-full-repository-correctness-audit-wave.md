@@ -122,7 +122,8 @@ plus one overlap), ModuleResolver (8/8), Modules/OptionalChains (5/5), emit (13/
 private/static (7/7), checker delta (8/8, with dedup corrections), residual semantics (5/5),
 semantic2 (11/11), ObjectRest (7/7) and compilation-residual audits. The JSX pass reviewed
 `Jsx.Helpers.cs` 1–751 in full and completed combined current coverage of
-`LogicalAssignments.cs` 1–785, recording two pending High findings. The independent final-AOT artifact check
+`LogicalAssignments.cs` 1–785; both High findings were confirmed by a separate verifier
+(AJ1230-02 is an extension linked to JSE4-06). The independent final-AOT artifact check
 verified all 10 conformance summaries and 16 robustness reports bind the frozen AOT. New
 report coverage, confirmed residuals and ledger counts are kept live in
 `docs/research/feature-audit-status.md` and
@@ -133,7 +134,7 @@ false positives, the r6 exploratory failures (0/4 including stack exhaustion and
 timeout), one confirmed blocker (AUD-0087), open should-fix items and incomplete
 line-by-line union all remain. **Recommendation: hold `0.4.0` and release/tag activity.**
 No further source edit was made after the frozen AOT and A/B evidence were captured.
-At the 13:24 checkpoint the ledger has 75 unique entries: 18 fixed-pending, 26 confirmed
-should-fix, one confirmed blocker (AUD-0087), 26 pending independent verification, and the
+At the 13:25 closeout checkpoint the ledger has 75 unique entries: 18 fixed-pending, 27 confirmed
+should-fix, one confirmed blocker (AUD-0087), 25 pending independent verification, and the
 wave-meta/rejected/accepted bookkeeping rows.
 
