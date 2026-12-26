@@ -29,7 +29,7 @@ internal sealed record UniqueSymbolDeclaredType(
 
 internal sealed record KeywordDeclaredType(string Keyword) : DeclaredType;
 
-internal sealed record LiteralDeclaredType(string Text) : DeclaredType;
+internal sealed record LiteralDeclaredType(string Text, string? KeyName = null, bool IsNumeric = false) : DeclaredType;
 
 internal sealed record ArrayDeclaredType(DeclaredType ElementType, bool IsReadonly = false) : DeclaredType;
 
@@ -281,7 +281,14 @@ internal sealed class DeclaredTypePrinter(
                     writer.Write("typeof ");
                 }
 
-                writer.Write(resolveNamedType?.Invoke(named) ?? named.Name);
+                var resolvedName = resolveNamedType?.Invoke(named) ?? named.Name;
+                if (named.SourceFile is null &&
+                    context?.Renames.TryGetValue(named.Name, out var renamedName) == true)
+                {
+                    resolvedName = renamedName;
+                }
+
+                writer.Write(resolvedName);
                 if (named.TypeArguments is { Count: > 0 } typeArguments)
                 {
                     writer.Write('<');

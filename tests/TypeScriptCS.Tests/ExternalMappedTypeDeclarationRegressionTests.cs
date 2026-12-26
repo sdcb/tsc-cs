@@ -49,6 +49,12 @@ public sealed class ExternalMappedTypeDeclarationRegressionTests
             "    b?: number | undefined;\n" +
             "};\n",
             EmitIndex("export declare const box: { [K in \"a\" | \"b\"]?: number };"));
+
+        Assert.Equal(
+            "export declare const out: {\n" +
+            "    a?: void | undefined;\n" +
+            "};\n",
+            EmitIndex("export declare const box: { [K in \"a\"]?: void };"));
     }
 
     [Fact]
@@ -96,6 +102,14 @@ public sealed class ExternalMappedTypeDeclarationRegressionTests
             "    b: number;\n" +
             "};\n",
             EmitIndex("export declare const box: { [K in \"b\" | \"a\"]: number };"));
+        Assert.Equal(
+            "export declare const out: {\n" +
+            "    16: number;\n" +
+            "};\n",
+            EmitIndex("export declare const box: { [K in 16 | \"16\" | 0x10]: number };"));
+        Assert.Equal(
+            expectedNumeric,
+            EmitIndex("export declare const box: { [K in \"16\" | 16 | 0x10 | 1000 | 1_000]: number };"));
     }
 
     [Fact]
@@ -113,6 +127,54 @@ public sealed class ExternalMappedTypeDeclarationRegressionTests
             "export declare const out: <T extends import(\"./dep\").A = import(\"./dep\").A>(x: T) => T;\n",
             EmitIndex(
                 "export interface A { x?: number }\nexport declare const box: <T extends A = A>(x: T) => T;"));
+    }
+
+    [Fact]
+    public void QualifiesNestedExternalTypesAndMappedSubstitutions()
+    {
+        Assert.Equal(
+            "export declare const out: <T extends {\n" +
+            "    value: import(\"./dep\").A;\n" +
+            "}>(x: T) => T;\n",
+            EmitIndex(
+                "export interface A { a: number }\nexport declare const box: <T extends { value: A }>(x: T) => T;"));
+
+        Assert.Equal(
+            "export declare const out: <T = {\n" +
+            "    value: import(\"./dep\").A;\n" +
+            "}>(x: T) => T;\n",
+            EmitIndex(
+                "export interface A { a: number }\nexport declare const box: <T = { value: A }>(x: T) => T;"));
+
+        Assert.Equal(
+            "export declare const out: <T extends import(\"./dep\").A>(cb: <T_1>(x: T_1) => T_1) => T;\n",
+            EmitIndex(
+                "export interface A { a: number }\nexport declare const box: <T extends A>(cb: <T>(x: T) => T) => T;"));
+
+        Assert.Equal(
+            "export declare const out: <T extends <A extends import(\"./dep\").B>(x: A) => A>(cb: T) => T;\n",
+            EmitIndex(
+                "export interface A { a: number }\n" +
+                "export interface B { b: string }\n" +
+                "export declare const box: <T extends <A extends B>(x: A) => A>(cb: T) => T;"));
+
+        Assert.Equal(
+            "export declare const out: {\n" +
+            "    a: {\n" +
+            "        a: number;\n" +
+            "    };\n" +
+            "    b: {\n" +
+            "        b: number;\n" +
+            "    };\n" +
+            "};\n",
+            EmitIndex("export declare const box: { [K in \"a\" | \"b\"]: { [P in K]: number } };"));
+
+        Assert.Equal(
+            "export declare const out: {\n" +
+            "    a: <T extends \"a\">(x: T) => T;\n" +
+            "    b: <T extends \"b\">(x: T) => T;\n" +
+            "};\n",
+            EmitIndex("export declare const box: { [K in \"a\" | \"b\"]: <T extends K>(x: T) => T };"));
     }
 
     private static string EmitIndex(string depSource)
