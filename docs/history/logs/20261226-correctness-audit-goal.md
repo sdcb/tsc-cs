@@ -145,3 +145,31 @@ remain unavailable, not counted as passes.
   claim. Recommendation remains **hold `0.4.0`**; no tag, release, version bump or frozen-input
   edit is included in this wave.
 
+## Continuation: 14:00–21:00 Asia/Shanghai (15:00 checkpoint)
+
+- `HEAD` is `ca7fa08`, clean and synchronized with `origin/main`; 28 commits after
+  `4b79324`. New commits: `f00ebd9` checker-delta residual diagnostics, `b305f9c` VSCode
+  candidate provenance label, `5a366c4` flat destructuring-default flow, `ba26fa7`
+  decorator tuple-rest arity, `96cc7ac` serialized relation-cache warmup and `ca7fa08`
+  direct-non-null-parent flow fallback.
+- Checker-delta residual replay: 217 directories (214 valid + 3 documented malformed
+  CD05 probes), valid semantic mismatches 53 → 18. Target CD1229-01/04/05 are exact;
+  CD1229-03 retains four object-substitution cases pending an independent prototype;
+  CD1229-08 retains W3E-14 and one tuple-display residual. `CheckerDeltaRegressionTests`
+  passes 8/8; new DSA/GDR/concurrency classes pass targeted runs; full Release xUnit is
+  **2,662/2,662 passed** at `ca7fa08`.
+- Independent verifiers confirmed `CDR2-1346-01` (High, AUD-0103) and `DSA-1346-01`
+  (High, AUD-0104). DSA fix `5a366c4` replays 13/14 exact with only documented nested
+  `v12` left. GDR-01 fix `ba26fa7` clears all targeted tuple-rest standard/legacy cases;
+  GDR-02 remains a REL-05 residual. `96cc7ac` replaces the racy b8aaf10 direct cache warm
+  with prototype A after cold-process stress reproduced 6/12 dictionary races.
+- `eng/vscode-check.ps1` now records the actual candidate payload mode; frozen-AOT subset
+  preview reports the corrected label and 5/5 raw exact. Independent `b8aaf10` gate replay
+  confirms curated 179/27/3 PASS, held-out v1–v9 zero candidate mismatches, VSCode 5/5,
+  real projects 4/4 and robustness 432/432. The frozen b8aaf10 3800X A/B still shows a
+  visible declarations regression (~1.22×); source has changed since, so the final freeze
+  and detached A/B must be repeated. Ledger: 89 entries, 5 blockers, 37 should-fix,
+  25 pending verification, 20 resolved, 1 active, 1 accepted-gap. Six subagents remain
+  active on declarations performance, CD1229-03 prototype, residual audits and independent
+  fix verification. `0.4.0` remains held; no release/tag/version/frozen-input change.
+

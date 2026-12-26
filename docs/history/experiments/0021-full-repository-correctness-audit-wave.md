@@ -141,3 +141,37 @@ At the 13:33 final audit checkpoint the ledger has 77 unique entries: 18 fixed-p
 29 confirmed should-fix, one confirmed blocker (AUD-0087), 25 pending independent verification, and the
 wave-meta/rejected/accepted bookkeeping rows.
 
+## Continuation: 2026-12-26 14:00–21:00 Asia/Shanghai
+
+At the 15:00 checkpoint `HEAD` is `ca7fa08` (clean, 28 commits after `4b79324`). The
+continuation keeps correctness first, holds `0.4.0`, and changes no frozen input, release
+document, tag or version. New commits since `b8aaf10`: `f00ebd9` closes the verified
+checker-delta residual diagnostics; `b305f9c` fixes the VSCode check candidate-publish
+provenance label; `5a366c4` preserves the combined flow type after flat destructuring
+defaults; `ba26fa7` aligns decorator effective arity with fixed/variable tuple rest;
+`96cc7ac` restores the serialized pre-warm of shared relation caches before parallel
+module checking; `ca7fa08` restores the Go direct-non-null-parent flow fallback so property
+access on flow-narrowed nullish identifiers does not cascade.
+
+The 217-directory checker-delta replay (214 valid fixtures plus three previously
+documented malformed CD05 probes) reduced valid semantic mismatches from 53 to 18.
+CD1229-04 and valid CD1229-05 are exact, target CD1229-01 cases pass, and CD1229-08 keeps
+only its documented W3E-14 and tuple-display residuals; the four CD1229-03 object
+substitution cases are queued behind an independent prototype. Independent audits added
+CDR2-1346-01 (High, AUD-0103) and DSA-1346-01 (High, AUD-0104), both confirmed by fresh
+serial verifier fixtures. DSA fix `5a366c4` matches 13/14 fixtures with only the documented
+nested `v12` boundary left; GDR-01 fix `ba26fa7` matches all targeted standard/legacy
+tuple-rest cases and all 94 decorator xUnit tests. Parallel warmup stress reproduced a real
+`GetRelationPropertyType` dictionary race in `b8aaf10` (6/12 cold-process failures); the
+adopted prototype A passes 15/15 spread stress, repeat pressure and 4/4 concurrency tests.
+Full Release xUnit at `ca7fa08` passes **2,662/2,662**.
+
+Independent replay of frozen `b8aaf10` gates confirmed curated 179/27/3 PASS, held-out
+v1–v9 zero candidate mismatches, VSCode 5/5, real projects `20261223` 4/4 and robustness
+432/432. The frozen `b8aaf10` 3800X A/B still shows a visible declarations regression
+(~1.22×), and source has advanced; a fresh freeze, complete gate rerun and detached
+3800X bidirectional A/B are required before any performance claim. At 15:00 the ledger has
+89 entries (5 confirmed-blocker, 37 confirmed-should-fix, 25 pending-independent-verification,
+20 rejected-resolved, 1 active, 1 accepted-gap). Coverage remains partial; no full-repository
+line-by-line completion or release recommendation is claimed.
+
