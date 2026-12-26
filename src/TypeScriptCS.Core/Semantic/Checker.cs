@@ -5756,6 +5756,7 @@ public sealed partial class Checker
         Action<FlowState>? resetIterationTarget = null)
     {
         var probeEntry = entryState.Clone();
+        resetIterationTarget?.Invoke(probeEntry);
         var savedFlow = _flow;
         var savedHasReturnValue = _hasReturnValue;
         var savedReturnType = _currentReturnType;
@@ -6464,10 +6465,22 @@ public sealed partial class Checker
             {
                 if (forOfTarget is ArrayLiteralExpressionSyntax or ObjectLiteralExpressionSyntax)
                 {
+                    var destructuringFlowUpdates = new List<DestructuringAssignmentFlowUpdate>();
                     CheckDestructuringAssignmentPattern(
                         forOfTarget,
                         elementType,
-                        forOfStatement.Expression);
+                        forOfStatement.Expression,
+                        flowUpdates: destructuringFlowUpdates);
+                    if (destructuringFlowUpdates.Count > 0)
+                    {
+                        resetIterationTarget = state =>
+                        {
+                            foreach (var update in destructuringFlowUpdates)
+                            {
+                                ApplyDestructuringAssignmentFlowUpdate(state, update);
+                            }
+                        };
+                    }
                 }
                 else
                 {

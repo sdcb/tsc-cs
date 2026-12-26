@@ -6,6 +6,54 @@ namespace TypeScriptCS.Semantic;
 
 public sealed partial class Checker
 {
+    private readonly record struct DestructuringAssignmentFlowUpdate(
+        ValueSymbol? Symbol,
+        FlowPath? Path,
+        TsType Type);
+
+    private void ApplyDestructuringAssignmentFlowUpdate(
+        FlowState state,
+        DestructuringAssignmentFlowUpdate update)
+    {
+        if (update.Symbol is { } symbol)
+        {
+            state.Assigned[symbol] = true;
+            SetFlowType(state, symbol, update.Type);
+            ClearFlowPathsForSymbol(state, symbol);
+        }
+        else if (update.Path is { Root: not null } path)
+        {
+            ClearFlowPathAndDescendants(state, path, includeSelf: false);
+            state.Paths[path] = update.Type;
+        }
+    }
+
+    private void RecordAndApplyDestructuringAssignmentFlowUpdate(
+        List<DestructuringAssignmentFlowUpdate>? flowUpdates,
+        DestructuringAssignmentFlowUpdate update,
+        bool isObjectRestTarget = false)
+    {
+        ApplyDestructuringAssignmentFlowUpdate(_flow, update);
+        if (flowUpdates is null)
+        {
+            return;
+        }
+
+        // Provenance: pinned typescript-go internal/checker/flow.go getAssignedType
+        // has no SpreadAssignment case. Object rest assignment flow therefore falls
+        // back to the reference's declared type instead of narrowing to the rest type.
+        if (isObjectRestTarget)
+        {
+            update = update.Symbol is { } symbol
+                ? new DestructuringAssignmentFlowUpdate(symbol, null, symbol.Type)
+                : update.Path is { Root: not null } path
+                    ? new DestructuringAssignmentFlowUpdate(null, path, GetDeclaredFlowPathType(path))
+                    : update;
+        }
+
+        flowUpdates.Add(update);
+    }
+
     private TsType CheckDestructuringAssignment(AssignmentExpressionSyntax assignment, TsType? contextualType)
     {
         var rightType = contextualType is null
@@ -22,7 +70,9 @@ public sealed partial class Checker
         TextSpan? errorSpanOverride = null,
         int referenceErrorCode = 2364,
         int optionalReferenceErrorCode = 2779,
-        int patternDepth = 0)
+        int patternDepth = 0,
+        List<DestructuringAssignmentFlowUpdate>? flowUpdates = null,
+        bool isObjectRestTarget = false)
     {
         while (pattern is ParenthesizedExpressionSyntax parenthesized)
         {
@@ -39,7 +89,9 @@ public sealed partial class Checker
                 errorSpanOverride,
                 referenceErrorCode,
                 optionalReferenceErrorCode,
-                patternDepth);
+                patternDepth,
+                flowUpdates,
+                isObjectRestTarget);
             return;
         }
 
@@ -53,24 +105,40 @@ public sealed partial class Checker
                 errorSpanOverride,
                 referenceErrorCode,
                 optionalReferenceErrorCode,
-                patternDepth);
+                patternDepth,
+                flowUpdates,
+                isObjectRestTarget);
             return;
         }
 
         switch (pattern)
         {
             case ArrayLiteralExpressionSyntax arrayPattern:
-                CheckArrayDestructuringAssignment(arrayPattern, sourceType, sourceExpression, patternDepth + 1);
+                CheckArrayDestructuringAssignment(
+                    arrayPattern,
+                    sourceType,
+                    sourceExpression,
+                    patternDepth + 1,
+                    flowUpdates,
+                    isObjectRestTarget);
                 break;
             case ObjectLiteralExpressionSyntax objectPattern:
-                CheckObjectDestructuringAssignment(objectPattern, sourceType, sourceExpression, patternDepth + 1);
+                CheckObjectDestructuringAssignment(
+                    objectPattern,
+                    sourceType,
+                    sourceExpression,
+                    patternDepth + 1,
+                    flowUpdates,
+                    isObjectRestTarget);
                 break;
             case IdentifierExpressionSyntax identifier:
                 BindDestructuringAssignmentIdentifier(
                     identifier.Value,
                     identifier.Span,
                     sourceType,
-                    errorSpanOverride ?? identifier.Span);
+                    errorSpanOverride ?? identifier.Span,
+                    flowUpdates: flowUpdates,
+                    isObjectRestTarget: isObjectRestTarget);
                 break;
             case PropertyAccessExpressionSyntax or ElementAccessExpressionSyntax:
                 if (!ValidateReferenceExpression(pattern, referenceErrorCode, optionalReferenceErrorCode))
@@ -79,7 +147,13 @@ public sealed partial class Checker
                     return;
                 }
 
-                CheckDestructuringAssignmentTarget(pattern, sourceType, sourceExpression, errorSpanOverride);
+                CheckDestructuringAssignmentTarget(
+                    pattern,
+                    sourceType,
+                    sourceExpression,
+                    errorSpanOverride,
+                    flowUpdates,
+                    isObjectRestTarget);
                 break;
             default:
                 if (!ValidateReferenceExpression(pattern, referenceErrorCode, optionalReferenceErrorCode))
@@ -101,9 +175,12 @@ public sealed partial class Checker
         TextSpan? errorSpanOverride,
         int referenceErrorCode,
         int optionalReferenceErrorCode,
-        int patternDepth)
+        int patternDepth,
+        List<DestructuringAssignmentFlowUpdate>? flowUpdates,
+        bool isObjectRestTarget)
     {
         var defaultValueType = CheckExpression(right);
+        var isNestedDefault = patternDepth > 1;
         CheckDestructuringAssignmentPattern(
             left,
             defaultValueType,
@@ -111,7 +188,9 @@ public sealed partial class Checker
             errorSpanOverride,
             referenceErrorCode,
             optionalReferenceErrorCode,
-            patternDepth);
+            patternDepth,
+            flowUpdates,
+            isNestedDefault ? false : isObjectRestTarget);
         var sourceBranchType = RemoveUndefinedFromDestructuringType(sourceType);
         if (!sourceBranchType.IsNever)
         {
@@ -122,7 +201,9 @@ public sealed partial class Checker
                 errorSpanOverride,
                 referenceErrorCode,
                 optionalReferenceErrorCode,
-                patternDepth);
+                patternDepth,
+                isNestedDefault ? null : flowUpdates,
+                isObjectRestTarget);
         }
 
         if (patternDepth == 1 &&
@@ -136,11 +217,15 @@ public sealed partial class Checker
             var combinedType = sourceBranchType.IsNever
                 ? defaultValueType
                 : CombineDestructuringTypes(sourceBranchType, defaultValueType);
-            CommitDestructuringDefaultFlowType(left, combinedType);
+            CommitDestructuringDefaultFlowType(left, combinedType, flowUpdates, isObjectRestTarget);
         }
     }
 
-    private void CommitDestructuringDefaultFlowType(ExpressionSyntax target, TsType combinedType)
+    private void CommitDestructuringDefaultFlowType(
+        ExpressionSyntax target,
+        TsType combinedType,
+        List<DestructuringAssignmentFlowUpdate>? flowUpdates,
+        bool isObjectRestTarget)
     {
         while (target is ParenthesizedExpressionSyntax parenthesized)
         {
@@ -162,9 +247,13 @@ public sealed partial class Checker
 
             var checkedType = WidenForAssignment(combinedType, symbol.Type);
             var isAssignable = TypeRelations.IsAssignableTo(checkedType, symbol.Type);
-            _flow.Assigned[symbol] = true;
-            SetFlowType(_flow, symbol, isAssignable ? checkedType : symbol.Type);
-            ClearFlowPathsForSymbol(_flow, symbol);
+            RecordAndApplyDestructuringAssignmentFlowUpdate(
+                flowUpdates,
+                new DestructuringAssignmentFlowUpdate(
+                    symbol,
+                    null,
+                    isAssignable ? checkedType : symbol.Type),
+                isObjectRestTarget);
             return;
         }
 
@@ -184,14 +273,17 @@ public sealed partial class Checker
         var flowType = targetAssignable ? checkedTargetType : resolved.Type;
         if (resolved.Symbol is { } targetSymbol)
         {
-            _flow.Assigned[targetSymbol] = true;
-            SetFlowType(_flow, targetSymbol, flowType);
-            ClearFlowPathsForSymbol(_flow, targetSymbol);
+            RecordAndApplyDestructuringAssignmentFlowUpdate(
+                flowUpdates,
+                new DestructuringAssignmentFlowUpdate(targetSymbol, null, flowType),
+                isObjectRestTarget);
         }
         else if (resolved.Path is { Root: not null } path)
         {
-            ClearFlowPathAndDescendants(_flow, path, includeSelf: false);
-            _flow.Paths[path] = flowType;
+            RecordAndApplyDestructuringAssignmentFlowUpdate(
+                flowUpdates,
+                new DestructuringAssignmentFlowUpdate(null, path, flowType),
+                isObjectRestTarget);
         }
     }
 
@@ -199,7 +291,9 @@ public sealed partial class Checker
         ArrayLiteralExpressionSyntax pattern,
         TsType sourceType,
         ExpressionSyntax? sourceExpression,
-        int patternDepth)
+        int patternDepth,
+        List<DestructuringAssignmentFlowUpdate>? flowUpdates,
+        bool isObjectRestTarget)
     {
         var materializedSource = TypeRelations.Materialize(sourceType);
         var isIterable = TryResolveDestructuringElementType(
@@ -267,11 +361,58 @@ public sealed partial class Checker
                         out _)
                     ? resolvedRestType
                     : PrimitiveType.Any;
+                var restUpdates = flowUpdates is null
+                    ? null
+                    : new List<DestructuringAssignmentFlowUpdate>();
                 CheckDestructuringAssignmentPattern(
                     spread.Expression,
                     restType,
                     sourceExpression,
-                    patternDepth: patternDepth);
+                    patternDepth: patternDepth,
+                    flowUpdates: restUpdates,
+                    isObjectRestTarget: isObjectRestTarget);
+                if (restUpdates is not null && flowUpdates is not null)
+                {
+                    if (!isObjectRestTarget)
+                    {
+                        var oracleRestFlowType = GetDestructuringArrayRestFlowType(
+                            materializedSource,
+                            restType);
+                        if (!FlowTypesMatch(oracleRestFlowType, restType))
+                        {
+                            var restTarget = UnwrapParentheses(spread.Expression);
+                            if (restTarget is IdentifierExpressionSyntax or
+                                PropertyAccessExpressionSyntax or
+                                ElementAccessExpressionSyntax)
+                            {
+                                foreach (var update in restUpdates)
+                                {
+                                    flowUpdates.Add(RetypeDestructuringAssignmentFlowUpdate(
+                                        update,
+                                        oracleRestFlowType));
+                                }
+
+                                continue;
+                            }
+
+                            var canReuseTupleSliceUpdates =
+                                restTarget is ArrayLiteralExpressionSyntax &&
+                                materializedSource is TupleType tupleSource &&
+                                tupleSource.OptionalElements is null &&
+                                tupleSource.RestElements is null &&
+                                oracleRestFlowType is ArrayType arrayRestFlowType &&
+                                tupleSource.ElementTypes.All(elementType =>
+                                    FlowTypesMatch(elementType, arrayRestFlowType.ElementType));
+                            if (!canReuseTupleSliceUpdates)
+                            {
+                                continue;
+                            }
+                        }
+                    }
+
+                    flowUpdates.AddRange(restUpdates);
+                }
+
                 continue;
             }
 
@@ -311,7 +452,9 @@ public sealed partial class Checker
                 element,
                 elementType,
                 sourceExpression,
-                patternDepth: patternDepth);
+                patternDepth: patternDepth,
+                flowUpdates: flowUpdates,
+                isObjectRestTarget: isObjectRestTarget);
         }
     }
 
@@ -319,7 +462,9 @@ public sealed partial class Checker
         ObjectLiteralExpressionSyntax pattern,
         TsType sourceType,
         ExpressionSyntax? sourceExpression,
-        int patternDepth)
+        int patternDepth,
+        List<DestructuringAssignmentFlowUpdate>? flowUpdates,
+        bool isObjectRestTarget)
     {
         var materializedSource = TypeRelations.Materialize(sourceType);
         if (pattern.Properties.Count == 0)
@@ -355,7 +500,9 @@ public sealed partial class Checker
                         assignment.Initializer,
                         propertyType,
                         sourceExpression,
-                        patternDepth: patternDepth);
+                        patternDepth: patternDepth,
+                        flowUpdates: flowUpdates,
+                        isObjectRestTarget: isObjectRestTarget);
                     break;
                 case ShorthandPropertyAssignmentSyntax shorthand:
                     var shorthandKey = ResolveObjectDestructuringKey(shorthand.Name);
@@ -393,7 +540,9 @@ public sealed partial class Checker
                         shorthandType,
                         shorthand.Name.Span,
                         isShorthand: true,
-                        relationBranchTypes: shorthandRelationBranches);
+                        relationBranchTypes: shorthandRelationBranches,
+                        flowUpdates: flowUpdates,
+                        isObjectRestTarget: isObjectRestTarget);
                     break;
                 case SpreadAssignmentSyntax spread:
                     if (propertyIndex != pattern.Properties.Count - 1)
@@ -409,7 +558,9 @@ public sealed partial class Checker
                         errorSpanOverride: spread.Expression.Span,
                         referenceErrorCode: 2701,
                         optionalReferenceErrorCode: 2778,
-                        patternDepth: patternDepth);
+                        patternDepth: patternDepth,
+                        flowUpdates: flowUpdates,
+                        isObjectRestTarget: true);
                     break;
                 case MethodDeclarationSyntax method:
                     // Provenance: pinned typescript-go internal/checker/checker.go
@@ -439,7 +590,9 @@ public sealed partial class Checker
         ExpressionSyntax target,
         TsType sourceType,
         ExpressionSyntax? sourceExpression,
-        TextSpan? errorSpanOverride = null)
+        TextSpan? errorSpanOverride = null,
+        List<DestructuringAssignmentFlowUpdate>? flowUpdates = null,
+        bool isObjectRestTarget = false)
     {
         var resolved = ResolveAssignmentTarget(target);
         if (resolved.Type is null || resolved.Type is ErrorType)
@@ -466,14 +619,17 @@ public sealed partial class Checker
         var flowType = isAssignable ? checkedType : resolved.Type;
         if (resolved.Symbol is { } symbol)
         {
-            _flow.Assigned[symbol] = true;
-            SetFlowType(_flow, symbol, flowType);
-            ClearFlowPathsForSymbol(_flow, symbol);
+            RecordAndApplyDestructuringAssignmentFlowUpdate(
+                flowUpdates,
+                new DestructuringAssignmentFlowUpdate(symbol, null, flowType),
+                isObjectRestTarget);
         }
         else if (resolved.Path is { Root: not null } path)
         {
-            ClearFlowPathAndDescendants(_flow, path, includeSelf: false);
-            _flow.Paths[path] = flowType;
+            RecordAndApplyDestructuringAssignmentFlowUpdate(
+                flowUpdates,
+                new DestructuringAssignmentFlowUpdate(null, path, flowType),
+                isObjectRestTarget);
         }
 
         if (!isAssignable)
@@ -489,7 +645,9 @@ public sealed partial class Checker
         TsType sourceType,
         TextSpan errorSpan,
         bool isShorthand = false,
-        IReadOnlyList<TsType>? relationBranchTypes = null)
+        IReadOnlyList<TsType>? relationBranchTypes = null,
+        List<DestructuringAssignmentFlowUpdate>? flowUpdates = null,
+        bool isObjectRestTarget = false)
     {
         if (!TryLookupValueIncludingGlobals(name, out var symbol))
         {
@@ -518,12 +676,16 @@ public sealed partial class Checker
 
         var checkedType = WidenForAssignment(sourceType, symbol.Type);
         var isAssignable = TypeRelations.IsAssignableTo(checkedType, symbol.Type);
-        _flow.Assigned[symbol] = true;
         // Provenance: pinned typescript-go flow.go getAssignmentReducedTypeWorker
         // returns the declared type for an erroneous assignment, leaving the binding
         // non-nullable after destructuring.
-        SetFlowType(_flow, symbol, isAssignable ? checkedType : symbol.Type);
-        ClearFlowPathsForSymbol(_flow, symbol);
+        RecordAndApplyDestructuringAssignmentFlowUpdate(
+            flowUpdates,
+            new DestructuringAssignmentFlowUpdate(
+                symbol,
+                null,
+                isAssignable ? checkedType : symbol.Type),
+            isObjectRestTarget);
         if (!isAssignable)
         {
             var failureType = checkedType;
@@ -920,6 +1082,79 @@ public sealed partial class Checker
         }
 
         return restType;
+    }
+
+    private TsType GetDestructuringArrayRestFlowType(TsType materializedSource, TsType fallbackRestType)
+    {
+        if (materializedSource is TupleType tuple)
+        {
+            return new ArrayType(GetForOfTupleElementType(tuple));
+        }
+
+        if (materializedSource is UnionType union &&
+            union.Types.Any(static member => TypeRelations.Materialize(member) is TupleType))
+        {
+            var elementTypes = new List<TsType>(union.Types.Count);
+            foreach (var member in union.Types)
+            {
+                var materialized = TypeRelations.Materialize(member);
+                if (materialized is TupleType memberTuple)
+                {
+                    elementTypes.Add(GetForOfTupleElementType(memberTuple));
+                }
+                else if (TryGetIterableElementType(materialized, out var memberElementType))
+                {
+                    elementTypes.Add(memberElementType);
+                }
+                else
+                {
+                    return fallbackRestType;
+                }
+            }
+
+            var elementType = elementTypes.Count switch
+            {
+                0 => PrimitiveType.Never,
+                1 => elementTypes[0],
+                _ => new UnionType(elementTypes),
+            };
+            return new ArrayType(elementType);
+        }
+
+        if (TryGetIterableElementType(materializedSource, out var iteratedElementType))
+        {
+            return new ArrayType(iteratedElementType);
+        }
+
+        return fallbackRestType;
+    }
+
+    private DestructuringAssignmentFlowUpdate RetypeDestructuringAssignmentFlowUpdate(
+        DestructuringAssignmentFlowUpdate update,
+        TsType sourceType)
+    {
+        if (update.Symbol is { } symbol)
+        {
+            var checkedType = WidenForAssignment(sourceType, symbol.Type);
+            var isAssignable = TypeRelations.IsAssignableTo(checkedType, symbol.Type);
+            return new DestructuringAssignmentFlowUpdate(
+                symbol,
+                null,
+                isAssignable ? checkedType : symbol.Type);
+        }
+
+        if (update.Path is { Root: not null } path)
+        {
+            var declaredType = GetDeclaredFlowPathType(path);
+            var checkedType = WidenForAssignment(sourceType, declaredType);
+            var isAssignable = TypeRelations.IsAssignableTo(checkedType, declaredType);
+            return new DestructuringAssignmentFlowUpdate(
+                null,
+                path,
+                isAssignable ? checkedType : declaredType);
+        }
+
+        return update;
     }
 
     private static TsType SliceTupleForDestructuring(TupleType tuple, int start)
