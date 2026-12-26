@@ -192,6 +192,37 @@ public sealed class ReferenceDirectiveDiagnosticWaveTests
             diagnostics.Select(static diagnostic => diagnostic.Message).ToArray());
     }
 
+    [Fact]
+    public void ReferenceDirectivesRespectCommentDirectivesWithoutConsumingExpectError()
+    {
+        Assert.Empty(CompileMain("// @ts-ignore\n/// <reference path=\"./missing.ts\" />\nexport const x = 1;\n"));
+        Assert.Empty(CompileMain("// @ts-ignore\n/// <reference types=\"missing\" />\nexport const x = 1;\n"));
+        Assert.Empty(CompileMain("// @ts-ignore\n/// <reference lib=\"bogus\" />\nexport const x = 1;\n"));
+
+        Assert.Equal(
+            [2578],
+            CompileMain("// @ts-expect-error\n/// <reference path=\"./missing.ts\" />\nexport const x = 1;\n")
+                .Select(static diagnostic => diagnostic.Code).ToArray());
+        Assert.Equal(
+            [2578],
+            CompileMain("// @ts-expect-error\n/// <reference types=\"missing\" />\nexport const x = 1;\n")
+                .Select(static diagnostic => diagnostic.Code).ToArray());
+        Assert.Equal(
+            [2578],
+            CompileMain("// @ts-expect-error\n/// <reference lib=\"bogus\" />\nexport const x = 1;\n")
+                .Select(static diagnostic => diagnostic.Code).ToArray());
+    }
+
+    private static Diagnostic[] CompileMain(string mainText)
+    {
+        using var project = TemporaryProject.Create(
+            """
+            { "compilerOptions": { "noEmit": true }, "files": ["main.ts"] }
+            """,
+            ("main.ts", mainText));
+        return Compiler.CompileProject(ProjectLoader.Load(project.Directory)).Diagnostics.ToArray();
+    }
+
     private sealed class TemporaryProject : IDisposable
     {
         private TemporaryProject(string directory)

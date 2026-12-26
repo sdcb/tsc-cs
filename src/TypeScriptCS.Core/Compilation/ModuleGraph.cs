@@ -229,9 +229,9 @@ internal sealed class ModuleGraph
                         continue;
                     }
 
-                    referencePathDiagnostics ??= new DiagnosticBag();
-                    referencePathDiagnostics.ReportError(
-                        source,
+                    ReportIncludeDiagnostic(
+                        ref referencePathDiagnostics,
+                        module,
                         directive.PathSpan,
                         resolution.Code,
                         resolution.Message);
@@ -247,9 +247,9 @@ internal sealed class ModuleGraph
                 {
                     if (!globalNoCheck && !syntax.IsNoCheck)
                     {
-                        referencePathDiagnostics ??= new DiagnosticBag();
-                        referencePathDiagnostics.ReportError(
-                            source,
+                        ReportIncludeDiagnostic(
+                            ref referencePathDiagnostics,
+                            module,
                             directive.PathSpan,
                             1006,
                             DiagnosticMessages.Format(1006));
@@ -386,6 +386,29 @@ internal sealed class ModuleGraph
                 queued,
                 noResolve);
         }
+    }
+
+    private static void ReportIncludeDiagnostic(
+        ref DiagnosticBag? target,
+        SourceModule module,
+        TextSpan span,
+        int code,
+        string message)
+    {
+        var pending = new DiagnosticBag();
+        pending.ReportError(module.Source, span, code, message);
+        pending.RemoveSuppressedByComments(
+            module.Source,
+            module.Syntax.CommentDirectives,
+            reportUnused: false,
+            consumeExpectErrors: false);
+        if (pending.Count == 0)
+        {
+            return;
+        }
+
+        target ??= new DiagnosticBag();
+        target.AddRange(pending);
     }
 
     private static void AddEdge(

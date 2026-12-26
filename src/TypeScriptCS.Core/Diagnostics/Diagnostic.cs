@@ -125,7 +125,8 @@ public sealed class DiagnosticBag
     internal void RemoveSuppressedByComments(
         SourceText source,
         IReadOnlyList<CommentDirective> directives,
-        bool reportUnused)
+        bool reportUnused,
+        bool consumeExpectErrors = true)
     {
         if (directives.Count == 0)
         {
@@ -166,7 +167,7 @@ public sealed class DiagnosticBag
                 {
                     if (directivesByLine.TryGetValue(line, out var directive))
                     {
-                        if (directive.Kind == CommentDirectiveKind.ExpectError)
+                        if (consumeExpectErrors && directive.Kind == CommentDirectiveKind.ExpectError)
                         {
                             _usedExpectErrorDirectiveStarts.Add(directive.Span.Start);
                         }

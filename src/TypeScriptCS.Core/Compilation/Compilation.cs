@@ -606,14 +606,27 @@ public sealed partial class Compiler
 
     private static void ReportTypeReferenceDiagnostics(IReadOnlyList<PendingReferenceTypeDiagnostic> diagnostics)
     {
-        for (var i = 0; i < diagnostics.Count; i++)
+        foreach (var group in diagnostics.GroupBy(static diagnostic => diagnostic.Module))
         {
-            var diagnostic = diagnostics[i];
-            diagnostic.Module.Diagnostics.ReportError(
-                diagnostic.Module.Source,
-                diagnostic.Span,
-                diagnostic.Code,
-                diagnostic.Message);
+            var pending = new DiagnosticBag();
+            foreach (var diagnostic in group)
+            {
+                pending.ReportError(
+                    diagnostic.Module.Source,
+                    diagnostic.Span,
+                    diagnostic.Code,
+                    diagnostic.Message);
+            }
+
+            // Provenance: pinned typescript-go internal/compiler/program.go
+            // getDiagnosticsWithPrecedingDirectives filters include-processor diagnostics
+            // without consuming @ts-expect-error, so ordinary checking can still report TS2578.
+            pending.RemoveSuppressedByComments(
+                group.Key.Source,
+                group.Key.Syntax.CommentDirectives,
+                reportUnused: false,
+                consumeExpectErrors: false);
+            group.Key.Diagnostics.AddRange(pending);
         }
     }
 
