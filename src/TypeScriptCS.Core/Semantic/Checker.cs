@@ -12948,6 +12948,10 @@ public sealed partial class Checker
                 mapping.TryGetValue(directParameter.Identity, out var directBound) &&
                 ReferenceEquals(directBound, directProvisional) &&
                 ReturnIntersectionContainsTypeParameter(returnType, directParameter);
+            var directContextualReturnProvisional = parameter?.Type is TypeParameterType directReturnParameter &&
+                contextualReturnMapping.TryGetValue(directReturnParameter.Identity, out var directReturnCandidate) &&
+                mapping.TryGetValue(directReturnParameter.Identity, out var directReturnBound) &&
+                ReferenceEquals(directReturnBound, directReturnCandidate);
 
             // Check for the callee's own unresolved type parameters specifically; the
             // conservative deferred-member traversal would drop context for a substituted
@@ -13259,7 +13263,8 @@ public sealed partial class Checker
                         argumentTypes[i] = CheckExpressionWithContextPropagated(
                             arguments[i],
                             parameterType,
-                            reportContextualMismatches: !replaceReturnIntersectionProvisional).Type;
+                            reportContextualMismatches: !replaceReturnIntersectionProvisional &&
+                                !directContextualReturnProvisional).Type;
                     }
                     finally
                     {
@@ -13280,7 +13285,8 @@ public sealed partial class Checker
                     ? CheckExpressionWithContextPropagated(
                         arguments[i],
                         parameterType,
-                        reportContextualMismatches: !replaceReturnIntersectionProvisional).Type
+                        reportContextualMismatches: !replaceReturnIntersectionProvisional &&
+                            !directContextualReturnProvisional).Type
                     : CheckExpression(arguments[i]);
             }
 
@@ -30187,6 +30193,7 @@ public sealed partial class Checker
     {
         RegisterClassForUnusedPrivateMemberCheck(expression, inAmbientContext: false);
         CheckClassHeritageExpressions(expression.HeritageClauses);
+        CheckClassExpressionImplementsSyntax(expression);
         if (_diagnosticSuppressionDepth == 0)
         {
             CheckClassMemberComputedPropertyNames(expression.Members);

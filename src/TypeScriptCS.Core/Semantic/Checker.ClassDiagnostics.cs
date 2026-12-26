@@ -1394,6 +1394,12 @@ public sealed partial class Checker
 
             foreach (var implemented in clause.Types)
             {
+                if (!IsValidClassImplementsEntityName(implemented.Expression))
+                {
+                    Report(implemented.Expression.Span, 2500, DiagnosticMessages.Format(2500));
+                    continue;
+                }
+
                 var resolved = TypeRelations.Materialize(_resolver.ResolveImplementedInterfaceType(implemented, environment));
                 if (resolved is not (ObjectType or IntersectionType))
                 {
@@ -1442,6 +1448,43 @@ public sealed partial class Checker
                 }
             }
         }
+    }
+
+    // Provenance: pinned typescript-go internal/checker/checker.go
+    // checkClassLikeDeclaration emits TS2500 when an implements target is not an
+    // identifier or dotted identifier chain (optional chains are excluded as well).
+    private void CheckClassExpressionImplementsSyntax(ClassExpressionSyntax expression)
+    {
+        foreach (var clause in expression.HeritageClauses)
+        {
+            if (clause.Token != SyntaxKind.ImplementsKeyword)
+            {
+                continue;
+            }
+
+            foreach (var implemented in clause.Types)
+            {
+                if (!IsValidClassImplementsEntityName(implemented.Expression))
+                {
+                    Report(implemented.Expression.Span, 2500, DiagnosticMessages.Format(2500));
+                }
+            }
+        }
+    }
+
+    private static bool IsValidClassImplementsEntityName(ExpressionSyntax expression)
+    {
+        while (expression is PropertyAccessExpressionSyntax propertyAccess)
+        {
+            if (propertyAccess.IsOptional)
+            {
+                return false;
+            }
+
+            expression = propertyAccess.Expression;
+        }
+
+        return expression is IdentifierExpressionSyntax;
     }
 
     private static bool TryGetPrivatePropertyMismatch(
