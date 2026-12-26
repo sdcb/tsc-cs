@@ -9675,6 +9675,7 @@ public sealed partial class Checker
         IReadOnlyDictionary<string, TsType> environment,
         IReadOnlyList<string> namespacePath,
         bool isConstructor = false,
+        bool isConstructorDeclaration = false,
         bool isAccessor = false,
         bool isArrow = false,
         bool allowLegacyParameterDecorators = false,
@@ -9696,6 +9697,7 @@ public sealed partial class Checker
             ReportParameterModifierDiagnostics(
                 parameter,
                 isConstructor,
+                isConstructorDeclaration,
                 hasBody,
                 isAccessor,
                 isFirstParameter: i == 0,
@@ -10060,6 +10062,7 @@ public sealed partial class Checker
                     constructorEnvironment,
                     namespacePath,
                     isConstructor: true,
+                    isConstructorDeclaration: true,
                     allowLegacyParameterDecorators: allowLegacyParameterDecorators && constructorDeclaration.Body is not null,
                     isAmbient: inAmbientContext);
                 ReportUseStrictParameterListGrammar(constructorDeclaration.Parameters, constructorDeclaration.Body);

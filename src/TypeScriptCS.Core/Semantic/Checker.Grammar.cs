@@ -39,6 +39,7 @@ public sealed partial class Checker
     private void ReportParameterModifierDiagnostics(
         ParameterSyntax parameter,
         bool isConstructor,
+        bool isConstructorDeclaration,
         bool hasBody,
         bool isAccessor,
         bool isFirstParameter,
@@ -56,7 +57,7 @@ public sealed partial class Checker
                 Report(parameter.Span, 2369, DiagnosticMessages.Format(2369));
             }
 
-            if (isConstructor &&
+            if (isConstructorDeclaration &&
                 parameter.Name is IdentifierNameSyntax { Value: "constructor" })
             {
                 Report(parameter.Name.Span, 2398, DiagnosticMessages.Format(2398));

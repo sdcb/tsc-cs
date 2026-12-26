@@ -574,24 +574,28 @@ public sealed partial class Checker
 
     private void ReportRestrictedLexicalBindingNames(VariableDeclarationListSyntax list)
     {
-        if (list.DeclarationKind is not (SyntaxKind.LetKeyword or SyntaxKind.ConstKeyword))
+        if (list.DeclarationKind is not (
+                SyntaxKind.LetKeyword or
+                SyntaxKind.ConstKeyword or
+                SyntaxKind.UsingKeyword))
         {
             return;
         }
 
+        var reportStrictModeReserved = list.DeclarationKind is SyntaxKind.LetKeyword or SyntaxKind.ConstKeyword;
         foreach (var declaration in list.Declarations)
         {
-            ReportRestrictedLexicalBindingName(declaration.Name);
+            ReportRestrictedLexicalBindingName(declaration.Name, reportStrictModeReserved);
         }
     }
 
-    private void ReportRestrictedLexicalBindingName(NameSyntax name)
+    private void ReportRestrictedLexicalBindingName(NameSyntax name, bool reportStrictModeReserved)
     {
         if (name is ObjectBindingPatternSyntax objectPattern)
         {
             foreach (var element in objectPattern.Elements)
             {
-                ReportRestrictedLexicalBindingName(element.Name);
+                ReportRestrictedLexicalBindingName(element.Name, reportStrictModeReserved);
             }
 
             return;
@@ -606,7 +610,7 @@ public sealed partial class Checker
                     continue;
                 }
 
-                ReportRestrictedLexicalBindingName(element.Name);
+                ReportRestrictedLexicalBindingName(element.Name, reportStrictModeReserved);
             }
 
             return;
@@ -615,7 +619,11 @@ public sealed partial class Checker
         if (name is IdentifierNameSyntax { Value: "let" } identifier &&
             _reportedRestrictedLexicalNames.Add(identifier.Span.Start))
         {
-            Report(identifier.Span, 1212, DiagnosticMessages.Format(1212, "let"));
+            if (reportStrictModeReserved)
+            {
+                Report(identifier.Span, 1212, DiagnosticMessages.Format(1212, "let"));
+            }
+
             Report(identifier.Span, 2480, DiagnosticMessages.Format(2480));
         }
     }
@@ -696,6 +704,13 @@ public sealed partial class Checker
                 {
                     ReportUnaryPlusBigIntIfNeeded(operandExpression, operand);
                 }
+            }
+
+            if (prefix.OperatorToken == SyntaxKind.TypeOfKeyword &&
+                ReferenceEquals(prefix, _capturedTypeofSwitchExpression))
+            {
+                _capturedTypeofSwitchExpression = null;
+                _capturedTypeofSwitchOperandType = operand;
             }
 
             operand = ApplySimplePrefixUnary(prefix.OperatorToken, operand);

@@ -31,6 +31,8 @@ public sealed partial class Checker
     }
 
     private readonly Stack<JumpContext> _jumpContexts = new();
+    private PrefixUnaryExpressionSyntax? _capturedTypeofSwitchExpression;
+    private TsType? _capturedTypeofSwitchOperandType;
 
     private FlowResult CheckLabeledStatement(LabeledStatementSyntax statement)
     {
@@ -104,7 +106,31 @@ public sealed partial class Checker
 
     private FlowResult CheckSwitchStatement(SwitchStatementSyntax statement)
     {
-        var switchType = CheckExpression(statement.Expression);
+        TsType switchType;
+        TsType? typeofSwitchOperandType = null;
+        var typeofSwitchExpression = GetTypeofSwitchExpression(statement.Expression);
+        if (typeofSwitchExpression is null)
+        {
+            switchType = CheckExpression(statement.Expression);
+        }
+        else
+        {
+            var previousExpression = _capturedTypeofSwitchExpression;
+            var previousOperandType = _capturedTypeofSwitchOperandType;
+            _capturedTypeofSwitchExpression = typeofSwitchExpression;
+            _capturedTypeofSwitchOperandType = null;
+            try
+            {
+                switchType = CheckExpression(statement.Expression);
+                typeofSwitchOperandType = _capturedTypeofSwitchOperandType;
+            }
+            finally
+            {
+                _capturedTypeofSwitchExpression = previousExpression;
+                _capturedTypeofSwitchOperandType = previousOperandType;
+            }
+        }
+
         var entryState = _flow.Clone();
         if (IsTrueSwitchExpression(statement.Expression))
         {
@@ -116,7 +142,7 @@ public sealed partial class Checker
         var noMatchState = entryState.Clone();
         var hasDefault = false;
         var allCaseTypesUnit = true;
-        var exhaustiveTypeofSwitch = IsExhaustiveTypeofSwitch(statement);
+        var exhaustiveTypeofSwitch = IsExhaustiveTypeofSwitch(statement, typeofSwitchOperandType);
         _localScopes.Push(new Dictionary<string, ValueSymbol>(StringComparer.Ordinal));
         _jumpContexts.Push(new JumpContext(JumpContextKind.Switch));
         try
@@ -272,35 +298,37 @@ public sealed partial class Checker
         return expression is LiteralExpressionSyntax { Kind: SyntaxKind.TrueLiteralExpression };
     }
 
-    // Provenance: pinned typescript-go internal/checker/checker.go
-    // getTypeFacts/checkSwitchStatement exhaustion for a top-type typeof discriminant:
-    // all eight distinct typeof witnesses exhaust any/unknown switch inputs.
-    private bool IsExhaustiveTypeofSwitch(SwitchStatementSyntax statement)
+    private static PrefixUnaryExpressionSyntax? GetTypeofSwitchExpression(ExpressionSyntax expression)
     {
-        var switchExpression = UnwrapParentheses(statement.Expression);
-        if (switchExpression is not PrefixUnaryExpressionSyntax
-            {
-                OperatorToken: SyntaxKind.TypeOfKeyword,
-                Operand: var operand,
-            })
+        while (expression is ParenthesizedExpressionSyntax parenthesized)
+        {
+            expression = parenthesized.Expression;
+        }
+
+        return expression is PrefixUnaryExpressionSyntax { OperatorToken: SyntaxKind.TypeOfKeyword } typeofExpression
+            ? typeofExpression
+            : null;
+    }
+
+    // Provenance: pinned typescript-go internal/checker/flow.go
+    // computeExhaustiveSwitchStatement/getSwitchClauseTypeOfWitnesses. Any non-string-literal-like
+    // case invalidates the witness set, and top-type operands require every typeof witness.
+    private static bool IsExhaustiveTypeofSwitch(SwitchStatementSyntax statement, TsType? operandType)
+    {
+        if (operandType is null)
         {
             return false;
         }
 
-        operand = UnwrapParentheses(operand);
-        if (operand is not IdentifierExpressionSyntax identifier ||
-            !TryLookupValueIncludingGlobals(identifier.Value, out var operandSymbol))
+        var constraint = TypeRelations.Materialize(operandType);
+        for (var depth = 0;
+             depth < 64 && constraint is TypeParameterType { Constraint: not null } typeParameter;
+             depth++)
         {
-            return false;
+            constraint = TypeRelations.Materialize(typeParameter.Constraint);
         }
 
-        if (!operandSymbol.IsTypeResolved)
-        {
-            ResolveValueSymbolType(operandSymbol, topLevel: false);
-        }
-
-        var operandType = TypeRelations.Materialize(operandSymbol.Type);
-        if (!operandType.IsAny && operandType is not PrimitiveType { DisplayName: "unknown" })
+        if (!constraint.IsAny && constraint is not PrimitiveType { DisplayName: "unknown" })
         {
             return false;
         }
@@ -308,10 +336,15 @@ public sealed partial class Checker
         var witnesses = new HashSet<string>(StringComparer.Ordinal);
         foreach (var clause in statement.Clauses)
         {
-            if (clause is not CaseClauseSyntax { Expression: LiteralExpressionSyntax literal } ||
-                literal.Kind is not (SyntaxKind.StringLiteralExpression or SyntaxKind.NoSubstitutionTemplateLiteral))
+            if (clause is not CaseClauseSyntax caseClause)
             {
                 continue;
+            }
+
+            if (caseClause.Expression is not LiteralExpressionSyntax literal ||
+                literal.Kind is not (SyntaxKind.StringLiteralExpression or SyntaxKind.NoSubstitutionTemplateLiteral))
+            {
+                return false;
             }
 
             var value = literal.CookedValue;

@@ -6365,6 +6365,7 @@ public sealed partial class Checker
             Action<FlowState>? resetIterationTarget = null;
             if (forInStatement.InitializerDeclaration is { } declarationList)
             {
+                ReportRestrictedLexicalBindingNames(declarationList);
                 foreach (var declaration in declarationList.Declarations)
                 {
                     if (declaration.Name is not IdentifierNameSyntax identifier)
@@ -6548,6 +6549,7 @@ public sealed partial class Checker
 
             if (forOfStatement.InitializerDeclaration is { } declarationList)
             {
+                ReportRestrictedLexicalBindingNames(declarationList);
                 foreach (var declaration in declarationList.Declarations)
                 {
                     var declaredType = declaration.Type is null
@@ -8901,6 +8903,12 @@ public sealed partial class Checker
         var operand = operandContext is null
             ? CheckExpression(expression.Operand)
             : CheckExpressionWithContextPropagated(expression.Operand, operandContext).Type;
+        if (ReferenceEquals(expression, _capturedTypeofSwitchExpression))
+        {
+            _capturedTypeofSwitchExpression = null;
+            _capturedTypeofSwitchOperandType = operand;
+        }
+
         if (invalidAwaitContext)
         {
             return ErrorType.Instance;

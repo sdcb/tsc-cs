@@ -153,6 +153,21 @@ public sealed class ClassAndArrowGrammarResidualRegressionTests
             TestCompiler.CompileDiagnosticsWithPositions("function f(a = 1) { \"use strict\"; }", target: "es2015"));
     }
 
+    [Fact]
+    public void ParameterPropertyConstructorNameOnlyReportsTs2398OnRealConstructors()
+    {
+        Assert.Equal(
+            [(1, 27, 2369)],
+            Compile("export interface I { new (public constructor: any): I; }"));
+        Assert.Equal(
+            [(1, 22, 2369)],
+            Compile("export type T = new (public constructor: any) => object;"));
+        Assert.Equal(
+            [(1, 37, 2398)],
+            Compile("export class C { constructor(public constructor: any) {} }"));
+        Assert.Empty(Compile("export class C { constructor(public value: any) {} }"));
+    }
+
     private static (int Line, int Column, int Code)[] Compile(string source) =>
         TestCompiler.CompileDiagnosticsWithPositions(source, target: "esnext", module: "esnext")
             .Select(static diagnostic => (diagnostic.Line, diagnostic.Column, diagnostic.Code))
