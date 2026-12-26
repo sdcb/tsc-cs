@@ -7446,6 +7446,27 @@ public sealed class TypeResolver
                 }
             }
 
+            IReadOnlyDictionary<PropertyDeclarationSyntax, TsType>? inferredInstanceProperties = null;
+            var attemptedInstancePropertyInference = false;
+            TsType InferUnannotatedInstancePropertyType(PropertyDeclarationSyntax property)
+            {
+                if (!attemptedInstancePropertyInference)
+                {
+                    attemptedInstancePropertyInference = true;
+                    if (LocalTypeLookup?.Target is Checker checker)
+                    {
+                        inferredInstanceProperties = checker.TryInferInstancePropertyTypes(
+                            declaration,
+                            GetInstanceTypeEnvironment(environment));
+                    }
+                }
+
+                return inferredInstanceProperties is not null &&
+                       inferredInstanceProperties.TryGetValue(property, out var inferredType)
+                    ? inferredType
+                    : PrimitiveType.Any;
+            }
+
             for (var memberIndex = 0; memberIndex < declaration.Members.Count; memberIndex++)
             {
                 var member = declaration.Members[memberIndex];
@@ -7483,7 +7504,7 @@ public sealed class TypeResolver
                                 ? ResolveClassExpressionConstructor(classInitializer, propertyEnvironment)
                                 : property.Initializer is not null
                                     ? InferClassPropertyInitializerType(property, propertyEnvironment)
-                                    : PrimitiveType.Any;
+                                    : InferUnannotatedInstancePropertyType(property);
                         properties ??= new List<TsProperty>(declaration.Members.Count);
                         var propertyName = ResolvePropertyName(property.Name);
                         AddOrReplaceProperty(

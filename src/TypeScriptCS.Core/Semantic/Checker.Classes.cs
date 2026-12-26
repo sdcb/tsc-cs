@@ -17,6 +17,8 @@ public sealed partial class Checker
         new(SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance);
     private readonly HashSet<ClassDeclarationSyntax> _resolvingStaticBlockPropertyInference =
         new(SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance);
+    private readonly HashSet<ClassDeclarationSyntax> _resolvingInstancePropertyInference =
+        new(SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance);
     private readonly HashSet<ClassDeclarationSyntax> _checkedInstanceFieldInitializerDiagnostics =
         new(SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance);
     private readonly HashSet<ClassDeclarationSyntax> _checkedStaticFieldInitializerDiagnostics =
@@ -5484,8 +5486,23 @@ public sealed partial class Checker
         IReadOnlyList<StatementSyntax> statements,
         IReadOnlyDictionary<string, TsType> typeEnvironment,
         IReadOnlyList<string> namespacePath,
-        IReadOnlyDictionary<string, ReadTrackingProperty>? readTrackingKeys = null) =>
-        new ClassAssignmentFlowAnalyzer(this, typeEnvironment, namespacePath, readTrackingKeys).Analyze(statements);
+        IReadOnlyDictionary<string, ReadTrackingProperty>? readTrackingKeys = null,
+        IReadOnlyDictionary<string, TsType>? localTypes = null)
+    {
+        IReadOnlyDictionary<string, TsType> effectiveEnvironment = typeEnvironment;
+        if (localTypes is { Count: > 0 })
+        {
+            var builder = new Dictionary<string, TsType>(typeEnvironment, StringComparer.Ordinal);
+            foreach (var pair in localTypes)
+            {
+                builder[pair.Key] = pair.Value;
+            }
+
+            effectiveEnvironment = builder;
+        }
+
+        return new ClassAssignmentFlowAnalyzer(this, effectiveEnvironment, namespacePath, readTrackingKeys).Analyze(statements);
+    }
 
     private TsType? TryInferStaticBlockPropertyType(
         ClassDeclarationSyntax declaration,
@@ -5542,6 +5559,96 @@ public sealed partial class Checker
         finally
         {
             _resolvingStaticBlockPropertyInference.Remove(declaration);
+        }
+    }
+
+    internal IReadOnlyDictionary<PropertyDeclarationSyntax, TsType>? TryInferInstancePropertyTypes(
+        ClassDeclarationSyntax declaration,
+        IReadOnlyDictionary<string, TsType> environment)
+    {
+        var candidates = declaration.Members
+            .OfType<PropertyDeclarationSyntax>()
+            .Where(static property =>
+                (property.Modifiers & (SyntaxModifiers.Static | SyntaxModifiers.Declare | SyntaxModifiers.Abstract)) == 0 &&
+                property.Type is null &&
+                property.Initializer is null)
+            .ToArray();
+        if (!NoImplicitAny ||
+            candidates.Length == 0 ||
+            !_resolvingInstancePropertyInference.Add(declaration))
+        {
+            return null;
+        }
+
+        _diagnosticSuppressionDepth++;
+        try
+        {
+            var constructor = declaration.Members
+                .OfType<ConstructorDeclarationSyntax>()
+                .FirstOrDefault(static candidate => candidate.Body is not null);
+            if (constructor?.Body is null)
+            {
+                return null;
+            }
+
+            var namespacePath = _classDeclarationNamespacePaths.TryGetValue(declaration, out var recordedPath)
+                ? recordedPath
+                : [];
+            var localTypes = new Dictionary<string, TsType>(StringComparer.Ordinal);
+            var runtimeParameters = TypeResolver.GetRuntimeParameters(constructor.Parameters);
+            var parameterValueBindings = TypeResolver.CreateTypeQueryBindings();
+            for (var i = 0; i < runtimeParameters.Count; i++)
+            {
+                if (runtimeParameters[i].Name is IdentifierNameSyntax identifier)
+                {
+                    localTypes[identifier.Value] = _resolver.ResolveParameterWithTypeQueryBindings(
+                        runtimeParameters[i],
+                        environment,
+                        parameterValueBindings,
+                        reportUnusedRenames: false).Type;
+                }
+            }
+
+            var flow = AnalyzeClassAssignmentFlow(
+                constructor.Body.Statements,
+                environment,
+                namespacePath,
+                localTypes: localTypes);
+            if (!flow.HasExitAntecedent)
+            {
+                return null;
+            }
+
+            var inferred = new Dictionary<PropertyDeclarationSyntax, TsType>(ReferenceEqualityComparer.Instance);
+            foreach (var property in candidates)
+            {
+                if (!TryGetClassPropertyDeclarationKey(property, environment, namespacePath, out var propertyKey) ||
+                    !flow.ExitState.TryGetValue(propertyKey, out var state))
+                {
+                    continue;
+                }
+
+                // Provenance: pinned typescript-go internal/checker/checker.go
+                // getTypeForVariableLikeDeclaration / checkPropertyDeclaration and flow.go
+                // getFlowTypeInConstructor. Auto-typed instance fields materialize the reachable
+                // constructor flow type instead of remaining any.
+                switch (state.Kind)
+                {
+                    case ClassPropertyFlowKind.Value when state.Type is not null:
+                        inferred[property] = WidenType(state.Type);
+                        break;
+                    case ClassPropertyFlowKind.EmptyArray:
+                        inferred[property] = new ArrayType(PrimitiveType.Any);
+                        break;
+                }
+            }
+
+            return inferred.Count == 0 ? null : inferred;
+        }
+        finally
+        {
+            _diagnosticSuppressionDepth--;
+            _resolvingInstancePropertyInference.Remove(declaration);
         }
     }
 
@@ -7328,66 +7435,127 @@ public sealed partial class Checker
                 return;
             }
 
+            ClassPropertyFlowState? defaultState = null;
             var target = UnwrapParentheses(rawTarget);
-            if (target is AssignmentExpressionSyntax { OperatorToken: SyntaxKind.EqualsToken } assignmentDefault)
+            while (true)
             {
-                AnalyzeExpression(assignmentDefault.Right);
-                if (_current is null)
+                if (target is AssignmentExpressionSyntax { OperatorToken: SyntaxKind.EqualsToken } assignmentDefault)
                 {
-                    return;
+                    AnalyzeExpression(assignmentDefault.Right);
+                    if (_current is null)
+                    {
+                        return;
+                    }
+
+                    var defaultAssigned = ClassifyAssignedExpression(assignmentDefault.Right);
+                    defaultState = defaultState is null
+                        ? defaultAssigned
+                        : MergeFlowStates(defaultState.Value, defaultAssigned);
+                    target = UnwrapParentheses(assignmentDefault.Left);
+                    continue;
                 }
 
-                assignedState = MergeFlowStates(
-                    assignedState,
-                    ClassifyAssignedExpression(assignmentDefault.Right));
-                target = UnwrapParentheses(assignmentDefault.Left);
+                if (target is BinaryExpressionSyntax { OperatorToken: SyntaxKind.EqualsToken } binaryDefault)
+                {
+                    AnalyzeExpression(binaryDefault.Right);
+                    if (_current is null)
+                    {
+                        return;
+                    }
+
+                    var defaultAssigned = ClassifyAssignedExpression(binaryDefault.Right);
+                    defaultState = defaultState is null
+                        ? defaultAssigned
+                        : MergeFlowStates(defaultState.Value, defaultAssigned);
+                    target = UnwrapParentheses(binaryDefault.Left);
+                    continue;
+                }
+
+                break;
             }
-            else if (target is BinaryExpressionSyntax { OperatorToken: SyntaxKind.EqualsToken } binaryDefault)
+
+            if (target is ObjectLiteralExpressionSyntax or ArrayLiteralExpressionSyntax)
             {
-                AnalyzeExpression(binaryDefault.Right);
-                if (_current is null)
+                if (defaultState is not null)
                 {
-                    return;
+                    assignedState = MergeFlowStates(assignedState, defaultState.Value);
                 }
 
-                assignedState = MergeFlowStates(
-                    assignedState,
-                    ClassifyAssignedExpression(binaryDefault.Right));
-                target = UnwrapParentheses(binaryDefault.Left);
+                switch (target)
+                {
+                    case ObjectLiteralExpressionSyntax objectPattern:
+                    {
+                        var usedNames = new HashSet<string>(StringComparer.Ordinal);
+                        foreach (var property in objectPattern.Properties)
+                        {
+                            switch (property)
+                            {
+                                case PropertyAssignmentSyntax assignment:
+                                {
+                                    var memberState = TryGetDestructuringPropertyName(assignment.Name, out var propertyName) &&
+                                                      TryProjectPropertyType(assignedState, propertyName, out var propertyType)
+                                        ? ClassifyRepresentativeType(propertyType, assignedState.DefinitelyAssigned)
+                                        : ClassPropertyFlowState.Value(PrimitiveType.Any, assignedState.DefinitelyAssigned);
+                                    if (propertyName.Length > 0)
+                                    {
+                                        usedNames.Add(propertyName);
+                                    }
+
+                                    AnalyzeDestructuringAssignmentTarget(assignment.Initializer, memberState);
+                                    break;
+                                }
+                                case SpreadAssignmentSyntax spread:
+                                    var restState = TryProjectObjectRestType(assignedState, usedNames, out var restType)
+                                        ? ClassifyRepresentativeType(restType, assignedState.DefinitelyAssigned)
+                                        : ClassPropertyFlowState.Value(PrimitiveType.Any, assignedState.DefinitelyAssigned);
+                                    AnalyzeDestructuringAssignmentTarget(spread.Expression, restState);
+                                    break;
+                            }
+                        }
+
+                        break;
+                    }
+                    case ArrayLiteralExpressionSyntax arrayPattern:
+                    {
+                        var index = 0;
+                        foreach (var element in arrayPattern.Elements)
+                        {
+                            if (element is OmittedExpressionSyntax)
+                            {
+                                index++;
+                                continue;
+                            }
+
+                            if (element is SpreadElementSyntax spreadElement)
+                            {
+                                var restState = TryProjectElementType(assignedState, index, isRest: true, out var restType)
+                                    ? ClassifyRepresentativeType(restType, assignedState.DefinitelyAssigned)
+                                    : ClassPropertyFlowState.Value(PrimitiveType.Any, assignedState.DefinitelyAssigned);
+                                AnalyzeDestructuringAssignmentTarget(spreadElement.Expression, restState);
+                                break;
+                            }
+
+                            var elementState = TryProjectElementType(assignedState, index, isRest: false, out var elementType)
+                                ? ClassifyRepresentativeType(elementType, assignedState.DefinitelyAssigned)
+                                : ClassPropertyFlowState.Value(PrimitiveType.Any, assignedState.DefinitelyAssigned);
+                            AnalyzeDestructuringAssignmentTarget(element, elementState);
+                            index++;
+                        }
+
+                        break;
+                    }
+                }
+
+                return;
+            }
+
+            if (defaultState is not null)
+            {
+                assignedState = MergeFlowStates(assignedState, defaultState.Value);
             }
 
             switch (target)
             {
-                case ObjectLiteralExpressionSyntax objectPattern:
-                    foreach (var property in objectPattern.Properties)
-                    {
-                        switch (property)
-                        {
-                            case PropertyAssignmentSyntax assignment:
-                                AnalyzeDestructuringAssignmentTarget(assignment.Initializer, assignedState);
-                                break;
-                            case SpreadAssignmentSyntax spread:
-                                AnalyzeDestructuringAssignmentTarget(spread.Expression, assignedState);
-                                break;
-                        }
-                    }
-
-                    break;
-                case ArrayLiteralExpressionSyntax arrayPattern:
-                    foreach (var element in arrayPattern.Elements)
-                    {
-                        if (element is OmittedExpressionSyntax)
-                        {
-                            continue;
-                        }
-
-                        var elementTarget = element is SpreadElementSyntax spreadElement
-                            ? spreadElement.Expression
-                            : element;
-                        AnalyzeDestructuringAssignmentTarget(elementTarget, assignedState);
-                    }
-
-                    break;
                 case PropertyAccessExpressionSyntax access:
                     if (_checker.TryGetThisAssignmentPropertyKey(
                             access,
@@ -7424,6 +7592,268 @@ public sealed partial class Checker
 
                     break;
             }
+        }
+
+        private bool TryGetDestructuringPropertyName(NameSyntax name, out string propertyName)
+        {
+            switch (name)
+            {
+                case IdentifierNameSyntax identifier:
+                    propertyName = Unquote(identifier.Value);
+                    return true;
+                case LiteralNameSyntax literal when literal.Kind == SyntaxKind.NumericLiteral:
+                    propertyName = TemplateLiteralFormatting.FormatNumberLiteral(Unquote(literal.Value));
+                    return true;
+                case LiteralNameSyntax literal:
+                    propertyName = Unquote(literal.Value);
+                    return true;
+                case ComputedPropertyNameSyntax { Expression: LiteralExpressionSyntax literal }:
+                    return TryGetLiteralExpressionPropertyKey(literal, out propertyName);
+                case ComputedPropertyNameSyntax computed:
+                    return _checker.TryResolveConstantKeyFromExpression(
+                        computed.Expression,
+                        Array.Empty<Dictionary<string, LocalConstantBinding>>(),
+                        _typeEnvironment,
+                        _namespacePath,
+                        new HashSet<SyntaxNode>(ReferenceEqualityComparer.Instance),
+                        out propertyName);
+                default:
+                    propertyName = string.Empty;
+                    return false;
+            }
+        }
+
+        private bool TryProjectPropertyType(
+            ClassPropertyFlowState state,
+            string propertyName,
+            out TsType projectedType) =>
+            TryProjectPropertyType(GetRepresentativeType(state), propertyName, out projectedType);
+
+        private bool TryProjectPropertyType(
+            TsType rawSourceType,
+            string propertyName,
+            out TsType projectedType)
+        {
+            var sourceType = TypeRelations.Materialize(rawSourceType);
+            switch (sourceType)
+            {
+                case ObjectType objectType:
+                    if (objectType.GetProperty(propertyName) is { } property)
+                    {
+                        projectedType = property.IsOptional && _checker.StrictNullChecks
+                            ? new UnionType([property.Type, PrimitiveType.Undefined])
+                            : property.Type;
+                        return true;
+                    }
+
+                    if (objectType.GetIndexValueType(PrimitiveType.String) is { } stringIndexValue)
+                    {
+                        projectedType = stringIndexValue;
+                        return true;
+                    }
+
+                    break;
+                case TupleType tupleType when int.TryParse(propertyName, out var tupleIndex) &&
+                                               tupleIndex >= 0 &&
+                                               tupleIndex < tupleType.ElementTypes.Count:
+                    projectedType = ProjectTupleElementType(tupleType, tupleIndex);
+                    return true;
+                case ArrayType arrayType when int.TryParse(propertyName, out var arrayIndex) && arrayIndex >= 0:
+                    projectedType = arrayType.ElementType;
+                    return true;
+                case UnionType unionType:
+                {
+                    var parts = new List<TsType>(unionType.Types.Count);
+                    var matched = false;
+                    foreach (var member in unionType.Types)
+                    {
+                        if (!TryProjectPropertyType(member, propertyName, out var part))
+                        {
+                            continue;
+                        }
+
+                        matched = true;
+                        if (!part.IsNever)
+                        {
+                            parts.Add(part);
+                        }
+                    }
+
+                    if (matched)
+                    {
+                        projectedType = parts.Count switch
+                        {
+                            0 => PrimitiveType.Never,
+                            1 => parts[0],
+                            _ => Checker.CreateCollapsedUnion(parts),
+                        };
+                        return true;
+                    }
+
+                    break;
+                }
+                case IntersectionType intersectionType:
+                {
+                    var parts = new List<TsType>(intersectionType.Types.Count);
+                    foreach (var member in intersectionType.Types)
+                    {
+                        if (TryProjectPropertyType(member, propertyName, out var part))
+                        {
+                            parts.Add(part);
+                        }
+                    }
+
+                    if (parts.Count > 0)
+                    {
+                        projectedType = parts.Count == 1 ? parts[0] : IntersectionType.CreateNormalized(parts);
+                        return true;
+                    }
+
+                    break;
+                }
+                case TypeParameterType { Constraint: not null } parameter:
+                    return TryProjectPropertyType(parameter.Constraint, propertyName, out projectedType);
+            }
+
+            projectedType = PrimitiveType.Any;
+            return false;
+        }
+
+        private bool TryProjectElementType(
+            ClassPropertyFlowState state,
+            int index,
+            bool isRest,
+            out TsType projectedType) =>
+            TryProjectElementType(GetRepresentativeType(state), index, isRest, out projectedType);
+
+        private bool TryProjectElementType(
+            TsType rawSourceType,
+            int index,
+            bool isRest,
+            out TsType projectedType)
+        {
+            var sourceType = TypeRelations.Materialize(rawSourceType);
+            switch (sourceType)
+            {
+                case TupleType tupleType:
+                    if (isRest)
+                    {
+                        projectedType = new TupleType(
+                            tupleType.ElementTypes.Skip(index).ToArray(),
+                            tupleType.IsReadonly);
+                        return true;
+                    }
+
+                    if (index < tupleType.ElementTypes.Count)
+                    {
+                        projectedType = ProjectTupleElementType(tupleType, index);
+                        return true;
+                    }
+
+                    projectedType = _checker.StrictNullChecks ? PrimitiveType.Undefined : PrimitiveType.Any;
+                    return true;
+                case ArrayType arrayType:
+                    projectedType = isRest ? arrayType : arrayType.ElementType;
+                    return true;
+                case UnionType unionType:
+                {
+                    var parts = new List<TsType>(unionType.Types.Count);
+                    var matched = false;
+                    foreach (var member in unionType.Types)
+                    {
+                        if (!TryProjectElementType(member, index, isRest, out var part))
+                        {
+                            continue;
+                        }
+
+                        matched = true;
+                        if (!part.IsNever)
+                        {
+                            parts.Add(part);
+                        }
+                    }
+
+                    if (matched)
+                    {
+                        projectedType = parts.Count switch
+                        {
+                            0 => PrimitiveType.Never,
+                            1 => parts[0],
+                            _ => Checker.CreateCollapsedUnion(parts),
+                        };
+                        return true;
+                    }
+
+                    break;
+                }
+                case TypeParameterType { Constraint: not null } parameter:
+                    return TryProjectElementType(parameter.Constraint, index, isRest, out projectedType);
+                case ObjectType objectType when objectType.GetIndexValueType(PrimitiveType.Number) is { } indexValue:
+                    projectedType = isRest ? new ArrayType(indexValue) : indexValue;
+                    return true;
+            }
+
+            projectedType = PrimitiveType.Any;
+            return false;
+        }
+
+        private bool TryProjectObjectRestType(
+            ClassPropertyFlowState state,
+            HashSet<string> excludedNames,
+            out TsType projectedType) =>
+            TryProjectObjectRestType(GetRepresentativeType(state), excludedNames, out projectedType);
+
+        private bool TryProjectObjectRestType(
+            TsType rawSourceType,
+            HashSet<string> excludedNames,
+            out TsType projectedType)
+        {
+            var sourceType = TypeRelations.Materialize(rawSourceType);
+            switch (sourceType)
+            {
+                case ObjectType objectType:
+                    projectedType = new ObjectType(
+                        null,
+                        () => objectType.Properties
+                            .Where(property => !excludedNames.Contains(property.Name))
+                            .ToArray(),
+                        objectType.TypeArguments,
+                        indexSignatures: objectType.IndexSignatures);
+                    return true;
+                case UnionType unionType:
+                {
+                    var parts = new List<TsType>(unionType.Types.Count);
+                    foreach (var member in unionType.Types)
+                    {
+                        if (TryProjectObjectRestType(member, excludedNames, out var part) && !part.IsNever)
+                        {
+                            parts.Add(part);
+                        }
+                    }
+
+                    if (parts.Count > 0)
+                    {
+                        projectedType = parts.Count == 1 ? parts[0] : Checker.CreateCollapsedUnion(parts);
+                        return true;
+                    }
+
+                    break;
+                }
+                case TypeParameterType { Constraint: not null } parameter:
+                    return TryProjectObjectRestType(parameter.Constraint, excludedNames, out projectedType);
+            }
+
+            projectedType = PrimitiveType.Any;
+            return false;
+        }
+
+        private static TsType ProjectTupleElementType(TupleType tupleType, int index)
+        {
+            var elementType = tupleType.ElementTypes[index];
+            return tupleType.IsRestElement(index) &&
+                   TypeRelations.Materialize(elementType) is ArrayType restArray
+                ? restArray.ElementType
+                : elementType;
         }
 
         private void AnalyzeConditionalExpression(ConditionalExpressionSyntax conditional)
@@ -7640,13 +8070,20 @@ public sealed partial class Checker
                 return ClassPropertyFlowState.EmptyArray;
             }
 
-            var inferredType = TypeRelations.Materialize(InferExpressionType(expression));
+            return ClassifyRepresentativeType(InferExpressionType(expression), definitelyAssigned: true);
+        }
+
+        private static ClassPropertyFlowState ClassifyRepresentativeType(
+            TsType rawType,
+            bool definitelyAssigned)
+        {
+            var inferredType = TypeRelations.Materialize(rawType);
             if (IsNullableOnlyType(inferredType))
             {
-                return ClassPropertyFlowState.Nullable(inferredType, definitelyAssigned: true);
+                return ClassPropertyFlowState.Nullable(inferredType, definitelyAssigned);
             }
 
-            return ClassPropertyFlowState.Value(Checker.WidenType(inferredType));
+            return ClassPropertyFlowState.Value(Checker.WidenType(inferredType), definitelyAssigned);
         }
 
         private static bool IsNullableOnlyType(TsType rawType)
@@ -7713,11 +8150,15 @@ public sealed partial class Checker
 
                     return assertion.Kind == SyntaxKind.SatisfiesExpression
                         ? InferExpressionType(assertion.Expression)
-                        : PrimitiveType.Any;
+                        : _checker._diagnosticSuppressionDepth > 0
+                            ? _checker._resolver.ResolveType(assertion.Type, _typeEnvironment)
+                            : PrimitiveType.Any;
                 case TypeAssertionExpressionSyntax typeAssertion:
                     return TryInferSimpleTypeSyntax(typeAssertion.Type, out var typeAssertedType)
                         ? typeAssertedType
-                        : _checker._resolver.InferSimpleExpressionReturnType(typeAssertion, _typeEnvironment);
+                        : _checker._diagnosticSuppressionDepth > 0
+                            ? _checker._resolver.ResolveType(typeAssertion.Type, _typeEnvironment)
+                            : _checker._resolver.InferSimpleExpressionReturnType(typeAssertion, _typeEnvironment);
                 case NonNullExpressionSyntax nonNull:
                     var nonNullType = TypeRelations.Materialize(InferExpressionType(nonNull.Expression));
                     return IsNullableOnlyType(nonNullType) ? PrimitiveType.Any : nonNullType;
@@ -7804,9 +8245,17 @@ public sealed partial class Checker
 
             try
             {
-                if (binding.Type is not null && TryInferSimpleTypeSyntax(binding.Type, out var declaredType))
+                if (binding.Type is not null)
                 {
-                    return declaredType;
+                    if (TryInferSimpleTypeSyntax(binding.Type, out var declaredType))
+                    {
+                        return declaredType;
+                    }
+
+                    if (_checker._diagnosticSuppressionDepth > 0)
+                    {
+                        return _checker._resolver.ResolveType(binding.Type, _typeEnvironment);
+                    }
                 }
 
                 if (binding.Initializer is not null)

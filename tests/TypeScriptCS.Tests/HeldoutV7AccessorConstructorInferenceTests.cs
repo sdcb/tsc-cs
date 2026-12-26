@@ -146,4 +146,104 @@ public sealed class HeldoutV7AccessorConstructorInferenceTests
         Assert.Equal((8, 7, 2322), (diagnostic.Line, diagnostic.Column, diagnostic.Code));
         Assert.Equal("Type 'number' is not assignable to type 'string'.", diagnostic.Message);
     }
+
+    [Fact]
+    public void InfersConstructorFlowTypesForFieldsAccessorsDestructuringAndGenerics()
+    {
+        const string source = """
+            class Basic {
+              value;
+              accessor count;
+              constructor() {
+                this.value = 42;
+                this.count = 1;
+              }
+            }
+
+            const Expr = class {
+              tag;
+              constructor() { this.tag = "x"; }
+            };
+
+            class Condition {
+              missing;
+              union;
+              constructor(flag: boolean) {
+                if (flag) this.missing = 1;
+                if (flag) this.union = 1;
+                else this.union = "s";
+              }
+            }
+
+            class Destructured {
+              first;
+              second;
+              renamed;
+              constructor(value: { a: number }) {
+                [this.first, this.second] = [1, "s"] as [number, string];
+                ({ a: this.renamed } = value);
+              }
+            }
+
+            class Generic<T> {
+              value;
+              constructor(v: T) { this.value = v; }
+            }
+
+            const e1: string = new Basic().value;
+            const e2: string = new Basic().count;
+            const e3: number = new Expr().tag;
+            const e4: string = new Condition(true).missing;
+            const e5: boolean = new Condition(true).union;
+            const e6: boolean = new Destructured({ a: 1 }).second;
+            const e7: string = new Destructured({ a: 1 }).renamed;
+            const e8: string = new Generic<number>(1).value;
+            """;
+
+        var diagnostics = TestCompiler.CompileDiagnosticsWithPositions(
+            source,
+            target: "esnext",
+            sortByFile: false)
+            .Select(static diagnostic => (
+                diagnostic.Line,
+                diagnostic.Column,
+                diagnostic.Code,
+                Message: diagnostic.Message.Split('\n')[0].TrimEnd('\r')))
+            .ToArray();
+
+        Assert.Equal(
+            [
+                (40, 7, 2322, "Type 'number' is not assignable to type 'string'."),
+                (41, 7, 2322, "Type 'number' is not assignable to type 'string'."),
+                (42, 7, 2322, "Type 'string' is not assignable to type 'number'."),
+                (43, 7, 2322, "Type 'number | undefined' is not assignable to type 'string'."),
+                (44, 7, 2322, "Type 'string | number' is not assignable to type 'boolean'."),
+                (45, 7, 2322, "Type 'string' is not assignable to type 'boolean'."),
+                (46, 7, 2322, "Type 'number' is not assignable to type 'string'."),
+                (47, 7, 2322, "Type 'number' is not assignable to type 'string'."),
+            ],
+            diagnostics);
+    }
+
+    [Fact]
+    public void GatesInstanceConstructorFlowInferenceOnNoImplicitAny()
+    {
+        const string source = """
+            class C {
+              x;
+              constructor() { this.x = 1; }
+            }
+            const bad: string = new C().x;
+            """;
+
+        Assert.Empty(TestCompiler.CompileDiagnostics(source, noImplicitAny: false));
+
+        var diagnostics = TestCompiler.CompileDiagnosticsWithPositions(
+            source,
+            strict: false,
+            noImplicitAny: true);
+        var diagnostic = Assert.Single(diagnostics);
+        Assert.Equal((5, 7, 2322), (diagnostic.Line, diagnostic.Column, diagnostic.Code));
+        Assert.Equal("Type 'number' is not assignable to type 'string'.", diagnostic.Message);
+    }
 }
