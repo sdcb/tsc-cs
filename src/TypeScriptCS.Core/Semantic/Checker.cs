@@ -3701,9 +3701,7 @@ public sealed partial class Checker
                     parameterType,
                     functionScope,
                     functionFlow,
-                    hasExplicitTypeAnnotation:
-                        parameterSyntax.Type is not null &&
-                        parameterSyntax.Name is IdentifierNameSyntax);
+                    hasExplicitTypeAnnotation: parameterSyntax.Type is not null);
                 if (parameterSyntax.Name is ObjectBindingPatternSyntax or ArrayBindingPatternSyntax)
                 {
                     CheckBindingPatternExpressions(
@@ -3818,6 +3816,7 @@ public sealed partial class Checker
         _jumpContexts.Push(new JumpContext(JumpContextKind.FunctionBoundary));
         FunctionType? checkedInferredFunctionType = null;
         FlowState? propagationFlow = null;
+        TsType? noImplicitReturnType = null;
         try
         {
             var bodyResult = CheckBlockContents(declaration.Body);
@@ -3835,15 +3834,7 @@ public sealed partial class Checker
                     contextualReturnType: contextualType is null ? null : bodyReturnType,
                     isAsync: false,
                     inferNeverForUnreachableEnd: isFunctionExpression);
-                if (NoImplicitReturns &&
-                    bodyResult.Normals.Count > 0 &&
-                    !IsUnwrappedReturnTypeUndefinedVoidOrAny(inferredReturnType))
-                {
-                    var diagnosticSpan = declaration.Name.Value.Length > 0
-                        ? declaration.Name.Span
-                        : declaration.Span;
-                    Report(diagnosticSpan, 7030, DiagnosticMessages.Format(7030));
-                }
+                noImplicitReturnType = inferredReturnType;
                 checkedInferredFunctionType = new FunctionType(
                     parameters.Parameters,
                     inferredReturnType,
@@ -3911,11 +3902,12 @@ public sealed partial class Checker
                 }
             }
 
-            if (!isConstructor &&
-                !declaration.IsGenerator &&
-                declaration.ReturnType is not null &&
-                !ReturnTypeAllowsMissingValue(declaration.ReturnType, bodyReturnType) &&
-                bodyResult.Normals.Count > 0)
+            if (!isConstructor && declaration.ReturnType is not null && bodyResult.Normals.Count > 0 &&
+                !ReturnTypeAllowsMissingValue(
+                    declaration.ReturnType,
+                    declaration.IsGenerator
+                        ? GetGeneratorValueReturnType(parameters.ReturnType)
+                        : bodyReturnType))
             {
                 if (!_hasReturnValue)
                 {
@@ -3937,6 +3929,24 @@ public sealed partial class Checker
                 else
                 {
                     Report(declaration.ReturnType?.Span ?? declaration.Name.Span, 2366, DiagnosticMessages.Format(2366));
+                }
+            }
+
+            if (NoImplicitReturns &&
+                declaration.ReturnType is null &&
+                !isConstructor &&
+                bodyResult.Normals.Count > 0)
+            {
+                noImplicitReturnType ??= declaration.IsGenerator
+                    ? GetGeneratorValueReturnType(parameters.ReturnType)
+                    : bodyReturnType;
+                if (noImplicitReturnType is { } inferred &&
+                    !IsUnwrappedReturnTypeUndefinedVoidOrAny(inferred))
+                {
+                    var diagnosticSpan = declaration.Name.Value.Length > 0
+                        ? declaration.Name.Span
+                        : declaration.Span;
+                    Report(diagnosticSpan, 7030, DiagnosticMessages.Format(7030));
                 }
             }
         }
@@ -6352,7 +6362,12 @@ public sealed partial class Checker
                     {
                         if (_localScopes.Count > 0)
                         {
-                            BindParameterPattern(declaration.Name, declaredType, _localScopes.Peek(), _flow);
+                            BindParameterPattern(
+                                declaration.Name,
+                                declaredType,
+                                _localScopes.Peek(),
+                                _flow,
+                                hasExplicitTypeAnnotation: declaration.Type is not null);
                         }
 
                         CheckBindingPatternExpressions(
@@ -6921,6 +6936,17 @@ public sealed partial class Checker
         }
 
         return MaybeTypeOfKindVoid(type);
+    }
+
+    private bool IsUnwrappedInferredReturnTypeUndefinedVoidOrAny(TsType rawType, bool isAsync)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        if (isAsync)
+        {
+            type = UnwrapAwaitType(type);
+        }
+
+        return IsUnwrappedReturnTypeUndefinedVoidOrAny(type);
     }
 
     private static bool MaybeTypeOfKindVoid(TsType type)
@@ -8016,42 +8042,7 @@ public sealed partial class Checker
             : new TextSpan(
                 instantiation.TypeArguments[0].Span.Start,
                 instantiation.TypeArguments[^1].Span.End - instantiation.TypeArguments[0].Span.Start);
-        var resolved = ResolveOverloadCallTarget(targetType);
-        switch (resolved)
-        {
-            case FunctionType function:
-                if (!ValidateInstantiationTypeArguments(
-                        function.TypeParameters,
-                        function.DisplayName,
-                        explicitTypeArguments,
-                        typeArgumentSpan))
-                {
-                    return ErrorType.Instance;
-                }
-
-                return InstantiateFunctionExpressionType(function, explicitTypeArguments);
-            case ObjectType { CallSignatures.Count: > 0 } callable:
-                if (callable.CallSignatures.Count == 1)
-                {
-                    var signature = callable.CallSignatures[0];
-                    if (!ValidateInstantiationTypeArguments(
-                            signature.TypeParameters,
-                            signature.DisplayName,
-                            explicitTypeArguments,
-                            typeArgumentSpan))
-                    {
-                        return ErrorType.Instance;
-                    }
-                }
-
-                return new ObjectType(
-                    callable.Name,
-                    callSignatures: callable.CallSignatures
-                        .Select(signature => InstantiateFunctionExpressionType(signature, explicitTypeArguments))
-                        .ToArray());
-            default:
-                return targetType;
-        }
+        return InstantiateCallableExpressionTarget(targetType, explicitTypeArguments, typeArgumentSpan);
     }
 
     private TsType InstantiateTypeQueryTarget(
@@ -8063,44 +8054,106 @@ public sealed partial class Checker
         // getTypeFromTypeQueryNode -> checkExpressionWithTypeArguments ->
         // getInstantiationExpressionType. Apply the query's type arguments to the
         // referenced callable or constructable value before utility types consume it.
+        return InstantiateCallableExpressionTarget(
+            TypeRelations.Materialize(rawTargetType),
+            explicitTypeArguments,
+            typeArgumentSpan);
+    }
+
+    // Provenance: pinned typescript-go internal/checker/checker.go getInstantiationExpressionType.
+    // Only signatures with type parameters and a compatible type-argument arity are instantiated;
+    // object properties, both call/construct signature kinds, and index signatures are preserved.
+    private TsType InstantiateCallableExpressionTarget(
+        TsType rawTargetType,
+        IReadOnlyList<TsType> explicitTypeArguments,
+        TextSpan typeArgumentSpan)
+    {
         var targetType = TypeRelations.Materialize(rawTargetType);
         if (targetType is ErrorType)
         {
             return targetType;
         }
 
-        var resolved = ResolveOverloadCallTarget(targetType);
-        switch (resolved)
+        var hasSomeApplicableSignature = false;
+        TsType? nonApplicableType = null;
+        var result = InstantiateCallableExpressionTargetPart(
+            targetType,
+            explicitTypeArguments,
+            typeArgumentSpan,
+            ref hasSomeApplicableSignature,
+            ref nonApplicableType);
+        var errorType = hasSomeApplicableSignature ? nonApplicableType : targetType;
+        if (errorType is not null)
+        {
+            Report(typeArgumentSpan, 2635, DiagnosticMessages.Format(2635, errorType.DisplayName));
+        }
+
+        return result;
+    }
+
+    private TsType InstantiateCallableExpressionTargetPart(
+        TsType rawTargetType,
+        IReadOnlyList<TsType> explicitTypeArguments,
+        TextSpan typeArgumentSpan,
+        ref bool hasSomeApplicableSignature,
+        ref TsType? nonApplicableType,
+        int depth = 0)
+    {
+        if (depth > 32)
+        {
+            return rawTargetType;
+        }
+
+        var targetType = TypeRelations.Materialize(rawTargetType);
+        if (targetType is ErrorType)
+        {
+            return targetType;
+        }
+
+        if (targetType is FunctionType metadataFunction &&
+            FunctionOverloadMetadataStore.Table.TryGetValue(metadataFunction, out var overloads))
+        {
+            targetType = overloads;
+        }
+
+        switch (targetType)
         {
             case FunctionType function:
                 if (!HasApplicableInstantiationArity(function.TypeParameters, explicitTypeArguments.Count))
                 {
-                    Report(typeArgumentSpan, 2635, DiagnosticMessages.Format(2635, targetType.DisplayName));
-                    return new ObjectType(function.Name, callSignatures: [], constructSignatures: []);
+                    nonApplicableType ??= targetType;
+                    return targetType;
                 }
 
+                hasSomeApplicableSignature = true;
                 return ValidateInstantiationTypeArguments(
                     function.TypeParameters,
                     function.DisplayName,
                     explicitTypeArguments,
                     typeArgumentSpan)
                     ? InstantiateFunctionExpressionType(function, explicitTypeArguments)
-                    : targetType;
+                    : function;
             case ConstructorType constructor:
                 if (!HasApplicableInstantiationArity(constructor.TypeParameters, explicitTypeArguments.Count))
                 {
-                    Report(typeArgumentSpan, 2635, DiagnosticMessages.Format(2635, targetType.DisplayName));
-                    return new ObjectType(constructor.Name, callSignatures: [], constructSignatures: []);
+                    nonApplicableType ??= targetType;
+                    return targetType;
                 }
 
+                hasSomeApplicableSignature = true;
                 return ValidateInstantiationTypeArguments(
                     constructor.TypeParameters,
                     constructor.Name ?? targetType.DisplayName,
                     explicitTypeArguments,
                     typeArgumentSpan)
                     ? InstantiateConstructorExpressionType(constructor, explicitTypeArguments)
-                    : targetType;
-            case ObjectType targetObject when targetObject.CallSignatures.Count > 0 || targetObject.ConstructSignatures.Count > 0:
+                    : constructor;
+            case ObjectType targetObject:
+                if (targetObject.CallSignatures.Count == 0 && targetObject.ConstructSignatures.Count == 0)
+                {
+                    return targetObject;
+                }
+
                 var callSignatures = new List<FunctionType>(targetObject.CallSignatures.Count);
                 var constructSignatures = new List<ConstructorType>(targetObject.ConstructSignatures.Count);
                 var hasApplicableSignature = false;
@@ -8140,34 +8193,75 @@ public sealed partial class Checker
 
                 if (!hasApplicableSignature)
                 {
-                    Report(typeArgumentSpan, 2635, DiagnosticMessages.Format(2635, targetType.DisplayName));
-                    return new ObjectType(
-                        targetObject.Name,
-                        propertyResolver: () => targetObject.Properties,
-                        typeArguments: targetObject.TypeArguments,
-                        constructSignatures: [],
-                        callSignatures: [],
-                        arrayElementType: targetObject.ArrayElementType,
-                        isArrayDerived: targetObject.IsArrayDerived,
-                        aliasDisplayName: targetObject.AliasDisplayName,
-                        indexSignatures: targetObject.IndexSignatures);
+                    nonApplicableType ??= targetType;
+                    return RebuildInstantiatedObjectType(targetObject, [], []);
                 }
 
-                return new ObjectType(
-                    targetObject.Name,
-                    propertyResolver: () => targetObject.Properties,
-                    typeArguments: targetObject.TypeArguments,
-                    constructSignatures: constructSignatures,
-                    callSignatures: callSignatures,
-                    arrayElementType: targetObject.ArrayElementType,
-                    isArrayDerived: targetObject.IsArrayDerived,
-                    aliasDisplayName: targetObject.AliasDisplayName,
-                    indexSignatures: targetObject.IndexSignatures);
+                hasSomeApplicableSignature = true;
+                return RebuildInstantiatedObjectType(targetObject, callSignatures, constructSignatures);
+            case TypeParameterType { Constraint: { } constraint }:
+                return InstantiateCallableExpressionTargetPart(
+                    constraint,
+                    explicitTypeArguments,
+                    typeArgumentSpan,
+                    ref hasSomeApplicableSignature,
+                    ref nonApplicableType,
+                    depth + 1);
+            case UnionType union:
+                var mappedUnion = new TsType[union.Types.Count];
+                var changedUnion = false;
+                for (var i = 0; i < union.Types.Count; i++)
+                {
+                    mappedUnion[i] = InstantiateCallableExpressionTargetPart(
+                        union.Types[i],
+                        explicitTypeArguments,
+                        typeArgumentSpan,
+                        ref hasSomeApplicableSignature,
+                        ref nonApplicableType,
+                        depth + 1);
+                    changedUnion |= !ReferenceEquals(mappedUnion[i], union.Types[i]);
+                }
+
+                return changedUnion ? new UnionType(mappedUnion) : union;
+            case IntersectionType intersection:
+                var mappedIntersection = new TsType[intersection.Types.Count];
+                var changedIntersection = false;
+                for (var i = 0; i < intersection.Types.Count; i++)
+                {
+                    mappedIntersection[i] = InstantiateCallableExpressionTargetPart(
+                        intersection.Types[i],
+                        explicitTypeArguments,
+                        typeArgumentSpan,
+                        ref hasSomeApplicableSignature,
+                        ref nonApplicableType,
+                        depth + 1);
+                    changedIntersection |= !ReferenceEquals(mappedIntersection[i], intersection.Types[i]);
+                }
+
+                return changedIntersection
+                    ? IntersectionType.CreateNormalized(mappedIntersection)
+                    : intersection;
             default:
-                Report(typeArgumentSpan, 2635, DiagnosticMessages.Format(2635, targetType.DisplayName));
                 return targetType;
         }
     }
+
+    private static ObjectType RebuildInstantiatedObjectType(
+        ObjectType source,
+        IReadOnlyList<FunctionType> callSignatures,
+        IReadOnlyList<ConstructorType> constructSignatures) =>
+        new(
+            source.Name,
+            propertyResolver: () => source.Properties,
+            typeArguments: source.TypeArguments,
+            indexValueType: source.IndexValueType,
+            constructSignatures: constructSignatures,
+            callSignatures: callSignatures,
+            arrayElementType: source.ArrayElementType,
+            isArrayDerived: source.IsArrayDerived,
+            aliasDisplayName: source.AliasDisplayName,
+            indexSignatures: source.IndexSignatures);
+
 
     private static bool HasApplicableInstantiationArity(
         IReadOnlyList<TypeParameterType> typeParameters,
@@ -14819,7 +14913,13 @@ public sealed partial class Checker
         var returnType = function.ReturnType;
         if (function.TypeParameters.Count > 0)
         {
-            var mapping = BindGenericParameters(function.TypeParameters, explicitTypeArguments, parameters, argumentTypes, inferredTypeArguments);
+            var mapping = BindGenericParameters(
+                function.TypeParameters,
+                explicitTypeArguments,
+                parameters,
+                argumentTypes,
+                inferredTypeArguments,
+                returnType: function.ReturnType);
             parameters = parameters.Select(parameter => parameter with
             {
                 Type = NormalizeRestTupleFunctionType(TypeRelations.Materialize(TypeRelations.Substitute(parameter.Type, mapping))),
@@ -15723,7 +15823,8 @@ public sealed partial class Checker
                 parameters,
                 argumentTypes,
                 inferredTypeArguments,
-                completeUnmapped: false))
+                completeUnmapped: false,
+                returnType: resultType))
             {
                 boundMapping[pair.Key] = pair.Value;
             }
@@ -16153,7 +16254,8 @@ public sealed partial class Checker
         IReadOnlyList<ParameterType> parameters,
         IReadOnlyList<TsType> argumentTypes,
         IReadOnlyDictionary<object, TsType>? inferredTypeArguments = null,
-        bool completeUnmapped = true)
+        bool completeUnmapped = true,
+        TsType? returnType = null)
     {
         var mapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
         if (inferredTypeArguments is not null)
@@ -16193,6 +16295,36 @@ public sealed partial class Checker
             FillExplicitPrefixDefaults(inferenceMapping, typeParameters, explicitTypeArguments.Count);
         }
 
+        InferenceState? templateCandidateState = _preserveTemplateLiteralInference
+            ? new InferenceState(
+                inferenceMapping,
+                typeParameters,
+                stepBudget: 8192,
+                deferWidening: true,
+                collectCandidates: true)
+            : null;
+
+        void InferTemplateAware(
+            TsType parameterType,
+            TsType argumentType,
+            Dictionary<object, TsType>? overrideMapping = null)
+        {
+            if (templateCandidateState is not null && overrideMapping is null)
+            {
+                templateCandidateState.Visited.Clear();
+                templateCandidateState.ActiveChecks.Clear();
+                InferTypeArgumentsCore(parameterType, argumentType, templateCandidateState, 0);
+                return;
+            }
+
+            InferTypeArguments(
+                parameterType,
+                argumentType,
+                overrideMapping ?? inferenceMapping,
+                typeParameters,
+                deferWidening: _preserveTemplateLiteralInference);
+        }
+
         for (var i = 0; i < parameters.Count && i < argumentTypes.Count; i++)
         {
             var parameter = parameters[i];
@@ -16202,70 +16334,69 @@ public sealed partial class Checker
                 {
                     for (var j = i; j < argumentTypes.Count; j++)
                     {
-                        InferTypeArguments(
-                            array.ElementType,
-                            argumentTypes[j],
-                            inferenceMapping,
-                            typeParameters,
-                            deferWidening: _preserveTemplateLiteralInference);
+                        InferTemplateAware(array.ElementType, argumentTypes[j]);
                     }
                 }
                 else if (parameter.Type is GenericRestParameterType genericRest)
                 {
                     // Match the declared array constraint rather than the synthetic
                     // single-rest tuple carrier used for positional argument checking.
-                    var restMapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
-                    InferTypeArguments(
-                        genericRest.Parameter,
-                        new TupleType(argumentTypes.Skip(i).ToArray()),
-                        restMapping,
-                        typeParameters,
-                        deferWidening: _preserveTemplateLiteralInference);
-                    foreach (var pair in restMapping)
+                    if (templateCandidateState is not null)
                     {
-                        if (!inferenceMapping.ContainsKey(pair.Key) ||
-                            inferenceMapping[pair.Key] is not TupleType)
+                        InferTemplateAware(
+                            genericRest.Parameter,
+                            new TupleType(argumentTypes.Skip(i).ToArray()));
+                    }
+                    else
+                    {
+                        var restMapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
+                        InferTemplateAware(
+                            genericRest.Parameter,
+                            new TupleType(argumentTypes.Skip(i).ToArray()),
+                            restMapping);
+                        foreach (var pair in restMapping)
                         {
-                            inferenceMapping[pair.Key] = pair.Value;
-                        }
+                            if (!inferenceMapping.ContainsKey(pair.Key) ||
+                                inferenceMapping[pair.Key] is not TupleType)
+                            {
+                                inferenceMapping[pair.Key] = pair.Value;
+                            }
 
-                        if (!mapping.ContainsKey(pair.Key) || mapping[pair.Key] is not TupleType)
-                        {
-                            mapping[pair.Key] = pair.Value;
+                            if (!mapping.ContainsKey(pair.Key) || mapping[pair.Key] is not TupleType)
+                            {
+                                mapping[pair.Key] = pair.Value;
+                            }
                         }
                     }
                 }
                 else if (IsTupleRestParameter(parameter.Type))
                 {
-                    InferTypeArguments(
+                    InferTemplateAware(
                         parameter.Type,
-                        new TupleType(argumentTypes.Skip(i).ToArray()),
-                        inferenceMapping,
-                        typeParameters,
-                        deferWidening: _preserveTemplateLiteralInference);
+                        new TupleType(argumentTypes.Skip(i).ToArray()));
                 }
                 else
                 {
                     // A generic rest parameter such as `...others: O` (with O extends an
                     // array/tuple type) is inferred from the tuple of all remaining actual
                     // arguments, not just the first one.
-                    InferTypeArguments(
+                    InferTemplateAware(
                         parameter.Type,
-                        new TupleType(argumentTypes.Skip(i).ToArray()),
-                        inferenceMapping,
-                        typeParameters,
-                        deferWidening: _preserveTemplateLiteralInference);
+                        new TupleType(argumentTypes.Skip(i).ToArray()));
                 }
 
                 break;
             }
 
-            InferTypeArguments(
-                GetInferenceParameterType(parameter),
-                argumentTypes[i],
+            InferTemplateAware(GetInferenceParameterType(parameter), argumentTypes[i]);
+        }
+
+        if (templateCandidateState is not null)
+        {
+            templateCandidateState.FinalizeCollectedCandidates(
+                returnType,
                 inferenceMapping,
-                typeParameters,
-                deferWidening: _preserveTemplateLiteralInference);
+                preserveLiteralCandidates: true);
         }
 
         if (inferredTypeArguments is not null)
@@ -17334,7 +17465,8 @@ public sealed partial class Checker
         public void FinalizeCollectedCandidates(
             TsType? returnType,
             Dictionary<object, TsType> destination,
-            bool fixedWiden = false)
+            bool fixedWiden = false,
+            bool preserveLiteralCandidates = false)
         {
             if (_candidateSets is null)
             {
@@ -17366,9 +17498,10 @@ public sealed partial class Checker
 
                 var primitiveConstraint = targetParameter.ActualConstraint is { } constraint &&
                     IsLiteralLikeConstraint(TypeRelations.Materialize(constraint));
-                var widenLiterals = fixedWiden ||
-                    pair.Value.IsFixed ||
-                    !primitiveConstraint && !IsTypeParameterAtTopLevel(returnType, targetParameter);
+                var widenLiterals = !preserveLiteralCandidates &&
+                    (fixedWiden ||
+                     pair.Value.IsFixed ||
+                     !primitiveConstraint && !IsTypeParameterAtTopLevel(returnType, targetParameter));
                 var normalized = new List<TsType>(candidates.Count);
                 foreach (var candidate in candidates)
                 {
@@ -26673,9 +26806,7 @@ public sealed partial class Checker
                     parameterType,
                     arrowScope,
                     arrowFlow,
-                    hasExplicitTypeAnnotation:
-                        arrow.Parameters[i].Type is not null &&
-                        arrow.Parameters[i].Name is IdentifierNameSyntax);
+                    hasExplicitTypeAnnotation: arrow.Parameters[i].Type is not null);
                 if (arrow.Parameters[i].Name is ObjectBindingPatternSyntax or ArrayBindingPatternSyntax)
                 {
                     CheckBindingPatternExpressions(
@@ -26896,6 +27027,13 @@ public sealed partial class Checker
                             isAsync: isAsync,
                             inferNeverForUnreachableEnd: true)
                         : contextualType?.ReturnType ?? (isAsync ? WrapPromiseType(PrimitiveType.Any) : PrimitiveType.Any));
+                if (NoImplicitReturns &&
+                    arrow.ReturnType is null &&
+                    bodyResult is { Normals.Count: > 0 } &&
+                    !IsUnwrappedInferredReturnTypeUndefinedVoidOrAny(returnType, isAsync))
+                {
+                    Report(arrow.Span, 7030, DiagnosticMessages.Format(7030));
+                }
             }
             else
             {
@@ -27356,6 +27494,8 @@ public sealed partial class Checker
         SyntaxKind? declarationKind = null,
         bool hasExplicitTypeAnnotation = false)
     {
+        var explicitBindingType = hasExplicitTypeAnnotation || declaration?.Type is not null;
+        var preserveLiteralDefault = declaration is not null && declarationKind == SyntaxKind.ConstKeyword;
         if (name is ObjectBindingPatternSyntax objectPattern)
         {
             var keys = new ObjectDestructuringKey?[objectPattern.Elements.Count];
@@ -27390,6 +27530,10 @@ public sealed partial class Checker
                 {
                     var key = keys[index]!.Value;
                     propertyName = key.PropertyName;
+                    var hasDefault = element.Initializer is not null;
+                    var allowMissingBinding = hasDefault &&
+                        !explicitBindingType &&
+                        IsFreshObjectLiteralBindingType(type, declaration);
                     if (propertyName is not null)
                     {
                         CheckObjectDestructuringMemberAccessibility(
@@ -27397,14 +27541,25 @@ public sealed partial class Checker
                             propertyName,
                             element,
                             element.PropertyName?.Span ?? element.Name.Span);
-                        ReportMissingObjectDestructuringPropertyIfNeeded(type, key, key.ErrorSpan);
+                        if (!hasDefault || explicitBindingType || !IsFreshObjectLiteralBindingType(type, declaration))
+                        {
+                            ReportMissingObjectDestructuringPropertyIfNeeded(type, key, key.ErrorSpan);
+                        }
                     }
-                    elementType = ResolveObjectBindingElementTypeForKey(type, key, reportErrors: true);
+                    elementType = ResolveObjectBindingElementTypeForKey(
+                        type,
+                        key,
+                        reportErrors: true,
+                        allowMissing: allowMissingBinding);
                 }
 
                 if (element.Initializer is not null)
                 {
-                    elementType = RemoveUndefinedType(elementType);
+                    elementType = ApplyBindingDefaultType(
+                        elementType,
+                        element.Initializer,
+                        explicitBindingType,
+                        preserveLiteralDefault);
                 }
 
                 var isNestedPattern = element.Name is ObjectBindingPatternSyntax or ArrayBindingPatternSyntax;
@@ -27419,7 +27574,8 @@ public sealed partial class Checker
                         ? null
                         : AppendFlowPathProperty(propertyPath, propertyName),
                     declaration,
-                    declarationKind);
+                    declarationKind,
+                    hasExplicitTypeAnnotation: explicitBindingType);
             }
 
             return;
@@ -27454,7 +27610,10 @@ public sealed partial class Checker
                 {
                     if (tupleOutOfBounds && tuple is not null)
                     {
-                        ReportDestructuringTupleIndexError(tuple, index, element.Name.Span);
+                        if (element.Initializer is null)
+                        {
+                            ReportDestructuringTupleIndexError(tuple, index, element.Name.Span);
+                        }
                     }
 
                     elementType = resolvedElementType;
@@ -27466,7 +27625,11 @@ public sealed partial class Checker
 
                 if (element.Initializer is not null)
                 {
-                    elementType = RemoveUndefinedType(elementType);
+                    elementType = ApplyBindingDefaultType(
+                        elementType,
+                        element.Initializer,
+                        explicitBindingType,
+                        preserveLiteralDefault);
                 }
 
                 var isNestedPattern = element.Name is ObjectBindingPatternSyntax or ArrayBindingPatternSyntax;
@@ -27479,7 +27642,8 @@ public sealed partial class Checker
                     isNestedPattern || element.Initializer is not null ? null : group,
                     isNestedPattern ? null : AppendFlowPathProperty(propertyPath, index.ToString(System.Globalization.CultureInfo.InvariantCulture)),
                     declaration,
-                    declarationKind);
+                    declarationKind,
+                    hasExplicitTypeAnnotation: explicitBindingType);
             }
 
             return;
@@ -27542,8 +27706,11 @@ public sealed partial class Checker
         }
     }
 
-    private TsType ResolveObjectBindingElementType(TsType rawType, string propertyName) =>
-        RecordAndResolveObjectBindingElementType(rawType, propertyName);
+    private TsType ResolveObjectBindingElementType(
+        TsType rawType,
+        string propertyName,
+        bool allowMissing = false) =>
+        RecordAndResolveObjectBindingElementType(rawType, propertyName, allowMissing);
 
     private TsType ResolveObjectBindingElementTypeCore(
         TsType type,
@@ -27551,10 +27718,15 @@ public sealed partial class Checker
         bool missingAsUndefined)
     {
         type = TypeRelations.Materialize(type);
+        if (type.IsAny || type is ErrorType)
+        {
+            return type;
+        }
+
         if (type is UnionType union)
         {
             var parts = union.Types
-                .Select(member => ResolveObjectBindingElementTypeCore(TypeRelations.Materialize(member), propertyName, missingAsUndefined: true))
+                .Select(member => ResolveObjectBindingElementTypeCore(TypeRelations.Materialize(member), propertyName, missingAsUndefined))
                 .Where(static part => part is not PrimitiveType { IsNever: true })
                 .ToArray();
             return parts.Length == 0
@@ -29436,6 +29608,8 @@ public sealed partial class Checker
         DestructuredBindingGroup? group = null,
         string? propertyPath = null)
     {
+        var explicitBindingType = declaration.Type is not null;
+        var preserveLiteralDefault = declarationKind == SyntaxKind.ConstKeyword;
         if (pattern is ObjectBindingPatternSyntax objectPattern)
         {
             var keys = new ObjectDestructuringKey?[objectPattern.Elements.Count];
@@ -29470,6 +29644,10 @@ public sealed partial class Checker
                 {
                     var key = keys[index]!.Value;
                     propertyName = key.PropertyName;
+                    var hasDefault = element.Initializer is not null;
+                    var allowMissingBinding = hasDefault &&
+                        !explicitBindingType &&
+                        IsFreshObjectLiteralBindingType(type, declaration);
                     if (propertyName is not null)
                     {
                         CheckObjectDestructuringMemberAccessibility(
@@ -29477,14 +29655,25 @@ public sealed partial class Checker
                             propertyName,
                             element,
                             element.PropertyName?.Span ?? element.Name.Span);
-                        ReportMissingObjectDestructuringPropertyIfNeeded(type, key, key.ErrorSpan);
+                        if (!hasDefault || explicitBindingType || !IsFreshObjectLiteralBindingType(type, declaration))
+                        {
+                            ReportMissingObjectDestructuringPropertyIfNeeded(type, key, key.ErrorSpan);
+                        }
                     }
-                    elementType = ResolveObjectBindingElementTypeForKey(type, key, reportErrors: true);
+                    elementType = ResolveObjectBindingElementTypeForKey(
+                        type,
+                        key,
+                        reportErrors: true,
+                        allowMissing: allowMissingBinding);
                 }
 
                 if (element.Initializer is not null)
                 {
-                    elementType = RemoveUndefinedType(elementType);
+                    elementType = ApplyBindingDefaultType(
+                        elementType,
+                        element.Initializer,
+                        explicitBindingType,
+                        preserveLiteralDefault);
                 }
 
                 var isNestedPattern = element.Name is ObjectBindingPatternSyntax or ArrayBindingPatternSyntax;
@@ -29532,7 +29721,10 @@ public sealed partial class Checker
                 {
                     if (tupleOutOfBounds && tuple is not null)
                     {
-                        ReportDestructuringTupleIndexError(tuple, index, element.Name.Span);
+                        if (element.Initializer is null)
+                        {
+                            ReportDestructuringTupleIndexError(tuple, index, element.Name.Span);
+                        }
                     }
 
                     elementType = resolvedElementType;
@@ -29544,7 +29736,11 @@ public sealed partial class Checker
 
                 if (element.Initializer is not null)
                 {
-                    elementType = RemoveUndefinedType(elementType);
+                    elementType = ApplyBindingDefaultType(
+                        elementType,
+                        element.Initializer,
+                        explicitBindingType,
+                        preserveLiteralDefault);
                 }
 
                 var isNestedPattern = element.Name is ObjectBindingPatternSyntax or ArrayBindingPatternSyntax;
@@ -29651,6 +29847,95 @@ public sealed partial class Checker
             _ => new UnionType(remaining),
         };
     }
+
+    private static bool IsFreshObjectLiteralBindingType(
+        TsType rawType,
+        VariableDeclarationSyntax? declaration = null)
+    {
+        if (TypeRelations.Materialize(rawType) is ObjectType { OriginatesFromObjectLiteral: true } or ObjectType { IsFreshLiteral: true })
+        {
+            return true;
+        }
+
+        // Top-level binding-pattern symbols retain the widened anonymous projection of
+        // an object literal, which drops the ObjectLiteral flag. Recover the original
+        // syntactic literal only for an unannotated direct initializer; a variable that
+        // already holds a widened object remains a non-literal object type.
+        return declaration is { Type: null, Initializer: { } initializer } &&
+            UnwrapParentheses(initializer) is ObjectLiteralExpressionSyntax;
+    }
+
+    // Provenance: pinned typescript-go internal/checker/checker.go
+    // getBindingElementTypeFromParentType / widenTypeInferredFromInitializer. A binding
+    // element with a default combines its non-undefined projected type with the default
+    // initializer type unless the enclosing declaration has an explicit type annotation.
+    private TsType ApplyBindingDefaultType(
+        TsType rawElementType,
+        ExpressionSyntax initializer,
+        bool hasExplicitTypeAnnotation,
+        bool preserveLiteral)
+    {
+        var baseType = RemoveUndefinedType(rawElementType);
+        if (hasExplicitTypeAnnotation)
+        {
+            return baseType;
+        }
+
+        var materializedBase = TypeRelations.Materialize(baseType);
+        if (materializedBase is ErrorType || materializedBase.IsAny)
+        {
+            return materializedBase;
+        }
+
+        TsType defaultType;
+        _diagnosticSuppressionDepth++;
+        try
+        {
+            defaultType = CheckExpression(initializer);
+        }
+        finally
+        {
+            _diagnosticSuppressionDepth--;
+        }
+
+        if (!preserveLiteral)
+        {
+            var originalDefaultType = TypeRelations.Materialize(defaultType);
+            defaultType = WidenType(originalDefaultType);
+            if (originalDefaultType is ObjectType { OriginatesFromObjectLiteral: true } &&
+                TypeRelations.Materialize(defaultType) is ObjectType widenedObject)
+            {
+                defaultType = CloneObjectTypeWithLiteralOrigin(widenedObject);
+            }
+        }
+
+        if (materializedBase is PrimitiveType { IsNever: true })
+        {
+            return defaultType;
+        }
+
+        return new UnionType(new List<TsType> { baseType, defaultType });
+    }
+
+    private static ObjectType CloneObjectTypeWithLiteralOrigin(ObjectType source) =>
+        new(
+            source.Name,
+            propertyResolver: () => source.Properties,
+            typeArguments: source.TypeArguments,
+            indexValueType: source.IndexValueType,
+            constructSignatures: source.ConstructSignatures,
+            callSignatures: source.CallSignatures,
+            arrayElementType: source.ArrayElementType,
+            isArrayDerived: source.IsArrayDerived,
+            aliasDisplayName: source.AliasDisplayName,
+            indexSignatures: source.IndexSignatures)
+        {
+            IsFreshLiteral = source.IsFreshLiteral,
+            OriginatesFromObjectLiteral = true,
+            ContainsSpread = source.ContainsSpread,
+            IsMaterializedMappedType = source.IsMaterializedMappedType,
+            IsUnknownEmptyObject = source.IsUnknownEmptyObject,
+        };
 
     private static void CollectProgramBindingIdentifiers(NameSyntax name, List<(string Name, TextSpan Span)> names)
     {
@@ -29771,10 +30056,16 @@ public sealed partial class Checker
         return type;
     }
 
-    private TsType RecordAndResolveObjectBindingElementType(TsType rawType, string propertyName)
+    private TsType RecordAndResolveObjectBindingElementType(
+        TsType rawType,
+        string propertyName,
+        bool allowMissing = false)
     {
         RecordPrivatePropertyRead(rawType, propertyName);
-        return ResolveObjectBindingElementTypeCore(TypeRelations.Materialize(rawType), propertyName, missingAsUndefined: false);
+        return ResolveObjectBindingElementTypeCore(
+            TypeRelations.Materialize(rawType),
+            propertyName,
+            missingAsUndefined: allowMissing);
     }
 
     private void RecordPrivatePropertyRead(TsType rawType, string propertyName)

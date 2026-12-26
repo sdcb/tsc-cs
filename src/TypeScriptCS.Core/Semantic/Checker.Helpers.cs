@@ -7694,7 +7694,8 @@ public sealed partial class Checker
                 method.Parameters[0].Name,
                 explicitThisType,
                 methodScope,
-                methodFlow);
+                methodFlow,
+                hasExplicitTypeAnnotation: method.Parameters[0].Type is not null);
         }
 
         for (var parameterIndex = 0; parameterIndex < runtimeMethodParameters.Count; parameterIndex++)
@@ -7711,7 +7712,8 @@ public sealed partial class Checker
                 runtimeMethodParameters[parameterIndex].Name,
                 parameterType,
                 methodScope,
-                methodFlow);
+                methodFlow,
+                hasExplicitTypeAnnotation: runtimeMethodParameters[parameterIndex].Type is not null);
             if (runtimeMethodParameters[parameterIndex].Name is ObjectBindingPatternSyntax or ArrayBindingPatternSyntax)
             {
                 CheckBindingPatternExpressions(
@@ -7828,17 +7830,22 @@ public sealed partial class Checker
                 return explicitReturnType;
             }
 
-            if (!collectInferredReturns)
+            var finalizedReturnType = !collectInferredReturns
+                ? contextualReturnType ?? (isAsync ? WrapPromiseType(PrimitiveType.Any) : PrimitiveType.Any)
+                : FinalizeInferredReturnType(
+                    returnTypeCollector!,
+                    hasReachableEnd: bodyResult.Normals.Count > 0,
+                    contextualReturnType: contextualReturnType is null ? null : bodyReturnType,
+                    isAsync: isAsync,
+                    inferNeverForUnreachableEnd: true);
+            if (NoImplicitReturns &&
+                bodyResult.Normals.Count > 0 &&
+                !IsUnwrappedInferredReturnTypeUndefinedVoidOrAny(finalizedReturnType, isAsync))
             {
-                return contextualReturnType ?? (isAsync ? WrapPromiseType(PrimitiveType.Any) : PrimitiveType.Any);
+                Report(method.Name.Span, 7030, DiagnosticMessages.Format(7030));
             }
 
-            return FinalizeInferredReturnType(
-                returnTypeCollector!,
-                hasReachableEnd: bodyResult.Normals.Count > 0,
-                contextualReturnType: contextualReturnType is null ? null : bodyReturnType,
-                isAsync: isAsync,
-                inferNeverForUnreachableEnd: true);
+            return finalizedReturnType;
         }
         finally
         {
@@ -7877,12 +7884,20 @@ public sealed partial class Checker
         NameSyntax name,
         TsType type,
         Dictionary<string, ValueSymbol> scope,
-        FlowState flow)
+        FlowState flow,
+        bool hasExplicitTypeAnnotation = false)
     {
         var group = name is ObjectBindingPatternSyntax or ArrayBindingPatternSyntax
             ? CreateDestructuredBindingGroup(type)
             : null;
-        BindObjectLiteralMethodParameterPatternCore(name, type, scope, flow, group, propertyPath: null);
+        BindObjectLiteralMethodParameterPatternCore(
+            name,
+            type,
+            scope,
+            flow,
+            group,
+            propertyPath: null,
+            hasExplicitTypeAnnotation: hasExplicitTypeAnnotation);
     }
 
     private void BindObjectLiteralMethodParameterPatternCore(
@@ -7891,7 +7906,8 @@ public sealed partial class Checker
         Dictionary<string, ValueSymbol> scope,
         FlowState flow,
         DestructuredBindingGroup? group,
-        string? propertyPath)
+        string? propertyPath,
+        bool hasExplicitTypeAnnotation = false)
     {
         if (name is ObjectBindingPatternSyntax objectPattern)
         {
@@ -7927,6 +7943,10 @@ public sealed partial class Checker
                 {
                     var key = keys[index]!.Value;
                     propertyName = key.PropertyName;
+                    var hasDefault = element.Initializer is not null;
+                    var allowMissingBinding = hasDefault &&
+                        !hasExplicitTypeAnnotation &&
+                        IsFreshObjectLiteralBindingType(type);
                     if (propertyName is not null)
                     {
                         CheckObjectDestructuringMemberAccessibility(
@@ -7934,14 +7954,25 @@ public sealed partial class Checker
                             propertyName,
                             element,
                             element.PropertyName?.Span ?? element.Name.Span);
-                        ReportMissingObjectDestructuringPropertyIfNeeded(type, key, key.ErrorSpan);
+                        if (!hasDefault || hasExplicitTypeAnnotation || !IsFreshObjectLiteralBindingType(type))
+                        {
+                            ReportMissingObjectDestructuringPropertyIfNeeded(type, key, key.ErrorSpan);
+                        }
                     }
-                    elementType = ResolveObjectBindingElementTypeForKey(type, key, reportErrors: true);
+                    elementType = ResolveObjectBindingElementTypeForKey(
+                        type,
+                        key,
+                        reportErrors: true,
+                        allowMissing: allowMissingBinding);
                 }
 
                 if (element.Initializer is not null)
                 {
-                    elementType = RemoveUndefinedType(elementType);
+                    elementType = ApplyBindingDefaultType(
+                        elementType,
+                        element.Initializer,
+                        hasExplicitTypeAnnotation,
+                        preserveLiteral: false);
                 }
 
                 var isNestedPattern = element.Name is ObjectBindingPatternSyntax or ArrayBindingPatternSyntax;
@@ -7953,7 +7984,8 @@ public sealed partial class Checker
                     isNestedPattern || element.Initializer is not null ? null : group,
                     isNestedPattern || propertyName is null
                         ? null
-                        : AppendFlowPathProperty(propertyPath, propertyName));
+                        : AppendFlowPathProperty(propertyPath, propertyName),
+                    hasExplicitTypeAnnotation);
             }
 
             return;
@@ -7967,7 +7999,11 @@ public sealed partial class Checker
                 var elementType = ResolveArrayBindingElementType(type, index);
                 if (element.Initializer is not null)
                 {
-                    elementType = RemoveUndefinedType(elementType);
+                    elementType = ApplyBindingDefaultType(
+                        elementType,
+                        element.Initializer,
+                        hasExplicitTypeAnnotation,
+                        preserveLiteral: false);
                 }
 
                 var isNestedPattern = element.Name is ObjectBindingPatternSyntax or ArrayBindingPatternSyntax;
@@ -7977,7 +8013,8 @@ public sealed partial class Checker
                     scope,
                     flow,
                     isNestedPattern || element.Initializer is not null ? null : group,
-                    isNestedPattern ? null : AppendFlowPathProperty(propertyPath, index.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+                    isNestedPattern ? null : AppendFlowPathProperty(propertyPath, index.ToString(System.Globalization.CultureInfo.InvariantCulture)),
+                    hasExplicitTypeAnnotation);
             }
 
             return;
@@ -8581,11 +8618,12 @@ public sealed partial class Checker
     private TsType ResolveObjectBindingElementTypeForKey(
         TsType rawSource,
         ObjectDestructuringKey key,
-        bool reportErrors)
+        bool reportErrors,
+        bool allowMissing = false)
     {
         if (key.PropertyName is { } propertyName)
         {
-            return ResolveObjectBindingElementType(rawSource, propertyName);
+            return ResolveObjectBindingElementType(rawSource, propertyName, allowMissing);
         }
 
         return ResolveDynamicObjectBindingElementType(rawSource, key, reportErrors, out _);

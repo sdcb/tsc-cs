@@ -22,7 +22,8 @@ internal static class TestCompiler
         bool experimentalDecorators = false,
         bool exactOptionalPropertyTypes = false,
         bool? allowUnusedLabels = null,
-        bool? allowUnreachableCode = null)
+        bool? allowUnreachableCode = null,
+        bool? noImplicitReturns = null)
     {
         var result = CompileSingleFile(
             source,
@@ -33,7 +34,8 @@ internal static class TestCompiler
             experimentalDecorators,
             exactOptionalPropertyTypes,
             allowUnusedLabels,
-            allowUnreachableCode);
+            allowUnreachableCode,
+            noImplicitReturns);
         var diagnostics = sortByFile
             ? result.Diagnostics
                 .OrderBy(static diagnostic => diagnostic.FilePath, StringComparer.Ordinal)
@@ -55,7 +57,8 @@ internal static class TestCompiler
         bool experimentalDecorators = false,
         bool exactOptionalPropertyTypes = false,
         bool? allowUnusedLabels = null,
-        bool? allowUnreachableCode = null)
+        bool? allowUnreachableCode = null,
+        bool? noImplicitReturns = null)
     {
         var result = CompileSingleFile(
             source,
@@ -66,7 +69,8 @@ internal static class TestCompiler
             experimentalDecorators,
             exactOptionalPropertyTypes,
             allowUnusedLabels,
-            allowUnreachableCode);
+            allowUnreachableCode,
+            noImplicitReturns);
         var diagnostics = sortByFile
             ? result.Diagnostics
                 .OrderBy(static diagnostic => diagnostic.FilePath, StringComparer.Ordinal)
@@ -113,7 +117,8 @@ internal static class TestCompiler
         bool experimentalDecorators = false,
         bool exactOptionalPropertyTypes = false,
         bool? allowUnusedLabels = null,
-        bool? allowUnreachableCode = null)
+        bool? allowUnreachableCode = null,
+        bool? noImplicitReturns = null)
     {
         var compilerOptions = new Dictionary<string, object?>
         {
@@ -154,6 +159,11 @@ internal static class TestCompiler
         if (allowUnreachableCode.HasValue)
         {
             compilerOptions["allowUnreachableCode"] = allowUnreachableCode.Value;
+        }
+
+        if (noImplicitReturns.HasValue)
+        {
+            compilerOptions["noImplicitReturns"] = noImplicitReturns.Value;
         }
 
         var config = JsonSerializer.Serialize(new Dictionary<string, object?>
