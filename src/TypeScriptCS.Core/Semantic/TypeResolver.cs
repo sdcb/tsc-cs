@@ -6344,13 +6344,14 @@ public sealed class TypeResolver
         {
             var environment = CreateEnvironment(declaration.TypeParameters, suppliedArguments);
             IReadOnlyList<TsProperty>? interfaceThisProperties = null;
-            var interfaceThisConstraint = new ObjectType(
-                declaration.Name.Value,
-                () => interfaceThisProperties ?? [],
-                environment);
             var memberEnvironment = environment;
-            if (!memberEnvironment.ContainsKey("this"))
+            if (!memberEnvironment.ContainsKey("this") &&
+                declaration.Source.Slice(declaration.Span).IndexOf("this"u8) >= 0)
             {
+                var interfaceThisConstraint = new ObjectType(
+                    declaration.Name.Value,
+                    () => interfaceThisProperties ?? [],
+                    environment);
                 var memberEnvironmentBuilder = ImmutableDictionary.CreateBuilder<string, TsType>();
                 foreach (var pair in environment)
                 {

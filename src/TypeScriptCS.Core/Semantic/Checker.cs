@@ -982,6 +982,14 @@ public sealed partial class Checker
         HashSet<string>? shadowedNames,
         bool topLevel)
     {
+        if (statement is not (ExpressionStatementSyntax or BlockSyntax or IfStatementSyntax or
+            WhileStatementSyntax or DoStatementSyntax or ForStatementSyntax or ForInStatementSyntax or
+            ForOfStatementSyntax or TryStatementSyntax or SwitchStatementSyntax or LabeledStatementSyntax or
+            WithStatementSyntax))
+        {
+            return;
+        }
+
         var pending = new Stack<(StatementSyntax Statement, HashSet<string>? ShadowedNames, bool TopLevel)>();
         pending.Push((statement, shadowedNames, topLevel));
         while (pending.Count > 0)
@@ -1952,7 +1960,7 @@ public sealed partial class Checker
             var initializerAssignable = true;
             if (declaredType is not null && initializerType is not null && !dependsOnProvisionalReturn)
             {
-                if (!hadContextualError)
+                if (!hadContextualError && !contextualAssignableCertificate)
                 {
                     hadContextualError = ReportFreshObjectLiteralExcessProperties(
                         initializerType,
@@ -2006,6 +2014,12 @@ public sealed partial class Checker
                 }
                 else if (initializerType.IsAny || !initializerAssignable)
                 {
+                    flowType = declaredType;
+                }
+                else if (contextualAssignableCertificate || ReferenceEquals(initializerType, declaredType))
+                {
+                    // Certified contextual literals and same-reference initializers already
+                    // proved assignability; avoid repeating relation/widening work.
                     flowType = declaredType;
                 }
                 else

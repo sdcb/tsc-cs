@@ -1265,10 +1265,28 @@ public sealed partial class Compiler
         IReadOnlyList<StatementSyntax> statements,
         int threshold = 128)
     {
+        var hasStructuredRoot = false;
+        for (var index = 0; index < statements.Count; index++)
+        {
+            if (IsNestedStatementContainer(statements[index]))
+            {
+                hasStructuredRoot = true;
+                break;
+            }
+        }
+
+        if (!hasStructuredRoot)
+        {
+            return false;
+        }
+
         var pending = new Stack<(StatementSyntax Statement, int Depth)>();
         for (var index = statements.Count - 1; index >= 0; index--)
         {
-            pending.Push((statements[index], 1));
+            if (IsNestedStatementContainer(statements[index]))
+            {
+                pending.Push((statements[index], 1));
+            }
         }
 
         while (pending.Count > 0)
@@ -1356,6 +1374,11 @@ public sealed partial class Compiler
         }
 
         return false;
+
+        static bool IsNestedStatementContainer(StatementSyntax statement) =>
+            statement is BlockSyntax or IfStatementSyntax or WhileStatementSyntax or DoStatementSyntax or
+                ForStatementSyntax or ForInStatementSyntax or ForOfStatementSyntax or WithStatementSyntax or
+                LabeledStatementSyntax or TryStatementSyntax or SwitchStatementSyntax or ModuleDeclarationSyntax;
     }
 
     /// <summary>
@@ -1425,13 +1448,14 @@ public sealed partial class Compiler
         }
 
         var eligibleModules = new List<SourceModule>(graph.Modules.Count);
+        var declaredTypes = new HashSet<string>(StringComparer.Ordinal);
         foreach (var module in graph.Modules)
         {
             if (module.Edges.Count != 0 ||
                 module.Imports.Count != 0 ||
                 module.Diagnostics.Count != 0 ||
                 incomingPaths.Contains(module.FilePath) ||
-                !IsParallelEligibleIsolatedModule(module.Syntax))
+                !IsParallelEligibleIsolatedModule(module.Syntax, declaredTypes))
             {
                 continue;
             }
@@ -1499,14 +1523,14 @@ public sealed partial class Compiler
         return results;
     }
 
-    private static bool IsParallelEligibleIsolatedModule(SourceFileSyntax syntax)
+    private static bool IsParallelEligibleIsolatedModule(SourceFileSyntax syntax, HashSet<string> declaredTypes)
     {
+        declaredTypes.Clear();
         if (!syntax.IsExternalModule)
         {
             return false;
         }
 
-        var declaredTypes = new HashSet<string>(StringComparer.Ordinal);
         foreach (var statement in syntax.Statements)
         {
             if (statement.HasDecorators)

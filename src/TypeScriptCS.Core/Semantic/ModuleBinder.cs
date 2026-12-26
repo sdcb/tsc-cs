@@ -443,25 +443,7 @@ public sealed partial class Checker
 
             // Primitive apparent types are shared ObjectTypes with lazy member caches. Warm
             // each member once while single-threaded so isolated modules only perform reads.
-            var warmPropertyNames = new[]
-            {
-                "length", "toString", "valueOf", "charAt", "charCodeAt", "concat",
-                "indexOf", "lastIndexOf", "localeCompare", "slice", "substring", "substr",
-                "toUpperCase", "toLowerCase", "toLocaleUpperCase", "toLocaleLowerCase", "trim",
-                "trimStart", "trimEnd", "repeat", "startsWith", "endsWith", "includes", "replace",
-                "split", "at", "toFixed", "toExponential", "toPrecision", "toLocaleString",
-                "description",
-            };
-            var dummy = new ObjectType("__parallel_warmup_value__", static () => []);
-            var targets = new ObjectType[warmPropertyNames.Length];
-            for (var i = 0; i < warmPropertyNames.Length; i++)
-            {
-                var name = warmPropertyNames[i];
-                targets[i] = new ObjectType(
-                    "__parallel_warmup_target__",
-                    () => [new TsProperty(name, dummy, IsOptional: true, IsReadonly: false)]);
-            }
-
+            var functionTarget = new ObjectType("Function", propertyResolver: static () => []);
             foreach (var primitive in new[]
                      {
                          PrimitiveType.String,
@@ -471,14 +453,16 @@ public sealed partial class Checker
                          PrimitiveType.Symbol,
                      })
             {
-                // A target named Function forces relation probing to materialize the
-                // apparent object's call and construct signature caches as well.
-                _ = TypeRelations.IsAssignableTo(
-                    primitive,
-                    new ObjectType("Function", propertyResolver: static () => []));
-                foreach (var target in targets)
+                // Keep one relation probe to warm relation/apparent-type caches, then
+                // materialize the primitive apparent caches directly instead of running
+                // dozens of deliberately failing property relations.
+                _ = TypeRelations.IsAssignableTo(primitive, functionTarget);
+                if (TypeRelations.TryGetPrimitiveApparentType(primitive, out var apparentType))
                 {
-                    _ = TypeRelations.IsAssignableTo(primitive, target);
+                    _ = apparentType.Properties;
+                    _ = apparentType.IndexSignatures;
+                    _ = apparentType.CallSignatures;
+                    _ = apparentType.ConstructSignatures;
                 }
             }
         }

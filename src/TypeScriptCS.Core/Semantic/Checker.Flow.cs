@@ -1785,7 +1785,11 @@ public sealed partial class Checker
         ActivateFlowChecker();
         state.Owner ??= this;
         _flowMutationEpoch++;
-        state.UnionFilteredPaths.RemoveWhere(path => ReferenceEquals(path.Root, symbol));
+        if (state.UnionFilteredPaths.Count != 0)
+        {
+            state.UnionFilteredPaths.RemoveWhere(path => ReferenceEquals(path.Root, symbol));
+        }
+
         if (type is AnyTargetAssignmentValue anyTargetAssignment)
         {
             // Evolving-any bindings adopt the assigned type; explicit any targets and
