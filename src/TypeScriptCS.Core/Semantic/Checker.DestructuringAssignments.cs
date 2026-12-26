@@ -21,7 +21,8 @@ public sealed partial class Checker
         ExpressionSyntax? sourceExpression,
         TextSpan? errorSpanOverride = null,
         int referenceErrorCode = 2364,
-        int optionalReferenceErrorCode = 2779)
+        int optionalReferenceErrorCode = 2779,
+        int patternDepth = 0)
     {
         while (pattern is ParenthesizedExpressionSyntax parenthesized)
         {
@@ -37,7 +38,8 @@ public sealed partial class Checker
                 sourceExpression,
                 errorSpanOverride,
                 referenceErrorCode,
-                optionalReferenceErrorCode);
+                optionalReferenceErrorCode,
+                patternDepth);
             return;
         }
 
@@ -50,17 +52,18 @@ public sealed partial class Checker
                 sourceExpression,
                 errorSpanOverride,
                 referenceErrorCode,
-                optionalReferenceErrorCode);
+                optionalReferenceErrorCode,
+                patternDepth);
             return;
         }
 
         switch (pattern)
         {
             case ArrayLiteralExpressionSyntax arrayPattern:
-                CheckArrayDestructuringAssignment(arrayPattern, sourceType, sourceExpression);
+                CheckArrayDestructuringAssignment(arrayPattern, sourceType, sourceExpression, patternDepth + 1);
                 break;
             case ObjectLiteralExpressionSyntax objectPattern:
-                CheckObjectDestructuringAssignment(objectPattern, sourceType, sourceExpression);
+                CheckObjectDestructuringAssignment(objectPattern, sourceType, sourceExpression, patternDepth + 1);
                 break;
             case IdentifierExpressionSyntax identifier:
                 BindDestructuringAssignmentIdentifier(
@@ -97,7 +100,8 @@ public sealed partial class Checker
         ExpressionSyntax? sourceExpression,
         TextSpan? errorSpanOverride,
         int referenceErrorCode,
-        int optionalReferenceErrorCode)
+        int optionalReferenceErrorCode,
+        int patternDepth)
     {
         var defaultValueType = CheckExpression(right);
         CheckDestructuringAssignmentPattern(
@@ -106,7 +110,8 @@ public sealed partial class Checker
             right,
             errorSpanOverride,
             referenceErrorCode,
-            optionalReferenceErrorCode);
+            optionalReferenceErrorCode,
+            patternDepth);
         var sourceBranchType = RemoveUndefinedFromDestructuringType(sourceType);
         if (!sourceBranchType.IsNever)
         {
@@ -116,14 +121,85 @@ public sealed partial class Checker
                 sourceExpression,
                 errorSpanOverride,
                 referenceErrorCode,
-                optionalReferenceErrorCode);
+                optionalReferenceErrorCode,
+                patternDepth);
+        }
+
+        if (patternDepth == 1 &&
+            TypeRelations.Materialize(defaultValueType) is not ErrorType &&
+            TypeRelations.Materialize(sourceType) is not ErrorType)
+        {
+            // Provenance: pinned typescript-go internal/checker/flow.go
+            // getTypeWithDefault returns getUnionType([getNonUndefinedType(t), defaultType]).
+            // Flat destructuring defaults commit that combined assignment flow after the
+            // independent per-branch diagnostics, instead of letting the source branch overwrite it.
+            var combinedType = sourceBranchType.IsNever
+                ? defaultValueType
+                : CombineDestructuringTypes(sourceBranchType, defaultValueType);
+            CommitDestructuringDefaultFlowType(left, combinedType);
+        }
+    }
+
+    private void CommitDestructuringDefaultFlowType(ExpressionSyntax target, TsType combinedType)
+    {
+        while (target is ParenthesizedExpressionSyntax parenthesized)
+        {
+            target = parenthesized.Expression;
+        }
+
+        if (target is IdentifierExpressionSyntax identifier)
+        {
+            if (!TryLookupValueIncludingGlobals(identifier.Value, out var symbol) ||
+                symbol.DeclarationKind == SyntaxKind.ConstKeyword)
+            {
+                return;
+            }
+
+            if (!symbol.IsTypeResolved)
+            {
+                ResolveValueSymbolType(symbol, topLevel: false);
+            }
+
+            var checkedType = WidenForAssignment(combinedType, symbol.Type);
+            var isAssignable = TypeRelations.IsAssignableTo(checkedType, symbol.Type);
+            _flow.Assigned[symbol] = true;
+            SetFlowType(_flow, symbol, isAssignable ? checkedType : symbol.Type);
+            ClearFlowPathsForSymbol(_flow, symbol);
+            return;
+        }
+
+        if (target is not (PropertyAccessExpressionSyntax or ElementAccessExpressionSyntax))
+        {
+            return;
+        }
+
+        var resolved = ResolveAssignmentTarget(target);
+        if (resolved.Type is null || resolved.Type is ErrorType || resolved.IsReadonlyProperty)
+        {
+            return;
+        }
+
+        var checkedTargetType = WidenForAssignment(combinedType, resolved.Type);
+        var targetAssignable = TypeRelations.IsAssignableTo(checkedTargetType, resolved.Type);
+        var flowType = targetAssignable ? checkedTargetType : resolved.Type;
+        if (resolved.Symbol is { } targetSymbol)
+        {
+            _flow.Assigned[targetSymbol] = true;
+            SetFlowType(_flow, targetSymbol, flowType);
+            ClearFlowPathsForSymbol(_flow, targetSymbol);
+        }
+        else if (resolved.Path is { Root: not null } path)
+        {
+            ClearFlowPathAndDescendants(_flow, path, includeSelf: false);
+            _flow.Paths[path] = flowType;
         }
     }
 
     private void CheckArrayDestructuringAssignment(
         ArrayLiteralExpressionSyntax pattern,
         TsType sourceType,
-        ExpressionSyntax? sourceExpression)
+        ExpressionSyntax? sourceExpression,
+        int patternDepth)
     {
         var materializedSource = TypeRelations.Materialize(sourceType);
         var isIterable = TryResolveDestructuringElementType(
@@ -191,7 +267,11 @@ public sealed partial class Checker
                         out _)
                     ? resolvedRestType
                     : PrimitiveType.Any;
-                CheckDestructuringAssignmentPattern(spread.Expression, restType, sourceExpression);
+                CheckDestructuringAssignmentPattern(
+                    spread.Expression,
+                    restType,
+                    sourceExpression,
+                    patternDepth: patternDepth);
                 continue;
             }
 
@@ -227,14 +307,19 @@ public sealed partial class Checker
                 elementType = PrimitiveType.Any;
             }
 
-            CheckDestructuringAssignmentPattern(element, elementType, sourceExpression);
+            CheckDestructuringAssignmentPattern(
+                element,
+                elementType,
+                sourceExpression,
+                patternDepth: patternDepth);
         }
     }
 
     private void CheckObjectDestructuringAssignment(
         ObjectLiteralExpressionSyntax pattern,
         TsType sourceType,
-        ExpressionSyntax? sourceExpression)
+        ExpressionSyntax? sourceExpression,
+        int patternDepth)
     {
         var materializedSource = TypeRelations.Materialize(sourceType);
         if (pattern.Properties.Count == 0)
@@ -269,7 +354,8 @@ public sealed partial class Checker
                     CheckDestructuringAssignmentPattern(
                         assignment.Initializer,
                         propertyType,
-                        sourceExpression);
+                        sourceExpression,
+                        patternDepth: patternDepth);
                     break;
                 case ShorthandPropertyAssignmentSyntax shorthand:
                     var shorthandKey = ResolveObjectDestructuringKey(shorthand.Name);
@@ -322,7 +408,8 @@ public sealed partial class Checker
                         sourceExpression,
                         errorSpanOverride: spread.Expression.Span,
                         referenceErrorCode: 2701,
-                        optionalReferenceErrorCode: 2778);
+                        optionalReferenceErrorCode: 2778,
+                        patternDepth: patternDepth);
                     break;
                 case MethodDeclarationSyntax method:
                     // Provenance: pinned typescript-go internal/checker/checker.go

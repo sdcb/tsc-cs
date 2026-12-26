@@ -402,4 +402,64 @@ public sealed class CheckerDeltaRegressionTests
             const ok: 1 | undefined = x;
             """));
     }
+
+    [Fact]
+    public void DestructuringAssignmentDefaultsKeepCombinedFlowType()
+    {
+        var objectDefault = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions("""
+            let current: 1 | 2;
+            declare const observed: { value?: 1 };
+            ({ value: current = 2 } = observed);
+            const narrowed: 1 = current;
+            """));
+        Assert.Equal((4, 7, 2322), (objectDefault.Line, objectDefault.Column, objectDefault.Code));
+        Assert.Equal(
+            "Type '1 | 2' is not assignable to type '1'.\n  Type '2' is not assignable to type '1'.",
+            objectDefault.Message);
+
+        var arrayDefault = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions("""
+            let current: 1 | 2;
+            declare const observed: [1?];
+            [current = 2] = observed;
+            const narrowed: 1 = current;
+            """));
+        Assert.Equal((4, 7, 2322), (arrayDefault.Line, arrayDefault.Column, arrayDefault.Code));
+
+        var propertyTarget = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions("""
+            declare const holder: { slot: 1 | 2 };
+            declare const observed: { slot: 1 };
+            ({ slot: holder.slot = 2 } = observed);
+            const narrowed: 1 = holder.slot;
+            """));
+        Assert.Equal((4, 7, 2322), (propertyTarget.Line, propertyTarget.Column, propertyTarget.Code));
+        Assert.Contains("Type '1 | 2' is not assignable to type '1'.", propertyTarget.Message);
+
+        var fallbackMethod = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions("""
+            let payload: number | string;
+            declare const observed: { payload?: number };
+            ({ payload: payload = "fallback" } = observed);
+            payload.toFixed(1);
+            """));
+        Assert.Equal((4, 9, 2339), (fallbackMethod.Line, fallbackMethod.Column, fallbackMethod.Code));
+        Assert.Contains("Property 'toFixed' does not exist on type 'string | number'.", fallbackMethod.Message);
+
+        Assert.Empty(TestCompiler.CompileDiagnosticsWithPositions("""
+            let current: 1 | 2 | 3;
+            declare const observed: { value?: 1 };
+            ({ value: current = 2 } = observed);
+            const narrowed: 1 | 2 = current;
+            ({ value: current = 3 } = observed);
+            const stillUnion: 1 | 2 | 3 = current;
+            """));
+
+        Assert.Empty(TestCompiler.CompileDiagnosticsWithPositions("""
+            let current: 1 | 2;
+            declare const same: { value?: 1 };
+            ({ value: current = 1 } = same);
+            const narrowed: 1 = current;
+            declare const sourceUndefined: { value: undefined };
+            ({ value: current = 2 } = sourceUndefined);
+            const fallbackOnly: 2 = current;
+            """));
+    }
 }
