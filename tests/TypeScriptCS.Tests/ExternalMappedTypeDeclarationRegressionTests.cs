@@ -98,6 +98,23 @@ public sealed class ExternalMappedTypeDeclarationRegressionTests
             EmitIndex("export declare const box: { [K in \"b\" | \"a\"]: number };"));
     }
 
+    [Fact]
+    public void PreservesExternalGenericSignatureTypeParameterScope()
+    {
+        Assert.Equal(
+            "export declare const out: <T>(x: T) => T;\n",
+            EmitIndex("export declare const box: <T>(x: T) => T;"));
+
+        Assert.Equal(
+            "export declare const out: abstract new <T>(x: T) => T;\n",
+            EmitIndex("export declare const box: abstract new <T>(x: T) => T;"));
+
+        Assert.Equal(
+            "export declare const out: <T extends import(\"./dep\").A = import(\"./dep\").A>(x: T) => T;\n",
+            EmitIndex(
+                "export interface A { x?: number }\nexport declare const box: <T extends A = A>(x: T) => T;"));
+    }
+
     private static string EmitIndex(string depSource)
     {
         var directory = Path.Combine(

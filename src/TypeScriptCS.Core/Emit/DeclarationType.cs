@@ -49,7 +49,8 @@ internal sealed record FunctionDeclaredType(
     DeclaredType ReturnType,
     bool IsConstructor = false,
     bool IsAbstract = false,
-    IReadOnlyList<DeclaredType?>? ParameterTypes = null) : DeclaredType;
+    IReadOnlyList<DeclaredType?>? ParameterTypes = null,
+    IReadOnlyDictionary<string, string>? TypeParameterRenames = null) : DeclaredType;
 
 internal sealed record OverloadedFunctionDeclaredType(
     IReadOnlyList<FunctionDeclaredType> Signatures) : DeclaredType;
@@ -425,7 +426,10 @@ internal sealed class DeclaredTypePrinter(
                     writer.Write("new ");
                 }
 
-                var functionContext = typePrinter.PrintTypeParameters(function.TypeParameters, context);
+                var typeParameterContext = function.TypeParameterRenames is { Count: > 0 }
+                    ? (context ?? new TypePrintContext()).WithRenames(function.TypeParameterRenames)
+                    : context;
+                var functionContext = typePrinter.PrintTypeParameters(function.TypeParameters, typeParameterContext);
                 writer.Write('(');
                 for (var i = 0; i < function.Parameters.Count; i++)
                 {

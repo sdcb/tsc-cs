@@ -128,21 +128,55 @@ public sealed partial class DeclarationEmitter
             case TypeReferenceSyntax reference:
                 return ConvertExternalTypeReference(reference, owner);
             case FunctionTypeSyntax function:
+                var functionSubstitutions = substitutions is null
+                    ? new Dictionary<string, DeclaredType>(StringComparer.Ordinal)
+                    : new Dictionary<string, DeclaredType>(substitutions, StringComparer.Ordinal);
+                var reservedNames = new HashSet<string>(functionSubstitutions.Keys, StringComparer.Ordinal);
+                foreach (var typeParameter in function.TypeParameters)
+                {
+                    var name = typeParameter.Name.Value;
+                    functionSubstitutions[name] = new NamedDeclaredType(name);
+                    reservedNames.Add(name);
+                }
+
+                var typeParameterRenames = new Dictionary<string, string>(StringComparer.Ordinal);
+                foreach (var typeParameter in function.TypeParameters)
+                {
+                    foreach (var constraintOrDefault in new[] { typeParameter.Constraint, typeParameter.Default })
+                    {
+                        if (constraintOrDefault is null)
+                        {
+                            continue;
+                        }
+
+                        var nestedRenames = new Dictionary<string, string>(StringComparer.Ordinal);
+                        CollectExternalSyntaxRenames(constraintOrDefault, owner, nestedRenames);
+                        foreach (var pair in nestedRenames)
+                        {
+                            if (!reservedNames.Contains(pair.Key))
+                            {
+                                typeParameterRenames[pair.Key] = pair.Value;
+                            }
+                        }
+                    }
+                }
+
                 var convertedParameterTypes = function.Parameters
                     .Select(parameter => parameter.Type is null
                         ? null
                         : parameter.Type)
-                    .Select(type => type is null ? null : (DeclaredType?)ConvertExternalDeclarationType(type, owner, substitutions))
+                    .Select(type => type is null ? null : (DeclaredType?)ConvertExternalDeclarationType(type, owner, functionSubstitutions))
                     .ToArray();
                 return new FunctionDeclaredType(
                     function.TypeParameters,
                     function.Parameters,
                     function.ReturnType is null
                         ? new KeywordDeclaredType("void")
-                        : ConvertExternalDeclarationType(function.ReturnType, owner, substitutions),
+                        : ConvertExternalDeclarationType(function.ReturnType, owner, functionSubstitutions),
                     function.IsConstructor,
                     function.IsAbstract,
-                    convertedParameterTypes);
+                    convertedParameterTypes,
+                    typeParameterRenames.Count == 0 ? null : typeParameterRenames);
             case ArrayTypeSyntax array:
                 return new ArrayDeclaredType(
                     ConvertExternalDeclarationType(array.ElementType, owner, substitutions),

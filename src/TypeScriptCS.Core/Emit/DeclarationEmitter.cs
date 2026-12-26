@@ -817,7 +817,11 @@ public sealed partial class DeclarationEmitter
     private HashSet<StatementSyntax> _queuedStatements => _queuedStatementsStorage ??= [];
 
     private static bool IsSideEffectImport(ImportDeclarationSyntax import) =>
-        import.DefaultImport is null && import.NamespaceImport is null && import.NamedImports.Count == 0;
+        !import.IsTypeOnly &&
+        !import.HasNamedImportsClause &&
+        import.DefaultImport is null &&
+        import.NamespaceImport is null &&
+        import.NamedImports.Count == 0;
 
     private bool HasUsedImportBinding(ImportDeclarationSyntax import)
     {
@@ -3267,6 +3271,18 @@ public sealed partial class DeclarationEmitter
                     used.Add(importEquals.Name.Value);
                     break;
             }
+        }
+
+        var scanner = new Scanner(_sourceFile.Source, new DiagnosticBag());
+        scanner.NextToken();
+        while (scanner.Token.Kind != SyntaxKind.EndOfFileToken)
+        {
+            if (scanner.Token.Kind == SyntaxKind.Identifier)
+            {
+                used.Add(_sourceFile.Source.ToString(scanner.Token.Span));
+            }
+
+            scanner.NextToken();
         }
 
         if (!used.Contains("_default"))
