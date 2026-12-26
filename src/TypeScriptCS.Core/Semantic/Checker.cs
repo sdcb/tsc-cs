@@ -29387,11 +29387,11 @@ public sealed partial class Checker
 
                 var propertyType = element.Name is ObjectBindingPatternSyntax or ArrayBindingPatternSyntax
                     ? GetBindingPatternContextualType(element.Name, depth + 1) ?? PrimitiveType.Any
-                    : PrimitiveType.Any;
+                    : TryGetLiteralPatternDefaultType(element.Initializer) ?? PrimitiveType.Any;
                 var property = new TsProperty(
                     propertyName,
                     propertyType,
-                    IsOptional: false,
+                    IsOptional: element.Initializer is not null,
                     IsReadonly: false);
                 var existingIndex = properties.FindIndex(candidate =>
                     string.Equals(candidate.Name, propertyName, StringComparison.Ordinal));
@@ -29484,6 +29484,23 @@ public sealed partial class Checker
             optionalElements: hasOptional ? optionalElements : null,
             declaredElementTypes: declaredElementTypes,
             restElements: hasRestElement ? restElements : null);
+    }
+
+    private TsType? TryGetLiteralPatternDefaultType(ExpressionSyntax? expression)
+    {
+        if (expression is null)
+        {
+            return null;
+        }
+
+        var unwrapped = UnwrapParentheses(expression);
+        if (unwrapped is not LiteralExpressionSyntax)
+        {
+            return null;
+        }
+
+        var type = TypeRelations.Materialize(CheckExpression(unwrapped));
+        return type is LiteralType ? type : null;
     }
 
     private TsType ResolveObjectBindingElementType(

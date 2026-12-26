@@ -56,4 +56,25 @@ public sealed class BindingPatternGenericContextRegressionTests
 
         Assert.Empty(TestCompiler.CompileDiagnostics(source));
     }
+
+    [Fact]
+    public void ObjectBindingDefaultPreservesLiteralContextWithoutHidingExcessProperties()
+    {
+        const string source = """
+            const { x = 1 } = { x: 2 };
+            const good: 1 | 2 = x;
+            const bad: 2 = x;
+            const { text = 1 } = { text: "x" };
+            const { c = 1 } = { c: 2, d: 3 };
+            """;
+
+        var diagnostics = TestCompiler.CompileDiagnosticsWithPositions(source);
+
+        Assert.Equal(
+            [
+                (3, 7, 2322, "Type '1 | 2' is not assignable to type '2'.\n  Type '1' is not assignable to type '2'."),
+                (5, 27, 2353, "Object literal may only specify known properties, and 'd' does not exist in type '{ c?: 1 | undefined; }'."),
+            ],
+            diagnostics);
+    }
 }
