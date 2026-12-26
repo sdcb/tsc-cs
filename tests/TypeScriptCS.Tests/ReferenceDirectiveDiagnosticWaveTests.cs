@@ -213,6 +213,33 @@ public sealed class ReferenceDirectiveDiagnosticWaveTests
                 .Select(static diagnostic => diagnostic.Code).ToArray());
     }
 
+    [Fact]
+    public void ReferenceDirectivesOutsideLeadingTriviaAreIgnored()
+    {
+        Assert.Empty(CompileMain("const value: number = 1;\n/// <reference path=\"missing.ts\" />\nvoid value;\n"));
+        Assert.Empty(CompileMain("const text = `\n/// <reference path=\"missing.ts\" />\n`;\nvoid text;\n"));
+        Assert.Empty(CompileMain("/*\n/// <reference path=\"missing.ts\" />\n*/\nconst value: number = 1;\nvoid value;\n"));
+        Assert.Empty(CompileMain("const value: number = 1;\n/// <reference lib=\"bogus\" />\nvoid value;\n"));
+        Assert.Empty(CompileMain("const text = `\n/// <reference lib=\"bogus\" />\n`;\nvoid text;\n"));
+        Assert.Empty(CompileMain("/*\n/// <reference lib=\"bogus\" />\n*/\nconst value: number = 1;\nvoid value;\n"));
+    }
+
+    [Fact]
+    public void ReferenceDirectivesInLeadingTriviaAfterCommentsAndBomStillApply()
+    {
+        var afterBlock = CompileMain(
+            "/* license */\n/// <reference path=\"missing.ts\" />\nexport const value = 1;\n");
+        Assert.Equal([6053], afterBlock.Select(static diagnostic => diagnostic.Code).ToArray());
+
+        var afterShebang = CompileMain(
+            "#!/usr/bin/env node\n/// <reference lib=\"bogus\" />\nexport const value = 1;\n");
+        Assert.Equal([2726], afterShebang.Select(static diagnostic => diagnostic.Code).ToArray());
+
+        var afterBom = CompileMain(
+            "\uFEFF/// <reference path=\"missing.ts\" />\nexport const value = 1;\n");
+        Assert.Equal([6053], afterBom.Select(static diagnostic => diagnostic.Code).ToArray());
+    }
+
     private static Diagnostic[] CompileMain(string mainText)
     {
         using var project = TemporaryProject.Create(

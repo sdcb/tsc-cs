@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using System.Text;
@@ -18,12 +19,12 @@ internal sealed class ModuleGraph
         [".ts", ".tsx", ".d.ts", ".js", ".jsx", ".cts", ".d.cts", ".cjs", ".mts", ".d.mts", ".mjs"];
 
     private static readonly Regex ReferencePathPattern = new(
-        "^\\s*///\\s*<reference\\s+path\\s*=\\s*(['\"])(?<path>[^'\"]+)\\1\\s*/>",
-        RegexOptions.CultureInvariant | RegexOptions.Multiline);
+        "^///\\s*<reference\\s+path\\s*=\\s*(['\"])(?<path>[^'\"]+)\\1\\s*/>",
+        RegexOptions.CultureInvariant);
 
     private static readonly Regex ReferenceLibPattern = new(
-        "^\\s*///\\s*<reference\\s+lib\\s*=\\s*(['\"])(?<lib>[^'\"]+)\\1[^>]*/>",
-        RegexOptions.CultureInvariant | RegexOptions.Multiline);
+        "^///\\s*<reference\\s+lib\\s*=\\s*(['\"])(?<lib>[^'\"]+)\\1[^>]*/>",
+        RegexOptions.CultureInvariant);
 
     // Build scans each module's directives once; cache the per-module reference-lib matches so
     // GetReferencedLibraries can reuse them without decoding and rescanning every source file.
@@ -207,8 +208,7 @@ internal sealed class ModuleGraph
         var filePath = module.FilePath;
         var source = module.Source;
         var syntax = module.Syntax;
-        var directiveText = GetReferenceDirectiveText(source, out var hasPath, out var hasLib);
-        if (!noResolve && directiveText is not null && hasPath)
+        if (!noResolve)
         {
             foreach (var directive in EnumerateReferencePathDirectiveSpans(source))
             {
@@ -267,9 +267,7 @@ internal sealed class ModuleGraph
 
         ReferencedLibraries.AddOrUpdate(
             module,
-            directiveText is not null && hasLib
-                ? ExtractReferencedLibraries(directiveText, source)
-                : Array.Empty<LibraryReferenceDirective>());
+            ExtractReferencedLibraries(source));
 
         var mayContainImportReferences = source.Bytes.IndexOf("import"u8) >= 0;
         // Provenance: pinned typescript-go internal/parser/references.go and
@@ -854,16 +852,16 @@ internal sealed class ModuleGraph
 
     internal static IEnumerable<ReferencePathDirective> EnumerateReferencePathDirectiveSpans(SourceText source)
     {
-        var directiveText = GetReferenceDirectiveText(source, out var hasPath, out _);
-        if (directiveText is null || !hasPath)
+        foreach (var comment in GetLeadingReferenceComments(source))
         {
-            yield break;
-        }
+            var match = ReferencePathPattern.Match(comment.Text);
+            if (!match.Success)
+            {
+                continue;
+            }
 
-        foreach (Match match in ReferencePathPattern.Matches(directiveText))
-        {
             var pathGroup = match.Groups["path"];
-            var utf16Start = pathGroup.Index;
+            var utf16Start = comment.Utf16Start + pathGroup.Index;
             var utf16End = utf16Start + pathGroup.Length;
             var start = source.Utf16OffsetToUtf8Offset(utf16Start);
             var end = source.Utf16OffsetToUtf8Offset(utf16End);
@@ -980,49 +978,116 @@ internal sealed class ModuleGraph
         return directives;
     }
 
-    private static string? GetReferenceDirectiveText(SourceText source, out bool hasPath, out bool hasLib)
-    {
-        // Both directive regexes require these case-sensitive ASCII markers. Checking the raw
-        // UTF-8 bytes first avoids allocating a whole-file string for files without directives;
-        // a missing marker can never hide a match.
-        var bytes = source.Bytes;
-        hasPath = false;
-        hasLib = false;
-        if (bytes.IndexOf("<reference"u8) < 0 || bytes.IndexOf("///"u8) < 0)
-        {
-            return null;
-        }
-
-        hasPath = bytes.IndexOf("path"u8) >= 0;
-        hasLib = bytes.IndexOf("lib"u8) >= 0;
-        if (!hasPath && !hasLib)
-        {
-            return null;
-        }
-
-        return source.ToString(new TextSpan(0, source.Length));
-    }
-
     private static LibraryReferenceDirective[] ScanReferencedLibraries(SourceText source)
     {
-        var directiveText = GetReferenceDirectiveText(source, out _, out var hasLib);
-        return directiveText is not null && hasLib
-            ? ExtractReferencedLibraries(directiveText, source)
-            : Array.Empty<LibraryReferenceDirective>();
+        return ExtractReferencedLibraries(source);
     }
 
-    private static LibraryReferenceDirective[] ExtractReferencedLibraries(string directiveText, SourceText source)
+    private static LibraryReferenceDirective[] ExtractReferencedLibraries(SourceText source)
     {
         List<LibraryReferenceDirective>? libraries = null;
-        foreach (Match match in ReferenceLibPattern.Matches(directiveText))
+        foreach (var comment in GetLeadingReferenceComments(source))
         {
+            var match = ReferenceLibPattern.Match(comment.Text);
+            if (!match.Success)
+            {
+                continue;
+            }
+
             var group = match.Groups["lib"];
-            var start = source.Utf16OffsetToUtf8Offset(group.Index);
-            var end = source.Utf16OffsetToUtf8Offset(group.Index + group.Length);
+            var utf16Start = comment.Utf16Start + group.Index;
+            var start = source.Utf16OffsetToUtf8Offset(utf16Start);
+            var end = source.Utf16OffsetToUtf8Offset(utf16Start + group.Length);
             libraries ??= [];
             libraries.Add(new LibraryReferenceDirective(group.Value, new TextSpan(start, end - start)));
         }
 
         return libraries is null ? Array.Empty<LibraryReferenceDirective>() : libraries.ToArray();
+    }
+
+    private readonly record struct LeadingReferenceComment(int Utf16Start, string Text);
+
+    private static LeadingReferenceComment[] GetLeadingReferenceComments(SourceText source)
+    {
+        // Provenance: pinned typescript-go internal/parser/parser.go getCommentPragmas.
+        // Only leading comment trivia participates; block comments are skipped wholesale and
+        // '///' sequences inside them are never pragmas.
+        var bytes = source.Bytes;
+        List<LeadingReferenceComment>? comments = null;
+        var position = 0;
+        if (bytes.Length >= 2 && bytes[0] == (byte)'#' && bytes[1] == (byte)'!')
+        {
+            position = SkipToLineEnd(bytes, 2);
+        }
+
+        while (position < bytes.Length)
+        {
+            var current = bytes[position];
+            if (current is (byte)' ' or (byte)'\t' or (byte)'\v' or (byte)'\f' or (byte)'\r' or (byte)'\n')
+            {
+                position++;
+                continue;
+            }
+
+            if (current >= 0x80)
+            {
+                var status = Rune.DecodeFromUtf8(bytes[position..], out var rune, out var consumed);
+                if (status == OperationStatus.Done && (rune.Value == 0xFEFF || Rune.IsWhiteSpace(rune)))
+                {
+                    position += consumed;
+                    continue;
+                }
+
+                break;
+            }
+
+            if (current != (byte)'/' || position + 1 >= bytes.Length)
+            {
+                break;
+            }
+
+            var next = bytes[position + 1];
+            if (next == (byte)'/')
+            {
+                var lineStart = position;
+                position = SkipToLineEnd(bytes, position + 2);
+                var line = bytes[lineStart..position];
+                if (line.StartsWith("///"u8) && line.IndexOf("<reference"u8) >= 0)
+                {
+                    (comments ??= []).Add(new LeadingReferenceComment(
+                        source.Utf8OffsetToUtf16Offset(lineStart),
+                        Encoding.UTF8.GetString(line)));
+                }
+
+                continue;
+            }
+
+            if (next == (byte)'*')
+            {
+                position += 2;
+                var close = bytes[position..].IndexOf("*/"u8);
+                if (close < 0)
+                {
+                    break;
+                }
+
+                position += close + 2;
+                continue;
+            }
+
+            break;
+        }
+
+        return comments is null ? Array.Empty<LeadingReferenceComment>() : comments.ToArray();
+    }
+
+    private static int SkipToLineEnd(ReadOnlySpan<byte> bytes, int position)
+    {
+        while (position < bytes.Length && bytes[position] != (byte)'\r' && bytes[position] != (byte)'\n')
+        {
+            position++;
+        }
+
+        return position;
     }
 }
