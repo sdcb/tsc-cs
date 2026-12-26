@@ -242,6 +242,22 @@ public sealed class NodeNextJsonModuleRegressionTests
                 1328,
                 "Property value can only be string literal, numeric literal, 'true', 'false', 'null', object literal or array literal.")],
             CompileProject(config, ("data.json", "[1,,2]")));
+
+        Assert.Equal(
+            [new CompiledDiagnostic("data.json", 1, 6, 1327, "String literal with double quotes expected.")],
+            CompileProject(config, ("data.json", "{\"a\":'b'}")));
+        Assert.Equal(
+            [
+                new CompiledDiagnostic("data.json", 1, 2, 1327, "String literal with double quotes expected."),
+                new CompiledDiagnostic("data.json", 1, 6, 1327, "String literal with double quotes expected."),
+            ],
+            CompileProject(config, ("data.json", "['a','b']")));
+        Assert.Equal(
+            [
+                new CompiledDiagnostic("data.json", 1, 6, 1327, "String literal with double quotes expected."),
+                new CompiledDiagnostic("data.json", 1, 9, 1002, "Unterminated string literal."),
+            ],
+            CompileProject(config, ("data.json", "{\"a\":'b}")));
     }
 
     [Fact]

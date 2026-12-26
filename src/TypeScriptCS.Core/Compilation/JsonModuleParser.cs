@@ -81,6 +81,7 @@ internal sealed class JsonModuleParser
             (byte)'{' => ParseObject(),
             (byte)'[' => ParseArray(),
             (byte)'"' => ParseStringPrimitive(),
+            (byte)'\'' => ParseSingleQuotedString(),
             (byte)'-' or >= (byte)'0' and <= (byte)'9' => ParseNumber(),
             _ => ParseKeywordOrRecover(),
         };
@@ -145,6 +146,15 @@ internal sealed class JsonModuleParser
                 TextSpan.FromBounds(nameStart, Math.Max(_position, value.Span.End))));
 
             SkipWhitespace();
+            if (_position >= _bytes.Length &&
+                value is JsonModulePrimitiveNode { RawText: var rawValue } &&
+                rawValue.Length > 0 &&
+                rawValue[0] == '\'' &&
+                !(rawValue.Length > 1 && rawValue[^1] == '\''))
+            {
+                break;
+            }
+
             if (_position < _bytes.Length && _bytes.Span[_position] == (byte)',')
             {
                 _position++;
@@ -226,6 +236,52 @@ internal sealed class JsonModuleParser
         var start = _position;
         var raw = ReadStringToken(out _);
         return new JsonModulePrimitiveNode(raw, new TextSpan(start, _position - start));
+    }
+
+    private JsonModulePrimitiveNode ParseSingleQuotedString()
+    {
+        var start = _position++;
+        while (_position < _bytes.Length)
+        {
+            var value = _bytes.Span[_position++];
+            if (value == (byte)'\'')
+            {
+                var length = _position - start;
+                Report(1327, start, length);
+                return new JsonModulePrimitiveNode(
+                    Encoding.UTF8.GetString(_bytes.Span[start.._position]),
+                    new TextSpan(start, length));
+            }
+
+            if (value == (byte)'\\' && _position < _bytes.Length)
+            {
+                var escape = _bytes.Span[_position++];
+                if (escape == (byte)'\r' &&
+                    _position < _bytes.Length &&
+                    _bytes.Span[_position] == (byte)'\n')
+                {
+                    _position++;
+                }
+
+                continue;
+            }
+
+            if (value is (byte)'\r' or (byte)'\n')
+            {
+                var lineBreak = _position - 1;
+                Report(1327, start, Math.Max(1, lineBreak - start));
+                Report(1002, lineBreak, 0);
+                return new JsonModulePrimitiveNode(
+                    Encoding.UTF8.GetString(_bytes.Span[start..lineBreak]),
+                    new TextSpan(start, lineBreak - start));
+            }
+        }
+
+        Report(1327, start, Math.Max(1, _position - start));
+        Report(1002, _position, 0);
+        return new JsonModulePrimitiveNode(
+            Encoding.UTF8.GetString(_bytes.Span[start.._position]),
+            new TextSpan(start, _position - start));
     }
 
     private string ReadStringToken(out string decoded)
