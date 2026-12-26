@@ -30,6 +30,8 @@ public sealed partial class Checker
     private readonly List<SyntaxNode> _enclosingClassBodies = [];
     private readonly Dictionary<SyntaxNode, SyntaxNode> _classBodiesByMember =
         new(ReferenceEqualityComparer.Instance);
+    private readonly HashSet<PropertySignatureSyntax> _checkedTypeMemberInitializers =
+        new(SyntaxIdentityComparer<PropertySignatureSyntax>.Instance);
     private ModuleResolver? _importTypeModuleResolver;
 
     private ModuleBinder? ResolveImportTypeModule(ImportTypeSyntax importType)
@@ -8500,7 +8502,8 @@ public sealed partial class Checker
                     variableStatement.DeclarationList,
                     environment,
                     namespacePath,
-                    inAmbientContext || (variableStatement.Modifiers & SyntaxModifiers.Declare) != 0);
+                    inAmbientContext || (variableStatement.Modifiers & SyntaxModifiers.Declare) != 0,
+                    inVariableStatement: true);
                 break;
             case ExpressionStatementSyntax expressionStatement:
                 CheckExpressionGrammar(
@@ -9124,7 +9127,8 @@ public sealed partial class Checker
         IReadOnlyDictionary<string, TsType> environment,
         IReadOnlyList<string> namespacePath,
         bool inAmbientContext = false,
-        bool allowMissingInitializer = false)
+        bool allowMissingInitializer = false,
+        bool inVariableStatement = false)
     {
         foreach (var declaration in declarationList.Declarations)
         {
@@ -9136,7 +9140,8 @@ public sealed partial class Checker
                 declarationList.DeclarationKind,
                 declarationList.IsUsing,
                 declarationList.IsAwaitUsing,
-                allowMissingInitializer);
+                allowMissingInitializer,
+                inVariableStatement);
         }
     }
 
@@ -9148,7 +9153,8 @@ public sealed partial class Checker
         SyntaxKind? declarationKind = null,
         bool isUsing = false,
         bool isAwaitUsing = false,
-        bool allowMissingInitializer = false)
+        bool allowMissingInitializer = false,
+        bool inVariableStatement = false)
     {
         if (!inAmbientContext &&
             !allowMissingInitializer &&
@@ -9224,7 +9230,28 @@ public sealed partial class Checker
 
         if (declaration.Type is not null)
         {
-            CheckTypeGrammar(declaration.Type, environment, namespacePath, inAmbientContext);
+            var isDirectUnique = TryGetDirectUniqueSymbolType(declaration.Type, out var uniqueSymbolOperator);
+            CheckTypeGrammar(
+                declaration.Type,
+                environment,
+                namespacePath,
+                inAmbientContext,
+                allowUniqueSymbol: isDirectUnique);
+            if (isDirectUnique && IsSymbolKeywordType(uniqueSymbolOperator.Type))
+            {
+                if (declaration.Name is not IdentifierNameSyntax)
+                {
+                    Report(uniqueSymbolOperator.Span, 1333, DiagnosticMessages.Format(1333));
+                }
+                else if (!inVariableStatement)
+                {
+                    Report(uniqueSymbolOperator.Span, 1334, DiagnosticMessages.Format(1334));
+                }
+                else if (declarationKind != SyntaxKind.ConstKeyword)
+                {
+                    Report(declaration.Name.Span, 1332, DiagnosticMessages.Format(1332));
+                }
+            }
         }
 
         if (declaration.Initializer is not null)
@@ -10206,7 +10233,22 @@ public sealed partial class Checker
 
                 if (propertyDeclaration.Type is not null)
                 {
-                    CheckTypeGrammar(propertyDeclaration.Type, environment, namespacePath, inAmbientContext);
+                    var isDirectUnique = TryGetDirectUniqueSymbolType(
+                        propertyDeclaration.Type,
+                        out var uniqueSymbolOperator);
+                    CheckTypeGrammar(
+                        propertyDeclaration.Type,
+                        environment,
+                        namespacePath,
+                        inAmbientContext,
+                        allowUniqueSymbol: isDirectUnique);
+                    if (isDirectUnique &&
+                        IsSymbolKeywordType(uniqueSymbolOperator.Type) &&
+                        ((propertyDeclaration.Modifiers & (SyntaxModifiers.Static | SyntaxModifiers.Readonly)) !=
+                            (SyntaxModifiers.Static | SyntaxModifiers.Readonly)))
+                    {
+                        Report(propertyDeclaration.Name.Span, 1331, DiagnosticMessages.Format(1331));
+                    }
                 }
 
                 if (propertyDeclaration.Initializer is not null)
@@ -10287,7 +10329,21 @@ public sealed partial class Checker
                 CheckNameGrammar(propertySignature.Name, environment, namespacePath);
                 if (propertySignature.Type is not null)
                 {
-                    CheckTypeGrammar(propertySignature.Type, environment, namespacePath, inAmbientContext);
+                    var isDirectUnique = TryGetDirectUniqueSymbolType(
+                        propertySignature.Type,
+                        out var uniqueSymbolOperator);
+                    CheckTypeGrammar(
+                        propertySignature.Type,
+                        environment,
+                        namespacePath,
+                        inAmbientContext,
+                        allowUniqueSymbol: isDirectUnique);
+                    if (isDirectUnique &&
+                        IsSymbolKeywordType(uniqueSymbolOperator.Type) &&
+                        (propertySignature.Modifiers & SyntaxModifiers.Readonly) == 0)
+                    {
+                        Report(propertySignature.Name.Span, 1330, DiagnosticMessages.Format(1330));
+                    }
                 }
 
                 if (propertySignature.Initializer is not null)
@@ -10302,6 +10358,50 @@ public sealed partial class Checker
                         environment,
                         namespacePath,
                         inAmbientContext);
+
+                    if (_checkedTypeMemberInitializers.Add(propertySignature))
+                    {
+                        TsType? propertyType = null;
+                        if (propertySignature.Type is not null)
+                        {
+                            _diagnosticSuppressionDepth++;
+                            try
+                            {
+                                propertyType = _resolver.ResolveType(propertySignature.Type, environment);
+                            }
+                            finally
+                            {
+                                _diagnosticSuppressionDepth--;
+                            }
+                        }
+
+                        var previousFlow = _flow;
+                        _flow = previousFlow.Clone();
+                        TsType initializerType;
+                        try
+                        {
+                            initializerType = CheckExpression(propertySignature.Initializer);
+                        }
+                        finally
+                        {
+                            _flow = previousFlow;
+                        }
+
+                        if (propertyType is not null)
+                        {
+                            var checkedType = initializerType is ErrorType
+                                ? initializerType
+                                : WidenForAssignmentPreservingUniqueSymbols(
+                                    initializerType,
+                                    propertyType,
+                                    reduceToDeclared: true);
+                            ReportRelationFailure(
+                                checkedType,
+                                propertyType,
+                                propertySignature.Name.Span,
+                                2322);
+                        }
+                    }
                 }
 
                 break;
@@ -10372,7 +10472,8 @@ public sealed partial class Checker
         TypeSyntax type,
         IReadOnlyDictionary<string, TsType> environment,
         IReadOnlyList<string> namespacePath,
-        bool inAmbientContext = false)
+        bool inAmbientContext = false,
+        bool allowUniqueSymbol = false)
     {
         switch (type)
         {
@@ -10395,6 +10496,32 @@ public sealed partial class Checker
                 CheckTypeGrammar(arrayType.ElementType, environment, namespacePath, inAmbientContext);
                 break;
             case TupleTypeSyntax tupleType:
+                var seenRestElement = false;
+                foreach (var element in tupleType.Elements)
+                {
+                    var isRestElement = element is RestTypeSyntax or NamedTupleMemberSyntax { IsRest: true };
+                    var isOptionalElement = element is OptionalTypeSyntax or NamedTupleMemberSyntax { IsOptional: true };
+                    if (isRestElement)
+                    {
+                        if (seenRestElement)
+                        {
+                            Report(element.Span, 1265, DiagnosticMessages.Format(1265));
+                            break;
+                        }
+
+                        seenRestElement = true;
+                    }
+                    else if (isOptionalElement)
+                    {
+                        if (seenRestElement)
+                        {
+                            Report(element.Span, 1266, DiagnosticMessages.Format(1266));
+                            break;
+                        }
+
+                    }
+                }
+
                 foreach (var element in tupleType.Elements)
                 {
                     CheckTypeGrammar(element, environment, namespacePath, inAmbientContext);
@@ -10475,6 +10602,22 @@ public sealed partial class Checker
                 CheckTypeGrammar(keyOfType.Type, environment, namespacePath, inAmbientContext);
                 break;
             case TypeOperatorSyntax typeOperator:
+                if (typeOperator.OperatorToken == SyntaxKind.UniqueKeyword)
+                {
+                    if (!IsSymbolKeywordType(typeOperator.Type))
+                    {
+                        Report(typeOperator.Type.Span, 1005, DiagnosticMessages.Format(1005, "symbol"));
+                        break;
+                    }
+
+                    if (!allowUniqueSymbol)
+                    {
+                        Report(typeOperator.Span, 1335, DiagnosticMessages.Format(1335));
+                    }
+
+                    break;
+                }
+
                 CheckTypeGrammar(typeOperator.Type, environment, namespacePath, inAmbientContext);
                 break;
             case TypeQuerySyntax typeQuery:
@@ -10514,6 +10657,11 @@ public sealed partial class Checker
                 CheckTypeGrammar(optionalType.Type, environment, namespacePath, inAmbientContext);
                 break;
             case NamedTupleMemberSyntax namedTupleMember:
+                if (namedTupleMember.IsRest && namedTupleMember.IsOptional)
+                {
+                    Report(namedTupleMember.Span, 5085, DiagnosticMessages.Format(5085));
+                }
+
                 CheckTypeGrammar(namedTupleMember.Type, environment, namespacePath, inAmbientContext);
                 break;
             case ImportTypeSyntax importType:
@@ -10539,6 +10687,28 @@ public sealed partial class Checker
                 break;
         }
     }
+
+    private static bool TryGetDirectUniqueSymbolType(
+        TypeSyntax type,
+        out TypeOperatorSyntax uniqueSymbolOperator)
+    {
+        while (type is ParenthesizedTypeSyntax parenthesized)
+        {
+            type = parenthesized.Type;
+        }
+
+        if (type is TypeOperatorSyntax { OperatorToken: SyntaxKind.UniqueKeyword } operatorSyntax)
+        {
+            uniqueSymbolOperator = operatorSyntax;
+            return true;
+        }
+
+        uniqueSymbolOperator = null!;
+        return false;
+    }
+
+    private static bool IsSymbolKeywordType(TypeSyntax type) =>
+        type is KeywordTypeSyntax { Kind: SyntaxKind.SymbolType };
 
     // Provenance: pinned typescript-go internal/checker/checker.go
     // resolveExternalModule (TS1542 branch for ImportType) and ast.HasResolutionModeOverride.
@@ -10583,7 +10753,23 @@ public sealed partial class Checker
             return;
         }
 
-        Report(importType.Argument.Span, 1542, DiagnosticMessages.Format(1542));
+        var mismatchMessage = DiagnosticMessages.Format(1542);
+        var sourceExtension = System.IO.Path.GetExtension(_module.FilePath).ToLowerInvariant();
+        if (sourceExtension is ".ts" or ".js" or ".tsx" or ".jsx")
+        {
+            var targetExtension = sourceExtension switch
+            {
+                ".ts" => ".mts",
+                ".js" => ".mjs",
+                _ => null,
+            };
+            var conversionHint = targetExtension is not null
+                ? DiagnosticMessages.Format(1480, targetExtension)
+                : DiagnosticMessages.Format(1483);
+            mismatchMessage += "\n  " + conversionHint;
+        }
+
+        Report(importType.Argument.Span, 1542, mismatchMessage);
     }
 
     private static bool HasImportTypeResolutionModeOverride(TypeSyntax? attributes)
