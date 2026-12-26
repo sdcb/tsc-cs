@@ -1452,7 +1452,7 @@ public sealed partial class Checker
 
             if (hasLeft && hasRight && (symbol.Type is not PrimitiveType { IsAny: true } || symbol.IsEvolvingAny))
             {
-                var union = new UnionType([leftType!, rightType!]);
+                var union = CombineFlowTypes([leftType!, rightType!]);
                 if (!FlowTypesMatch(union, symbol.Type))
                 {
                     merged.Narrowed[symbol] = union;
@@ -1468,7 +1468,7 @@ public sealed partial class Checker
             if (hasLeft != hasRight)
             {
                 var narrowedType = hasLeft ? leftType! : rightType!;
-                var combined = new UnionType((IEnumerable<TsType>)new[] { narrowedType, symbol.Type });
+                var combined = CombineFlowTypes([narrowedType, symbol.Type]);
                 if (FlowTypesMatch(combined, symbol.Type))
                 {
                     merged.Narrowed.Remove(symbol);
@@ -2017,11 +2017,9 @@ public sealed partial class Checker
 
     private static bool TryEvaluateConstantCondition(ExpressionSyntax expression, out bool value)
     {
-        while (expression is ParenthesizedExpressionSyntax parenthesized)
-        {
-            expression = parenthesized.Expression;
-        }
-
+        // Provenance: pinned typescript-go internal/binder/binder.go createFlowCondition
+        // recognizes direct boolean literal tokens only. Parenthesized literals are ordinary
+        // narrowing expressions and must not make a branch statically unreachable.
         switch (expression)
         {
             case LiteralExpressionSyntax literal when literal.Kind == SyntaxKind.TrueLiteralExpression:
@@ -4205,6 +4203,51 @@ public sealed partial class Checker
             .Where(static type => !type.IsNever)
             .Select(CanonicalizeReducedNever)
             .ToArray();
+        if (nonNever.Length > 1)
+        {
+            var hasBoolean = false;
+            var hasTrue = false;
+            var hasFalse = false;
+            foreach (var member in nonNever)
+            {
+                var materialized = TypeRelations.Materialize(member);
+                if (materialized is PrimitiveType { DisplayName: "boolean" })
+                {
+                    hasBoolean = true;
+                }
+                else if (materialized is LiteralType { BaseType.DisplayName: "boolean" } literal)
+                {
+                    hasTrue |= literal.DisplayName == "true";
+                    hasFalse |= literal.DisplayName == "false";
+                }
+            }
+
+            if (hasBoolean || hasTrue && hasFalse)
+            {
+                var collapsed = new List<TsType>(nonNever.Length);
+                var addedBoolean = false;
+                foreach (var member in nonNever)
+                {
+                    var materialized = TypeRelations.Materialize(member);
+                    if (materialized is PrimitiveType { DisplayName: "boolean" } ||
+                        materialized is LiteralType { BaseType.DisplayName: "boolean" })
+                    {
+                        if (!addedBoolean)
+                        {
+                            collapsed.Add(PrimitiveType.Boolean);
+                            addedBoolean = true;
+                        }
+
+                        continue;
+                    }
+
+                    collapsed.Add(member);
+                }
+
+                nonNever = collapsed.ToArray();
+            }
+        }
+
         return nonNever.Length switch
         {
             0 => PrimitiveType.Never,

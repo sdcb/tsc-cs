@@ -5246,6 +5246,11 @@ public sealed partial class Checker
     // checks. Each case is sound only on the corresponding true/false branch.
     private void ApplyCheckerConditionNarrowing(FlowState state, ExpressionSyntax condition, bool whenTrue)
     {
+        if (state.IsUnreachable)
+        {
+            return;
+        }
+
         condition = UnwrapParentheses(condition);
         if (condition is PrefixUnaryExpressionSyntax { OperatorToken: SyntaxKind.ExclamationToken } negated)
         {

@@ -44,5 +44,37 @@ public sealed class LogicalConstantAlternativesRegressionTests
         Assert.Equal(2322, diagnostic.Code);
         Assert.Contains("Type 'boolean' is not assignable to type 'false'.", diagnostic.Message);
     }
+
+    [Fact]
+    public void ParenthesizedRightConstantsFollowDirectLiteralBinderSemantics()
+    {
+        var andDiagnostic = Assert.Single(TestCompiler.CompileDiagnostics("""
+            declare let flag: boolean;
+            if (flag && (true)) {} else { const f: false = flag; }
+            """));
+        Assert.Equal(2322, andDiagnostic.Code);
+        Assert.Equal("Type 'boolean' is not assignable to type 'false'.", andDiagnostic.Message);
+
+        Assert.Empty(TestCompiler.CompileDiagnostics("""
+            declare let flag: boolean;
+            if (flag || (true)) {} else { const f: false = flag; }
+            """));
+
+        Assert.Empty(TestCompiler.CompileDiagnostics("""
+            declare let flag: boolean;
+            if (flag && (false)) { const t: true = flag; }
+            """));
+    }
+
+    [Fact]
+    public void UnreachableThenBranchKeepsDeclaredFlowType()
+    {
+        var diagnostic = Assert.Single(TestCompiler.CompileDiagnostics("""
+            declare let flag: boolean;
+            if (flag && false) { const t: true = flag; }
+            """));
+        Assert.Equal(2322, diagnostic.Code);
+        Assert.Equal("Type 'boolean' is not assignable to type 'true'.", diagnostic.Message);
+    }
 }
 
