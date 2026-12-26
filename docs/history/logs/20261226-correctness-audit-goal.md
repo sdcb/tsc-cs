@@ -173,3 +173,19 @@ remain unavailable, not counted as passes.
   active on declarations performance, CD1229-03 prototype, residual audits and independent
   fix verification. `0.4.0` remains held; no release/tag/version/frozen-input change.
 
+## 15:45 final-candidate gate and 3800X A/B
+
+- Product-source freeze: `98d7dfb`, AOT SHA-256 `738777A7B02D5A32B78758D74E22D266FB23B41CD32A5440830A7990FFA2B25B`.
+  Full xUnit 2,681/2,681; curated 179/27/3 PASS (0 candidate regressions); held-out v1–v9
+  574/39/127 (0 candidate-vs-oracle mismatches); robustness 16 seeds 432/432 cases and
+  864/864 normal exits; VSCode subset 5/5 raw exact; real projects `20261223` check 4/4 PASS.
+- Detached 3800X bidirectional A/B vs `74cf97b` baseline `8B87FEA3...DCF4` completed in 39 s
+  from 2% start CPU, 7 warmups/15 samples. Forward candidate/baseline: `version 1.010×`,
+  `medium 1.001×`, `declarations 1.194×`, `huge-file 1.049×`; reverse folded: `1.037×`,
+  `0.979×`, `1.179×`, `1.079×`. Output fingerprints and work metrics matched. Declarations
+  still shows a visible ~18–19% regression and huge-file ~5–8%; `0.4.0` remains held.
+- Rejected/reverted experiments retained in reports: CD03 prototype (fail-open object/const
+  cases), ER1346-02/03 simplified static inference (four flow false positives), and the first
+  MBR-01 owner fix (cross-file export merge regressions). All remain next-wave work, not
+  release claims. Ledger at this freeze has 95 entries; coverage remains partial.
+

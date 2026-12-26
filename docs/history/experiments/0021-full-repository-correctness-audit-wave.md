@@ -175,3 +175,28 @@ v1–v9 zero candidate mismatches, VSCode 5/5, real projects `20261223` 4/4 and 
 20 rejected-resolved, 1 active, 1 accepted-gap). Coverage remains partial; no full-repository
 line-by-line completion or release recommendation is claimed.
 
+### 15:45 final-candidate freeze and verification
+
+The final tested candidate is `98d7dfb` (42 commits after `4b79324`; product source frozen for
+the AOT). Its AOT is `artifacts/publish/wave1226-candidate-98d7dfb/tscs.exe`, 16,412,672 bytes,
+SHA-256 `738777A7B02D5A32B78758D74E22D266FB23B41CD32A5440830A7990FFA2B25B`. Full Release
+xUnit passes **2,681/2,681**; curated passes **179/27/3** with gate PASS and zero regressions;
+held-out v1–v9 is **574/39/127** (zero candidate-vs-oracle mismatch); 16-seed robustness is
+**432/432 cases and 864/864 normal exits**; VSCode subset is **5/5 raw exact**; real-project
+`20261223` check is **4/4 PASS**. Independent final-AOT verifiers confirm conformance,
+VSCode, real projects, TRR, ER emit, and xUnit evidence.
+
+The final A/B on 3800X used 7 warmups and 15 samples in both directions, starting at 2% CPU,
+with matching output fingerprints and work metrics. Candidate `98d7dfb` versus baseline
+`74cf97b`: forward `version 1.010× / medium 1.001× / declarations 1.194× / huge-file 1.049×`;
+reverse folded `version 1.037× / medium 0.979× / declarations 1.179× / huge-file 1.079×`.
+The declarations allocation fix reduced the worst check-path allocation and eliminated the
+local check Gen0 trigger, but the quiet-host wall time still shows a visible declarations
+regression; huge-file also remains mildly slower. The candidate therefore remains held.
+
+Two additional prototypes were rejected and reverted after independent review: the CD03
+tagged-template object-candidate merge introduced `as const`/constrained-tag fail-open cases,
+and the simplified static method/getter inference introduced four flow-sensitive false
+positives. The first MBR-01 export-owner fix likewise introduced cross-file merge regressions
+and was reverted; all rejected fixes and their verifier reports are retained for the next wave.
+
