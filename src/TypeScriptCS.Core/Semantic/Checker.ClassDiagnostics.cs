@@ -856,10 +856,10 @@ public sealed partial class Checker
                 }
 
                 ReportIndex(i);
-                activeDeclarations.Clear();
-                activeDeclarations.Add(i);
-                activeHasGetter = isGetter;
-                activeHasSetter = isSetter;
+                // Provenance: pinned internal/binder/binder.go declareSymbolEx keeps the
+                // original symbol table entry after a conflict; the rejected declaration's
+                // new symbol is not written back. Later declarations therefore still merge
+                // with or conflict against the original accumulating accessor flags.
             }
             else
             {
