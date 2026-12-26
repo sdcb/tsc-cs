@@ -1709,7 +1709,16 @@ public sealed partial class Compiler
         var utf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
         var projectFileIndex = DeclarationEmitter.BuildProjectFileIndex(files.Select(static file => file.Syntax));
         var emissionRoot = GetEmissionRoot(project, files);
-        var relativePaths = files.Select(file => Path.GetRelativePath(emissionRoot, file.Source.FilePath)).ToArray();
+        string[] relativePaths;
+        try
+        {
+            relativePaths = files.Select(file => Path.GetRelativePath(emissionRoot, file.Source.FilePath)).ToArray();
+        }
+        catch (Exception exception) when (
+            exception is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            relativePaths = files.Select(static file => file.Source.FilePath).ToArray();
+        }
         var resolveJsonModule = project.Options.ResolveJsonModule != false;
         var collisionAnalysis = AnalyzeOutputCollisions(project, files, relativePaths, resolveJsonModule);
         projectDiagnostics.AddRange(collisionAnalysis.Diagnostics);

@@ -147,6 +147,32 @@ public sealed class ProjectLoaderNulPathRegressionTests
         }
     }
 
+    [Fact]
+    public void JsonEscapedNulRootDirStillEmitsWritableOutput()
+    {
+        var directory = Path.Combine(
+            Path.GetTempPath(),
+            "typescriptcs-tests",
+            "nul-root-emit-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            File.WriteAllText(
+                Path.Combine(directory, "tsconfig.json"),
+                """{"compilerOptions":{"rootDir":"bad\u0000dir","target":"esnext","module":"esnext"},"files":["main.ts"]}""");
+            File.WriteAllText(Path.Combine(directory, "main.ts"), "export const x = 1;\n");
+
+            var result = Compiler.CompileProject(ProjectLoader.Load(directory));
+
+            Assert.Contains(result.Diagnostics, static diagnostic => diagnostic.Code == 6059);
+            Assert.True(File.Exists(Path.Combine(directory, "main.js")));
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
     private static CompilerProject LoadProject(string config)
     {
         var directory = CreateProject(config);
