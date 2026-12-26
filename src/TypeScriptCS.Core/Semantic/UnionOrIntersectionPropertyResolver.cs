@@ -136,16 +136,10 @@ public sealed class UnionOrIntersectionPropertyResolver
         var prop = CreateUnionOrIntersectionProperty(containingType, name, skipObjectFunctionPropertyAugment);
         if (prop is not null)
         {
-            if (!prop.Property.IsUnreportedCircularMappedProperty)
-            {
-                map[name] = prop;
-            }
-
+            map[name] = prop;
             // Upstream propagates an entry from the non-augmented cache to the augmented cache
             // unless the property is partial.
-            if (!prop.Property.IsUnreportedCircularMappedProperty &&
-                skipObjectFunctionPropertyAugment &&
-                !prop.Property.CheckFlags.IsPartial())
+            if (skipObjectFunctionPropertyAugment && !prop.Property.CheckFlags.IsPartial())
             {
                 cache.Augmented.TryAdd(name, prop);
             }
@@ -189,7 +183,6 @@ public sealed class UnionOrIntersectionPropertyResolver
         var checkFlags = isUnion ? CheckFlags.None : CheckFlags.Readonly;
         var syntheticFlag = CheckFlags.SyntheticMethod;
         var mergedInstantiations = false;
-        var hasUnreportedCircularProperty = false;
 
         for (var i = 0; i < constituentTypes.Count; i++)
         {
@@ -202,7 +195,6 @@ public sealed class UnionOrIntersectionPropertyResolver
             var prop = _lookupConstituentProperty(apparentType, name, skipObjectFunctionPropertyAugment);
             if (prop is not null)
             {
-                hasUnreportedCircularProperty |= prop.IsUnreportedCircularMappedProperty;
                 // Upstream aggregates SymbolFlagsOptional across SymbolFlagsClassMember constituents.
                 if (isUnion)
                 {
@@ -426,8 +418,7 @@ public sealed class UnionOrIntersectionPropertyResolver
             firstDeclProp?.DeclarationName,
             firstDeclProp?.NameSpan,
             firstDeclProp?.TypeSpan,
-            resultFlags,
-            IsUnreportedCircularMappedProperty: hasUnreportedCircularProperty);
+            resultFlags);
 
         return new UnionOrIntersectionPropertyResult(
             resultProperty,

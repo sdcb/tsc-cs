@@ -17,11 +17,6 @@ public abstract class TsType
     // 0 = unknown, 1 = no unresolved types, 2 = contains unresolved types.
     internal sbyte ContainsUnresolvedCache { get; set; }
 
-    // 0 = unknown, 1 = no structurally unresolved check type, 2 = contains one.
-    // Kept separate from ContainsUnresolvedCache because conditional deferral binds
-    // polymorphic `this` as an enclosing receiver rather than a free type parameter.
-    internal sbyte ConditionalCheckUnresolvedCache { get; set; }
-
     // 0 = unknown, 1 = no free/unresolved type parameter, 2 = contains one. This is kept
     // separate from ContainsUnresolvedCache because TypeOperations.ContainsUnresolved binds
     // generic parameters declared by function signatures while this query does not.
@@ -1367,8 +1362,7 @@ public sealed record TsProperty(
     SyntaxNode? Declaration = null,
     bool IsObjectLiteralDirectProperty = false,
     bool IsSymbolKey = false,
-    bool IsMethod = false,
-    bool IsUnreportedCircularMappedProperty = false);
+    bool IsMethod = false);
 
 public sealed record IndexSignatureType(
     TsType KeyType,
@@ -1463,14 +1457,6 @@ public sealed class ObjectType : TsType
     /// numeric key counterpart, while an explicit string index signature does not.
     /// </summary>
     internal bool IsMaterializedMappedType { get; init; }
-
-    /// <summary>
-    /// Key domain reported by `keyof` for a materialized mapped type. Upstream
-    /// getIndexTypeForMappedType returns the instantiated constraint directly when there is no
-    /// `as` clause, or the union of remapped property names otherwise. Keeping that domain on
-    /// the object avoids reconstructing it from index signatures (notably for `M&lt;any&gt;`).
-    /// </summary>
-    internal TsType? MappedKeyOfConstraint { get; init; }
 
     public ObjectType(
         string? name,
@@ -1736,9 +1722,7 @@ public sealed class ObjectType : TsType
         }
 
         var property = _propertyLookup(name);
-        if (property is not null &&
-            !property.IsUnreportedCircularMappedProperty &&
-            !ReferenceEquals(properties, ProvisionalTypeList<TsProperty>.Instance))
+        if (property is not null && !ReferenceEquals(properties, ProvisionalTypeList<TsProperty>.Instance))
         {
             AddDynamicProperty(property);
         }
@@ -3470,139 +3454,6 @@ public static class TypeRelations
     private static bool IsDepthLimitLeafRelationType(TsType type) =>
         type is PrimitiveType or LiteralType or EnumType or ErrorType;
 
-    // Provenance: pinned typescript-go internal/checker/relater.go
-    // structuredTypeRelatedToWorker target/source TypeFlagsConditional branches and
-    // checker.go getDefaultConstraintOfConditionalType. A deferred conditional is neither
-    // an arbitrary deferred computation nor a plain branch union: as a source it relates
-    // through its any-elided default constraint, while as a target it generally requires
-    // the source to satisfy both unresolved branches and otherwise remains unreduced.
-    private static bool RelateToConditionalTarget(
-        TsType source,
-        ConditionalType targetConditional,
-        HashSet<ComparisonPair> active,
-        out RelationFailure? failure)
-    {
-        failure = null;
-        if (IsDistributionDependentConditional(targetConditional))
-        {
-            failure = Mismatch(source, targetConditional);
-            return false;
-        }
-
-        if (IsAssignableTo(source, targetConditional.TrueType, active, out _) &&
-            IsAssignableTo(source, targetConditional.FalseType, active, out _))
-        {
-            return true;
-        }
-
-        failure = Mismatch(source, targetConditional);
-        return false;
-    }
-
-    private static bool RelateFromConditionalSource(
-        ConditionalType sourceConditional,
-        TsType target,
-        HashSet<ComparisonPair> active,
-        out RelationFailure? failure,
-        bool preserveConditionalWrapper = false)
-    {
-        var constraint = sourceConditional.GetDefaultConstraint();
-        if (IsAssignableTo(constraint, target, active, out var constraintFailure))
-        {
-            failure = null;
-            return true;
-        }
-
-        if (target is not ConditionalType &&
-            RelateConditionalByBranchHypothesis(sourceConditional, target, active))
-        {
-            failure = null;
-            return true;
-        }
-
-        failure = constraintFailure ?? Mismatch(constraint, target);
-        // Provenance: pinned typescript-go internal/checker/relater.go
-        // structuredTypeRelatedToWorker source TypeFlagsConditional branch. A deferred
-        // conditional relates through its default constraint. An ordinary direct relation
-        // reports a real union constraint with the failing constituent nested; assertion-origin
-        // conditionals retain their normalized conditional as the outer diagnostic, matching
-        // reportErrorResults. A single constraint always retains the conditional wrapper.
-        var reportConstraintDirectly =
-            !preserveConditionalWrapper &&
-            constraint is UnionType { Types.Count: > 1 };
-        if (!reportConstraintDirectly)
-        {
-            failure = failure.Nest(Mismatch(sourceConditional, target).Message);
-        }
-
-        return false;
-    }
-
-    private static bool RelateConditionalByBranchHypothesis(
-        ConditionalType conditional,
-        TsType target,
-        HashSet<ComparisonPair> active)
-    {
-        // In the true branch of `C extends E ? C : Y`, C is known to satisfy E.
-        // A conditional whose false branch is also assignable to a target related to E
-        // therefore contributes a subtype of that target even when C itself cannot be
-        // related to E outside the conditional hypothesis (for example Extract<any[], T>
-        // assigned to T).
-        var checkType = Materialize(conditional.CheckType);
-        var extendsType = Materialize(conditional.ExtendsType);
-        var trueType = Materialize(conditional.TrueType);
-        var falseType = Materialize(conditional.FalseType);
-        if (!AreIdentical(trueType, checkType) ||
-            !IsAssignableTo(falseType, target, active, out _))
-        {
-            return false;
-        }
-
-        return AreIdentical(extendsType, target) ||
-            IsAssignableTo(extendsType, target, active, out _);
-    }
-
-    private static bool RelateConditionalTypes(
-        ConditionalType sourceConditional,
-        ConditionalType targetConditional,
-        HashSet<ComparisonPair> active,
-        out RelationFailure? failure)
-    {
-        if (AreIdentical(sourceConditional.ExtendsType, targetConditional.ExtendsType) &&
-            (IsAssignableTo(sourceConditional.CheckType, targetConditional.CheckType, active, out _) ||
-             IsAssignableTo(targetConditional.CheckType, sourceConditional.CheckType, active, out _)) &&
-            IsAssignableTo(sourceConditional.TrueType, targetConditional.TrueType, active, out _) &&
-            IsAssignableTo(sourceConditional.FalseType, targetConditional.FalseType, active, out _))
-        {
-            failure = null;
-            return true;
-        }
-
-        return RelateFromConditionalSource(
-            sourceConditional,
-            targetConditional,
-            active,
-            out failure,
-            sourceConditional.PreserveConditionalWrapperDiagnostic);
-    }
-
-    private static bool IsDistributionDependentConditional(ConditionalType conditional)
-    {
-        if (conditional.DistributiveAlias is null ||
-            conditional.CheckParameterIdentity is null)
-        {
-            return false;
-        }
-
-        var mapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance)
-        {
-            [conditional.CheckParameterIdentity] = PrimitiveType.Never,
-        };
-        var active = new HashSet<TsType>(ReferenceEqualityComparer.Instance);
-        return TypeSubstitutionHelpers.ContainsIdentity(conditional.TrueType, mapping, active, 0) ||
-            TypeSubstitutionHelpers.ContainsIdentity(conditional.FalseType, mapping, active, 0);
-    }
-
     private static bool IsAssignableToCore(TsType rawSource, TsType rawTarget, HashSet<ComparisonPair> active, out RelationFailure? failure)
     {
         failure = null;
@@ -3842,67 +3693,6 @@ public static class TypeRelations
             !ReferenceEquals(sourceIndexedConstraint, sourceMappedIndexedAccess))
         {
             return IsAssignableTo(sourceIndexedConstraint, target, active, out failure);
-        }
-
-        // Provenance: pinned typescript-go internal/checker/relater.go
-        // structuredTypeRelatedToWorker calls getSimplifiedType before target union dispatch.
-        // Simplifying a generic mapped indexed access early keeps its conditional template
-        // intact when the target is a union; splitting the union first turns the indexed
-        // access into an unsimplified outer mismatch.
-        if (TryGetIndexedAccessParts(source, out var mappedObjectType, out var mappedIndexType) &&
-            TypeOperations.SimplifyIndexedAccessOverGenericMappedType(
-                mappedObjectType,
-                mappedIndexType) is { } simplifiedMappedAccess)
-        {
-            var preserveConditionalWrapper =
-                source is IndexedAccessType { PreserveConditionalWrapperDiagnostic: true } ||
-                source is IntersectionAwareIndexedAccess { PreserveConditionalWrapperDiagnostic: true };
-            var (mappedSourceKey, mappedTargetKey) = GetComparisonPairKeys(source, target);
-            var mappedComparison = new ComparisonPair(mappedSourceKey, mappedTargetKey);
-            if (!active.Add(mappedComparison))
-            {
-                return true;
-            }
-
-            try
-            {
-                return simplifiedMappedAccess is ConditionalType simplifiedConditional
-                    ? RelateFromConditionalSource(
-                        simplifiedConditional,
-                        target,
-                        active,
-                        out failure,
-                        preserveConditionalWrapper)
-                    : IsAssignableTo(simplifiedMappedAccess, target, active, out failure);
-            }
-            finally
-            {
-                active.Remove(mappedComparison);
-            }
-        }
-
-        // Provenance: pinned typescript-go internal/checker/relater.go
-        // structuredTypeRelatedToWorker. Conditional source/target handling precedes union
-        // decomposition so a source conditional relates its default constraint to the whole
-        // union target (for example keyof T to PropertyKey) rather than once per constituent.
-        if (source is ConditionalType sourceConditionalForPair && target is ConditionalType targetConditionalForPair)
-        {
-            return RelateConditionalTypes(sourceConditionalForPair, targetConditionalForPair, active, out failure);
-        }
-
-        if (target is ConditionalType targetConditionalForBranch)
-        {
-            return RelateToConditionalTarget(source, targetConditionalForBranch, active, out failure);
-        }
-
-        if (source is ConditionalType sourceConditionalForRelation)
-        {
-            return RelateFromConditionalSource(
-                sourceConditionalForRelation,
-                target,
-                active,
-                out failure,
-                sourceConditionalForRelation.PreserveConditionalWrapperDiagnostic);
         }
 
         if (source is UnionType unionToTypeParameter && target is TypeParameterType targetTypeParameterForUnion)
@@ -14344,12 +14134,7 @@ public static class TypeRelations
                 ? CanTransferInstantiationIdentity(type)
                 : CanAttachInstantiationIdentity(type)))
         {
-            var identity = new TypeInstantiationIdentity(symbol, typeParameters, arguments);
-            type.InstantiationIdentity = identity;
-            if (type is ConditionalType { AliasDisplayName: null } conditional)
-            {
-                conditional.AliasDisplayName = identity.FormatDisplayName();
-            }
+            type.InstantiationIdentity = new TypeInstantiationIdentity(symbol, typeParameters, arguments);
         }
 
         return type;
@@ -14385,32 +14170,6 @@ public static class TypeRelations
 
         var substituter = new TypeSubstituter(mapping);
         return substituter.Apply(type);
-    }
-
-    internal static TsType PreserveAssertionConditionalWrapper(TsType type)
-    {
-        TsType preserved = type switch
-        {
-            IntersectionAwareIndexedAccess indexed =>
-                new IntersectionAwareIndexedAccess(
-                    indexed.ObjectType,
-                    indexed.IndexType,
-                    indexed.UniqueSymbolPropertyName,
-                    preserveConditionalWrapperDiagnostic: true),
-            IndexedAccessType indexed =>
-                new IndexedAccessType(
-                    indexed.ObjectType,
-                    indexed.IndexType,
-                    preserveConditionalWrapperDiagnostic: true),
-            ConditionalType conditional => conditional.WithPreservedConditionalWrapperDiagnostic(),
-            _ => type,
-        };
-        if (!ReferenceEquals(preserved, type) && type.InstantiationIdentity is { } identity)
-        {
-            preserved.InstantiationIdentity = identity;
-        }
-
-        return preserved;
     }
 
     /// <summary>
@@ -14876,9 +14635,6 @@ public static class TypeRelations
                     break;
                 case MappedType { AliasDisplayName: not null } mapped:
                     mapped.AliasDisplayName = displayName;
-                    break;
-                case ConditionalType { AliasDisplayName: not null } conditional:
-                    conditional.AliasDisplayName = displayName;
                     break;
             }
         }
@@ -15584,13 +15340,6 @@ public static class TypeRelations
         if (ReferenceEquals(left, right))
         {
             return true;
-        }
-
-        var leftIsNever = left.IsNever || left is UnionType { Types.Count: 0 };
-        var rightIsNever = right.IsNever || right is UnionType { Types.Count: 0 };
-        if (leftIsNever || rightIsNever)
-        {
-            return leftIsNever && rightIsNever;
         }
 
         if (left is IntersectionType { Types.Count: 1 } leftSingletonIntersection &&

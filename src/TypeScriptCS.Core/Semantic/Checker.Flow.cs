@@ -9321,7 +9321,6 @@ public sealed partial class Checker
             return false;
         }
 
-        using var memberRequest = SemanticDiagnosticContext.PushMemberRequestScope(null, expression.Span);
         var receiverExpression = expression switch
         {
             PropertyAccessExpressionSyntax propertyAccess => propertyAccess.Expression,

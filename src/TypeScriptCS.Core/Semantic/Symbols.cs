@@ -777,7 +777,7 @@ public sealed class TypeAliasSymbol : TypeSymbol
             try
             {
                 var environment = _resolver.CreateTypeArgumentMap(_declaration.TypeParameters);
-                var resolved = _resolver.ResolveTypeAlias(_declaration, environment, this);
+                var resolved = _resolver.ResolveTypeAlias(_declaration, environment);
                 if (_declaration.TypeParameters.Count == 0 && _declaration.Type is not ConditionalTypeSyntax)
                 {
                     if (resolved is ObjectType { Name: null, AliasDisplayName: null } objectType)
@@ -834,7 +834,7 @@ public sealed class TypeAliasSymbol : TypeSymbol
         stack.Add(new ResolutionFrame(this, t_deferredBoundaryDepth));
         try
         {
-            return _resolver.ResolveTypeAlias(_declaration, environment, this);
+            return _resolver.ResolveTypeAlias(_declaration, environment);
         }
         finally
         {
@@ -850,7 +850,7 @@ public sealed class TypeAliasSymbol : TypeSymbol
             return Type;
         }
 
-        return _resolver.ResolveTypeAlias(_declaration, environment, this);
+        return _resolver.ResolveTypeAlias(_declaration, environment);
     }
 
     public TsType Instantiate(IReadOnlyList<TsType> arguments)
@@ -928,7 +928,7 @@ public sealed class TypeAliasSymbol : TypeSymbol
         try
         {
             var environment = _resolver.CreateEnvironment(_declaration.TypeParameters, arguments);
-            var result = _resolver.ResolveTypeAlias(_declaration, environment, this);
+            var result = _resolver.ResolveTypeAlias(_declaration, environment);
             if (result is ConditionalType conditional &&
                 _declaration.Type is ConditionalTypeSyntax conditionalSyntax &&
                 GetNakedTypeParameterName(conditionalSyntax.CheckType) is { } distributiveParameterName)

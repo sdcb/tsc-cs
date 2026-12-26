@@ -4891,10 +4891,7 @@ public sealed partial class Checker
                     var hasDefault = element.Initializer is not null;
                     VisitPattern(element.Name, type =>
                     {
-                        var elementType = ResolveObjectBindingElementType(
-                            project(type),
-                            propertyName,
-                            diagnosticSpan: element.Name.Span);
+                        var elementType = ResolveObjectBindingElementType(project(type), propertyName);
                         return hasDefault ? RemoveUndefinedType(elementType) : elementType;
                     });
                 }
@@ -15152,11 +15149,7 @@ public sealed partial class Checker
                     {
                         elementType = element.IsRest
                             ? GetObjectRestType(patternType, excludedKeys)
-                            : ResolveObjectBindingElementTypeForKey(
-                                patternType,
-                                key!.Value,
-                                reportErrors: false,
-                                diagnosticSpan: element.Name.Span);
+                            : ResolveObjectBindingElementTypeForKey(patternType, key!.Value, reportErrors: false);
                     }
 
                     CheckDefault(element.Initializer, elementType, element.Name.Span);
@@ -24196,7 +24189,6 @@ public sealed partial class Checker
         bool includeIndexSignatureUndefined = true,
         bool suppressNullishReceiverReport = false)
     {
-        using var memberRequest = SemanticDiagnosticContext.PushMemberRequestScope(propertyName, expressionSpan);
         var type = TypeRelations.Materialize(rawType);
         if (type.IsAny || ContainsAnyType(type) ||
             type is ErrorType or PrimitiveType { DisplayName: "unknown" } ||
@@ -26053,8 +26045,6 @@ public sealed partial class Checker
             return ErrorType.Instance;
         }
 
-        using var memberRequest = SemanticDiagnosticContext.PushMemberRequestScope(null, access.Span);
-
         RecordPrivateElementAccessReads(expressionType, indexType, access, access.Expression, writeOnly: false);
         ReportTupleIndexOutOfRange(expressionType, indexType, access.ArgumentExpression.Span);
         var hasFlowPath = TryGetFlowPath(access, out var flowPath) && flowPath.Root is not null;
@@ -26746,8 +26736,7 @@ public sealed partial class Checker
 
         if (TypeOperations.TryGetLiteralKey(indexType, out var keyName))
         {
-            // Literal-key element access uses the same dynamic member lookup as dot access.
-            var property = objectType.GetProperty(keyName);
+            var property = objectType.Properties.FirstOrDefault(candidate => candidate.Name == keyName);
             if (property is not null)
             {
                 return property.IsOptional ? new UnionType([property.Type, PrimitiveType.Undefined]) : property.Type;
@@ -29371,8 +29360,7 @@ public sealed partial class Checker
                         type,
                         key,
                         reportErrors: true,
-                        allowMissing: allowMissingBinding,
-                        diagnosticSpan: element.Name.Span);
+                        allowMissing: allowMissingBinding);
                 }
 
                 if (element.Initializer is not null)
@@ -29689,14 +29677,8 @@ public sealed partial class Checker
     private TsType ResolveObjectBindingElementType(
         TsType rawType,
         string propertyName,
-        bool allowMissing = false,
-        TextSpan? diagnosticSpan = null)
-    {
-        using var memberRequest = diagnosticSpan is { } span
-            ? SemanticDiagnosticContext.PushMemberRequestScope(propertyName, span)
-            : default(SemanticDiagnosticContext.MemberRequestScope);
-        return RecordAndResolveObjectBindingElementType(rawType, propertyName, allowMissing);
-    }
+        bool allowMissing = false) =>
+        RecordAndResolveObjectBindingElementType(rawType, propertyName, allowMissing);
 
     private TsType ResolveObjectBindingElementTypeCore(
         TsType type,
@@ -29936,7 +29918,7 @@ public sealed partial class Checker
             ResolveAssertionContextType(targetType),
             reportContextualMismatches: false).Type;
         CheckAssertionCompatibility(asSourceType, targetType, assertion.Span);
-        return TypeRelations.PreserveAssertionConditionalWrapper(targetType);
+        return targetType;
     }
 
     private static bool IsConstAssertion(AsExpressionSyntax assertion) =>
@@ -31748,8 +31730,7 @@ public sealed partial class Checker
                         type,
                         key,
                         reportErrors: true,
-                        allowMissing: allowMissingBinding,
-                        diagnosticSpan: element.Name.Span);
+                        allowMissing: allowMissingBinding);
                 }
 
                 if (element.Initializer is not null)
