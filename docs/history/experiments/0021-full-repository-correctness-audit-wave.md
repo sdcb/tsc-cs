@@ -111,8 +111,14 @@ first and remains held; performance regression is recorded as an open should-fix
 Read-only auditors and independent verifiers continued across the remaining Core, CLI,
 emit and tooling domains, including full current-file reviews of `Checker.Helpers.cs`
 (13,025 lines), `Symbols.cs` (1,820), `TemplateLiteralType.cs` (1,458), 15 Harness/held-out/
-`eng` files (7,916 lines), and five Conformance core files (5,029 lines). New report
-coverage, confirmed residuals and ledger counts are kept live in
+`eng` files (7,916 lines), five Conformance core files (5,029 lines), current `Scanner.cs`
+(2,468), `ModuleResolver.cs` (1,920), `StandardDecorators.cs` (5,062), `Using.cs` (407),
+`ClassFeatures.cs` (4,048), `Modules.cs` (2,361) and `OptionalChains.cs` (2,265). `Parser.cs`
+has 2,384/8,311 lines explicitly covered (partial). Independent verifiers upgraded the
+new core2 (8/8), harness/eng (12/12), Conformance (6/6), text/string (5/5),
+StandardDecorators (6/6) and ClassFeatures (3 new High plus one cross-report overlap) audits;
+new ModuleResolver and Modules/OptionalChains findings remained pending verification at this
+checkpoint. New report coverage, confirmed residuals and ledger counts are kept live in
 `docs/research/feature-audit-status.md` and
 `artifacts/review-audit/ledger.jsonl`; the completed legacy repudiation of stale
 confirmed-blocker entries (including AUD-0007/AUD-48) is recorded there rather than claimed

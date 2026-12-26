@@ -121,8 +121,17 @@ remain unavailable, not counted as passes.
   including an unhandled stack exhaustion.
 - Added full current-file reviews of `Checker.Helpers.cs` (1–13025), `Symbols.cs` (1–1820),
   `TemplateLiteralType.cs` (1–1458), TypeResolver tail (16500–16971), 15 Harness/held-out/
-  `eng` files (7,916 lines), and five Conformance core files (5,029 lines); additional 12:29
-  slots continue through text/string, StandardDecorators and ClassFeatures domains.
+  `eng` files (7,916 lines), five Conformance core files (5,029 lines), current `Scanner.cs`
+  (2,468), `ModuleResolver.cs` (1,920), `StandardDecorators.cs` (5,062), `Using.cs` (407),
+  `ClassFeatures.cs` (4,048), `Modules.cs` (2,361) and `OptionalChains.cs` (2,265). `Parser.cs`
+  has explicit partial ranges (2,384/8,311 lines); remaining slots continue on ObjectRest,
+  Checker delta and independent verification of new findings.
+- Independent verifiers confirmed core2 8/8 (2 High), harness/eng 12/12, Conformance 6/6,
+  text/string 5/5 (2 High), standard decorators 6/6 (5 High), and ClassFeatures 3 new High
+  plus one overlap with standard-decorator parameter-list scanning. Pending new reports
+  include ModuleResolver (8 findings) and Modules/OptionalChains (5 findings); the live
+  ledger at 13:05 has 71 entries (18 fixed-pending, 15 confirmed should-fix, 34 pending
+  independent verification, 0 confirmed-blocker).
 - Final ledger and matrix counts are in `docs/research/feature-audit-status.md` and
   `artifacts/review-audit/ledger.jsonl`. Coverage remains partial and is not a 100% line-by-line
   claim. Recommendation remains **hold `0.4.0`**; no tag, release, version bump or frozen-input
