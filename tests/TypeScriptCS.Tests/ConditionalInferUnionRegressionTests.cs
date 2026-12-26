@@ -96,4 +96,36 @@ public sealed class ConditionalInferUnionRegressionTests
 
         Assert.Empty(TestCompiler.CompileDiagnostics(source));
     }
+
+    [Fact]
+    public void InfersArrayPatternElementUnionFromTupleRestCarrier()
+    {
+        const string source = """
+            type Elem<T> = T extends (infer U)[] ? U : never;
+            declare const main: Elem<[string, ...number[]]>;
+            const badNumber: number = main;
+            const badNumberArray: number[] = main;
+            declare const restOnly: Elem<[...number[]]>;
+            const badRestString: string = restOnly;
+            declare const middle: Elem<[string, ...number[], boolean]>;
+            const goodMiddle: string | number | boolean = middle;
+            declare const fixed: Elem<[string, number]>;
+            const goodFixed: string | number = fixed;
+            """;
+
+        var diagnostics = TestCompiler.CompileDiagnosticsWithPositions(source)
+            .Select(static diagnostic => (
+                diagnostic.Line,
+                diagnostic.Column,
+                diagnostic.Code,
+                Message: diagnostic.Message.Split('\n')[0].TrimEnd('\r')))
+            .ToArray();
+        Assert.Equal(
+            [
+                (3, 7, 2322, "Type 'string | number' is not assignable to type 'number'."),
+                (4, 7, 2322, "Type 'string | number' is not assignable to type 'number[]'."),
+                (6, 7, 2322, "Type 'number' is not assignable to type 'string'."),
+            ],
+            diagnostics);
+    }
 }
