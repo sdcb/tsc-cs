@@ -8493,7 +8493,36 @@ public sealed partial class Checker
         if (expression is PropertyAccessExpressionSyntax access)
         {
             var receiverType = GetOptionalAccessReceiverType(access.Expression);
-            if (!TryResolveOptionalPropertyType(receiverType, access.Name.Value, out memberType))
+            var usedDeclaredFallback = false;
+            if (ContainsNullish(receiverType) && RemoveNullish(receiverType).IsNever)
+            {
+                var declaredReceiverType = CheckExpressionWithoutFlow(access.Expression);
+                if (!RemoveNullish(declaredReceiverType).IsNever &&
+                    TypeRelations.Materialize(declaredReceiverType) is not ErrorType)
+                {
+                    receiverType = declaredReceiverType;
+                    usedDeclaredFallback = true;
+                }
+                else if (TypeRelations.Materialize(declaredReceiverType) is ErrorType)
+                {
+                    path = new FlowPath(_optionalFlowSymbol, OptionalFlowPathProperty);
+                    _flow.Paths.SetNarrowed(path, ErrorType.Instance);
+                    return true;
+                }
+                else
+                {
+                    ReportMissingProperty(access.Name.Span, access.Name.Value, PrimitiveType.Never);
+                    path = new FlowPath(_optionalFlowSymbol, OptionalFlowPathProperty);
+                    _flow.Paths.SetNarrowed(path, ErrorType.Instance);
+                    return true;
+                }
+            }
+
+            if (!TryResolveOptionalPropertyType(
+                    receiverType,
+                    access.Name.Value,
+                    out memberType,
+                    allowNonShortCircuit: usedDeclaredFallback))
             {
                 path = default;
                 return false;
@@ -8503,8 +8532,24 @@ public sealed partial class Checker
         {
             var element = (ElementAccessExpressionSyntax)expression;
             var receiverType = GetOptionalAccessReceiverType(element.Expression);
+            var usedDeclaredFallback = false;
+            if (ContainsNullish(receiverType) && RemoveNullish(receiverType).IsNever)
+            {
+                var declaredReceiverType = CheckExpressionWithoutFlow(element.Expression);
+                if (!RemoveNullish(declaredReceiverType).IsNever &&
+                    TypeRelations.Materialize(declaredReceiverType) is not ErrorType)
+                {
+                    receiverType = declaredReceiverType;
+                    usedDeclaredFallback = true;
+                }
+            }
+
             var indexType = GetOptionalAccessReceiverType(element.ArgumentExpression);
-            if (!TryResolveOptionalElementType(receiverType, indexType, out memberType))
+            if (!TryResolveOptionalElementType(
+                    receiverType,
+                    indexType,
+                    out memberType,
+                    allowNonShortCircuit: usedDeclaredFallback))
             {
                 path = default;
                 return false;
@@ -8647,7 +8692,28 @@ public sealed partial class Checker
         }
     }
 
-    private bool TryResolveOptionalPropertyType(TsType receiverType, string propertyName, out TsType result)
+    private TsType CheckExpressionWithoutFlow(ExpressionSyntax expression)
+    {
+        expression = UnwrapParentheses(expression);
+        var previousFlow = _flow;
+        _flow = new FlowState();
+        _diagnosticSuppressionDepth++;
+        try
+        {
+            return CheckExpression(expression);
+        }
+        finally
+        {
+            _diagnosticSuppressionDepth--;
+            _flow = previousFlow;
+        }
+    }
+
+    private bool TryResolveOptionalPropertyType(
+        TsType receiverType,
+        string propertyName,
+        out TsType result,
+        bool allowNonShortCircuit = false)
     {
         if (!TryCollectOptionalReceiverMembers(receiverType, out var members, out var shortCircuits, out var immediateResult))
         {
@@ -8667,7 +8733,7 @@ public sealed partial class Checker
             return true;
         }
 
-        if (!shortCircuits)
+        if (!shortCircuits && !allowNonShortCircuit)
         {
             result = null!;
             return false;
@@ -8676,22 +8742,31 @@ public sealed partial class Checker
         var propertyTypes = new List<TsType>(members.Count);
         foreach (var member in members)
         {
-            if (!TryGetPropertyType(member, propertyName, out var propertyType))
+            var lookupMember = TypeRelations.Materialize(member) is PrimitiveType { DisplayName: "unknown" }
+                ? new ObjectType(null)
+                : member;
+            if (!TryGetPropertyType(lookupMember, propertyName, out var propertyType))
             {
                 result = null!;
                 return false;
             }
 
             propertyTypes.Add(WithResolvedDeclaredDefaults(
-                TypeRelations.SubstituteThis(propertyType, member),
-                member));
+                TypeRelations.SubstituteThis(propertyType, lookupMember),
+                lookupMember));
         }
 
-        result = AddOptionalUndefined(CombineFlowTypes(propertyTypes));
+        result = shortCircuits || allowNonShortCircuit
+            ? AddOptionalUndefined(CombineFlowTypes(propertyTypes))
+            : CombineFlowTypes(propertyTypes);
         return true;
     }
 
-    private bool TryResolveOptionalElementType(TsType receiverType, TsType indexType, out TsType result)
+    private bool TryResolveOptionalElementType(
+        TsType receiverType,
+        TsType indexType,
+        out TsType result,
+        bool allowNonShortCircuit = false)
     {
         if (!TryCollectOptionalReceiverMembers(receiverType, out var members, out var shortCircuits, out var immediateResult))
         {
@@ -8711,14 +8786,16 @@ public sealed partial class Checker
             return true;
         }
 
-        if (!shortCircuits)
+        if (!shortCircuits && !allowNonShortCircuit)
         {
             result = null!;
             return false;
         }
 
         var elementTypes = members.Select(member => ResolveElementAccessType(member, indexType)).ToArray();
-        result = AddOptionalUndefined(CombineFlowTypes(elementTypes));
+        result = shortCircuits || allowNonShortCircuit
+            ? AddOptionalUndefined(CombineFlowTypes(elementTypes))
+            : CombineFlowTypes(elementTypes);
         return true;
     }
 
@@ -8765,7 +8842,8 @@ public sealed partial class Checker
                 immediateResult = PrimitiveType.Any;
                 return true;
             case PrimitiveType { DisplayName: "unknown" }:
-                return false;
+                members.Add(new ObjectType(null));
+                return true;
             default:
                 members.Add(type);
                 return true;

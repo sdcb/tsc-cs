@@ -1389,6 +1389,14 @@ public sealed class ObjectType : TsType
     internal bool IsJsxAttributes { get; init; }
 
     /// <summary>
+    /// True for the empty anonymous object produced when non-null asserting or removing
+    /// nullishness from <c>unknown</c>. The pinned checker keeps a distinct
+    /// unknownEmptyObjectType so the <c>in</c> RHS primitive check can emit TS2638 even
+    /// though the type is structurally assignable to <c>object</c>.
+    /// </summary>
+    internal bool IsUnknownEmptyObject { get; init; }
+
+    /// <summary>
     /// True when this object is the resolved form of a mapped type. The distinction matters for
     /// key-set relations under <c>NoIndexSignatures</c>: a mapped string index contributes its
     /// numeric key counterpart, while an explicit string index signature does not.

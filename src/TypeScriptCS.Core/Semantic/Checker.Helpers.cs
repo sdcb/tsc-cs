@@ -12506,6 +12506,7 @@ public sealed partial class Checker
                             instanceType,
                             isStatic: (getter.Modifiers & SyntaxModifiers.Static) != 0,
                             contextualType: null,
+                            isSetter: false,
                             ref staticThisType);
                         break;
                     case SetAccessorDeclarationSyntax setter:
@@ -12568,6 +12569,7 @@ public sealed partial class Checker
                             instanceType,
                             isStatic: setterIsStatic,
                             contextualType: setterContext,
+                            isSetter: true,
                             ref staticThisType);
                         break;
                 }
@@ -12694,6 +12696,7 @@ public sealed partial class Checker
         TsType? instanceType,
         bool isStatic,
         FunctionType? contextualType,
+        bool isSetter,
         ref TsType? staticThisType)
     {
         var accessorName = name is IdentifierNameSyntax identifierName
@@ -12719,7 +12722,8 @@ public sealed partial class Checker
             thisType,
             isMethod: true,
             allowThisType: !isStatic,
-            allowThisTypeInBody: !isStatic);
+            allowThisTypeInBody: !isStatic,
+            isSetter: isSetter);
     }
 
     // Candidate's ResolveIdentifier treats uninitialized top-level named object/tuple bindings

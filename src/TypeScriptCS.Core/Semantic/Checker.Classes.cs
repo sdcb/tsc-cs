@@ -4612,6 +4612,69 @@ public sealed partial class Checker
                     allowThisTypeInBody: true);
             }
 
+            foreach (var getter in expression.Members.OfType<GetAccessorDeclarationSyntax>())
+            {
+                if (getter.Body is null ||
+                    (getter.Modifiers & (SyntaxModifiers.Declare | SyntaxModifiers.Abstract)) != 0)
+                {
+                    continue;
+                }
+
+                var getterName = getter.Name is IdentifierNameSyntax getterIdentifier
+                    ? getterIdentifier
+                    : new IdentifierNameSyntax(getter.Source, getter.Name.Span);
+                var function = new FunctionDeclarationSyntax(
+                    getter.Source,
+                    getter.Span,
+                    getter.Modifiers,
+                    isGenerator: false,
+                    getterName,
+                    [],
+                    getter.Parameters,
+                    getter.ReturnType,
+                    getter.Body);
+                var isStaticGetter = (getter.Modifiers & SyntaxModifiers.Static) != 0;
+                CheckFunctionDeclaration(
+                    function,
+                    typeEnvironment,
+                    thisType: isStaticGetter ? null : constructor.InstanceType,
+                    isMethod: true,
+                    allowThisType: !isStaticGetter,
+                    allowThisTypeInBody: !isStaticGetter);
+            }
+
+            foreach (var setter in expression.Members.OfType<SetAccessorDeclarationSyntax>())
+            {
+                if (setter.Body is null ||
+                    (setter.Modifiers & (SyntaxModifiers.Declare | SyntaxModifiers.Abstract)) != 0)
+                {
+                    continue;
+                }
+
+                var setterName = setter.Name is IdentifierNameSyntax setterIdentifier
+                    ? setterIdentifier
+                    : new IdentifierNameSyntax(setter.Source, setter.Name.Span);
+                var function = new FunctionDeclarationSyntax(
+                    setter.Source,
+                    setter.Span,
+                    setter.Modifiers,
+                    isGenerator: false,
+                    setterName,
+                    [],
+                    setter.Parameters,
+                    setter.ReturnType,
+                    setter.Body);
+                var isStaticSetter = (setter.Modifiers & SyntaxModifiers.Static) != 0;
+                CheckFunctionDeclaration(
+                    function,
+                    typeEnvironment,
+                    thisType: isStaticSetter ? null : constructor.InstanceType,
+                    isMethod: true,
+                    allowThisType: !isStaticSetter,
+                    allowThisTypeInBody: !isStaticSetter,
+                    isSetter: true);
+            }
+
             foreach (var memberConstructor in expression.Members.OfType<ConstructorDeclarationSyntax>())
             {
                 if (memberConstructor.Body is null ||
