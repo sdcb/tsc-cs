@@ -4293,6 +4293,17 @@ public sealed partial class Checker
                 CheckNestedClassExpressions(elementAccess.Expression);
                 CheckNestedClassExpressions(elementAccess.ArgumentExpression);
                 return;
+            case TaggedTemplateExpressionSyntax taggedTemplate:
+                CheckNestedClassExpressions(taggedTemplate.Tag);
+                CheckNestedClassExpressions(taggedTemplate.Template);
+                return;
+            case TemplateExpressionSyntax templateExpression:
+                foreach (var span in templateExpression.Spans)
+                {
+                    CheckNestedClassExpressions(span.Expression);
+                }
+
+                return;
         }
     }
 
