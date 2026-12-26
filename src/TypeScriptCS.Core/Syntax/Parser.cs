@@ -2556,7 +2556,7 @@ public sealed class Parser
 
             var body = ParseClassFunctionBody(isGenerator, isAsync, reportBraceOrSemicolon: true);
             var method = new MethodDeclarationSyntax(_source, SpanFrom(start), modifiers, isGenerator, memberName, isOptional, typeParameters, parameters, returnType, body);
-            ValidateMemberModifiers(
+            method.HasModifierGrammarError = ValidateMemberModifiers(
                 SyntaxKind.MethodDeclaration,
                 parsedModifiers,
                 in modifierNodes,

@@ -922,6 +922,7 @@ public sealed class MethodDeclarationSyntax(
     : ClassElementSyntax(SyntaxKind.MethodDeclaration, source, span)
 {
     public SyntaxModifiers Modifiers { get; } = modifiers;
+    internal bool HasModifierGrammarError { get; set; }
     public bool IsGenerator { get; } = isGenerator;
     public NameSyntax Name { get; } = name;
     public bool IsOptional { get; } = isOptional;

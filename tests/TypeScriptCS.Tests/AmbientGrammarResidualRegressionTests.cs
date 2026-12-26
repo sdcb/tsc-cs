@@ -6,6 +6,20 @@ namespace TypeScriptCS.Tests;
 
 public sealed class AmbientGrammarResidualRegressionTests
 {
+    [Fact]
+    public void AbstractAsyncGeneratorMethodDoesNotAddOverloadGeneratorDiagnostic()
+    {
+        var diagnostic = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions("""
+            abstract class C {
+              abstract async *m(): Iterable<number>;
+            }
+            """,
+            target: "esnext",
+            strict: true));
+
+        Assert.Equal((2, 12, 1243), (diagnostic.Line, diagnostic.Column, diagnostic.Code));
+    }
+
     private const string AmbientInitializer = "Initializers are not allowed in ambient contexts.";
     private const string AmbientImplementation = "An implementation cannot be declared in ambient contexts.";
     private const string AmbientStatement = "Statements are not allowed in ambient contexts.";

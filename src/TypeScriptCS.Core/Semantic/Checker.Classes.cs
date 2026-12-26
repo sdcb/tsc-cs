@@ -9821,9 +9821,10 @@ public sealed partial class Checker
         TextSpan declarationSpan,
         int nameStart,
         bool isAmbient,
-        bool hasBody)
+        bool hasBody,
+        bool suppressForSignatureGrammarError = false)
     {
-        if (!isGenerator)
+        if (!isGenerator || suppressForSignatureGrammarError)
         {
             return;
         }
@@ -10068,6 +10069,7 @@ public sealed partial class Checker
                         1245,
                         DiagnosticMessages.Format(1245, methodDeclaration.Name.Text));
                 }
+                var diagnosticsBeforeSignatureGrammar = _diagnostics.Count;
                 var methodEnvironment = CheckTypeParametersGrammar(
                     methodDeclaration.TypeParameters,
                     environment,
@@ -10099,7 +10101,10 @@ public sealed partial class Checker
                     methodDeclaration.Span,
                     methodDeclaration.Name.Span.Start,
                     inAmbientContext,
-                    methodDeclaration.Body is not null);
+                    methodDeclaration.Body is not null,
+                    suppressForSignatureGrammarError:
+                        methodDeclaration.HasModifierGrammarError ||
+                        _diagnostics.Count > diagnosticsBeforeSignatureGrammar);
                 if (methodDeclaration.ReturnType is not null)
                 {
                     CheckTypeGrammar(
