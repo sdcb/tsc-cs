@@ -896,6 +896,7 @@ public sealed partial class Checker
                         IsFreshLiteral = obj.IsFreshLiteral,
                         ContainsSpread = obj.ContainsSpread,
                         IsMaterializedMappedType = obj.IsMaterializedMappedType,
+                        IsClassConstructorValue = obj.IsClassConstructorValue,
                     };
                     if (!context.TryAddObject(obj, widenedObject, out cachedObject))
                     {
@@ -1698,6 +1699,7 @@ public sealed partial class Checker
             ContainsSpread = obj.ContainsSpread,
             IsMaterializedMappedType = obj.IsMaterializedMappedType,
             IsSyntheticOverloadHolder = obj.IsSyntheticOverloadHolder,
+            IsClassConstructorValue = obj.IsClassConstructorValue,
         };
         normalized = rebuilt;
         return true;
@@ -5506,7 +5508,10 @@ public sealed partial class Checker
                     obj.ArrayElementType,
                     obj.IsArrayDerived,
                     obj.AliasDisplayName,
-                    obj.IndexSignatures);
+                    obj.IndexSignatures)
+                {
+                    IsClassConstructorValue = obj.IsClassConstructorValue,
+                };
             }
             default:
                 return type;
@@ -11561,6 +11566,7 @@ public sealed partial class Checker
                 MappedIntersectionSource = objectType.MappedIntersectionSource,
                 GenericSymbol = objectType.GenericSymbol,
                 GenericArguments = objectType.GenericArguments,
+                IsClassConstructorValue = objectType.IsClassConstructorValue,
             },
             UnionType union => new UnionType(union.Types)
             {
@@ -11604,7 +11610,10 @@ public sealed partial class Checker
         {
             var environment = _resolver.CreateTypeArgumentMap(classSymbol.Declaration.TypeParameters);
             var staticProperties = ResolveClassStaticProperties(classSymbol.Declaration, environment);
-            return new ObjectType($"typeof {classSymbol.Name}", () => staticProperties, environment, constructSignatures: [constructor]);
+            return new ObjectType($"typeof {classSymbol.Name}", () => staticProperties, environment, constructSignatures: [constructor])
+            {
+                IsClassConstructorValue = true,
+            };
         }
 
         return tagType;

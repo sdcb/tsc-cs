@@ -1528,7 +1528,10 @@ public sealed partial class Checker
             baseStaticType?.ArrayElementType,
             baseStaticType?.IsArrayDerived ?? false,
             baseStaticType?.AliasDisplayName,
-            indexSignatures);
+            indexSignatures)
+        {
+            IsClassConstructorValue = true,
+        };
     }
 
     private ObjectType BuildClassExpressionDecoratorTargetType(ClassExpressionSyntax expression) =>
@@ -1571,7 +1574,10 @@ public sealed partial class Checker
             environment,
             constructSignatures: [constructor],
             callSignatures: [],
-            indexSignatures: indexSignatures);
+            indexSignatures: indexSignatures)
+        {
+            IsClassConstructorValue = true,
+        };
     }
 
     private static string? InferClassExpressionDecoratorName(ClassExpressionSyntax expression)

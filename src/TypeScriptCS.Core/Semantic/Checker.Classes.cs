@@ -2952,7 +2952,10 @@ public sealed partial class Checker
             effectiveEnvironment,
             constructSignatures: constructSignatures,
             callSignatures: valueType?.CallSignatures,
-            indexSignatures: valueType?.IndexSignatures ?? ResolveClassStaticIndexSignatures(declaration, effectiveEnvironment));
+            indexSignatures: valueType?.IndexSignatures ?? ResolveClassStaticIndexSignatures(declaration, effectiveEnvironment))
+        {
+            IsClassConstructorValue = true,
+        };
     }
 
     private static bool IsClassValueForDeclaration(ValueSymbol value, ClassDeclarationSyntax declaration) =>

@@ -229,11 +229,55 @@ public sealed class InferenceAndUnionPropertyResidualRegressionTests
             const r: number = call(restFn);
             """;
 
-        var optionalDiagnostics = TestCompiler.CompileDiagnostics(optionalTarget);
-        Assert.DoesNotContain(optionalDiagnostics, static diagnostic => diagnostic.Code == 2322);
-        Assert.DoesNotContain(
-            optionalDiagnostics,
-            static diagnostic => diagnostic.Message.Contains("number[]", StringComparison.Ordinal));
+        var optionalDiagnostic = Assert.Single(TestCompiler.CompileDiagnostics(optionalTarget));
+        Assert.Equal(2345, optionalDiagnostic.Code);
+        Assert.Equal(
+            """
+            Argument of type '(...args: number[]) => void' is not assignable to parameter of type '(a: number, b?: number | undefined) => void'.
+              Types of parameters 'args' and 'b' are incompatible.
+                Type 'number | undefined' is not assignable to type 'number'.
+                  Type 'undefined' is not assignable to type 'number'.
+            """,
+            optionalDiagnostic.Message);
+    }
+
+    [Fact]
+    public void OptionalCallbackTargetAppliesUndefinedCompatibilityControls()
+    {
+        const string acceptedUndefinedRest = """
+            declare function select<T>(handler: (left: T, right?: T) => void): T;
+            declare const variadic: (...items: (number | undefined)[]) => void;
+            const selected = select(variadic);
+            const checked: number | undefined = selected;
+            """;
+
+        Assert.Empty(TestCompiler.CompileDiagnostics(acceptedUndefinedRest));
+
+        const string strictOptionalTarget = """
+            declare function select<T>(handler: (left: T, right?: T) => void): T;
+            declare const variadic: (...items: number[]) => void;
+            const selected: number = select(variadic);
+            """;
+
+        Assert.Empty(TestCompiler.CompileDiagnostics(strictOptionalTarget, strict: false));
+
+        const string fixedParams = """
+            declare function select<T>(handler: (left: T, right: T) => void): T;
+            declare const fixed: (left: number, right: number) => void;
+            const selected: number = select(fixed);
+            """;
+
+        Assert.Empty(TestCompiler.CompileDiagnostics(fixedParams));
+
+        const string fixedSourceToOptionalTarget = """
+            declare function select<T>(handler: (left: T, right?: T) => void): T;
+            declare const fixed: (left: number, right: number) => void;
+            const selected: number = select(fixed);
+            """;
+
+        var fixedSourceDiagnostic = Assert.Single(TestCompiler.CompileDiagnostics(fixedSourceToOptionalTarget));
+        Assert.Equal(2345, fixedSourceDiagnostic.Code);
+        Assert.Contains("right?: number | undefined", fixedSourceDiagnostic.Message);
     }
 
     [Fact]

@@ -1914,5 +1914,8 @@ public class ValueSymbol(string name, TextSpan span) : TsSymbol(name, span)
             arrayElementType: left.ArrayElementType ?? right.ArrayElementType,
             isArrayDerived: left.IsArrayDerived || right.IsArrayDerived,
             aliasDisplayName: left.AliasDisplayName ?? right.AliasDisplayName,
-            indexSignatures: left.IndexSignatures.Concat(right.IndexSignatures).ToArray());
+            indexSignatures: left.IndexSignatures.Concat(right.IndexSignatures).ToArray())
+        {
+            IsClassConstructorValue = left.IsClassConstructorValue || right.IsClassConstructorValue,
+        };
 }

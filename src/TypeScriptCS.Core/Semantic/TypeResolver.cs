@@ -6754,6 +6754,16 @@ public sealed class TypeResolver
             for (var extendIndex = 0; extendIndex < declaration.Extends.Count; extendIndex++)
             {
                 var extended = declaration.Extends[extendIndex];
+                if (extended is ParenthesizedTypeSyntax or ImportTypeSyntax)
+                {
+                    // Provenance: pinned typescript-go internal/checker/checker.go
+                    // checkInterfaceDeclaration: interface heritage must be an
+                    // identifier/qualified-name with optional type arguments; parenthesized
+                    // and import-type heritage elements report TS2499 at the expression start.
+                    _diagnostics.ReportError(_source, extended.Span, 2499, DiagnosticMessages.Format(2499));
+                    continue;
+                }
+
                 var resolvedBase = MaterializeHeritageBase(ResolveType(extended, environment));
                 if (resolvedBase is ObjectType baseType)
                 {
@@ -6796,22 +6806,16 @@ public sealed class TypeResolver
                     properties ??= new List<TsProperty>(declaration.Members.Count + 1);
                     AddArrayHeritageMembers(arrayBase, properties);
                 }
-                else if (resolvedBase is UnionType anyUnion &&
-                         anyUnion.Types.Any(static member => TypeRelations.Materialize(member).IsAny))
+                else if (IsAnyHeritageBase(resolvedBase) && IsEntityNameAnyHeritageReference(extended))
                 {
-                    // A union that collapses to any is a valid interface base.
+                    // A type reference that resolves to any (directly, through a union or
+                    // intersection that collapses to any, or through a generic/conditional alias
+                    // such as ReturnType) is a valid interface base. Direct primitive keywords
+                    // still report TS2840, and non-entity-name syntax still reports an error.
                 }
                 else if (resolvedBase is PrimitiveType or LiteralType or EnumType or OpaqueType)
                 {
                     var heritageText = extended.Source.ToString(extended.Span).Trim();
-                    if (resolvedBase is PrimitiveType { DisplayName: "any" } &&
-                        !string.Equals(heritageText, "any", StringComparison.Ordinal))
-                    {
-                        // A type alias that resolves to any is a valid interface heritage;
-                        // only the direct primitive keyword produces TS2840.
-                        continue;
-                    }
-
                     var code = resolvedBase is PrimitiveType &&
                         heritageText is "any" or "string" or "number" or "boolean" or "never" or "unknown"
                             ? 2840
@@ -6825,6 +6829,37 @@ public sealed class TypeResolver
                 {
                     _diagnostics.ReportError(_source, extended.Span, 2312, DiagnosticMessages.Format(2312));
                 }
+            }
+
+            static bool IsAnyHeritageBase(TsType type) =>
+                type is PrimitiveType { IsAny: true } ||
+                type is UnionType union &&
+                union.Types.Any(static member => TypeRelations.Materialize(member) is PrimitiveType { IsAny: true });
+
+            bool IsEntityNameAnyHeritageReference(TypeSyntax type)
+            {
+                if (type is not TypeReferenceSyntax reference)
+                {
+                    return false;
+                }
+
+                // In a global script, a top-level type alias whose name collides with a bundled
+                // library type is a TS2300 duplicate identifier; the library symbol wins for
+                // references, so do not exempt such a reference as an `any` alias (for example
+                // `type Pick<T> = any; interface Bad extends Pick<true>`).
+                if (reference.TypeName is IdentifierNameSyntax identifier &&
+                    SourceFile is { IsExternalModule: false } &&
+                    !_source.FilePath.StartsWith("<bundled>/", StringComparison.Ordinal) &&
+                    !_source.FilePath.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase) &&
+                    _types.TryGetValue(identifier.Value, out var localType) &&
+                    localType is TypeAliasSymbol &&
+                    _libraries is not null &&
+                    _libraries.TryGetType(identifier.Value, out _))
+                {
+                    return false;
+                }
+
+                return true;
             }
 
             var own = ResolveMembers(declaration.Members, memberEnvironment);
@@ -7747,7 +7782,10 @@ public sealed class TypeResolver
             name,
             () => staticProperties,
             environment,
-            constructSignatures: [constructor]);
+            constructSignatures: [constructor])
+        {
+            IsClassConstructorValue = true,
+        };
     }
 
     private ConstructorType ResolveClassExpressionConstructorCore(
@@ -10591,7 +10629,7 @@ public sealed class TypeResolver
                 useCurrentEnvironmentForNonGenericAlias: true);
         }
 
-        if (name is "Array" or "ReadonlyArray")
+        if ((name is "Array" or "ReadonlyArray") && !_types.ContainsKey(name))
         {
             if (arguments.Length != 1)
             {
@@ -18237,6 +18275,7 @@ internal static class EnumLiteralWidening
                         OriginatesFromObjectLiteral = obj.OriginatesFromObjectLiteral,
                         ContainsSpread = obj.ContainsSpread,
                         IsMaterializedMappedType = obj.IsMaterializedMappedType,
+                        IsClassConstructorValue = obj.IsClassConstructorValue,
                     };
                 }
                 finally

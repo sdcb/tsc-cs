@@ -61,6 +61,7 @@ public sealed partial class Checker
 
     private readonly Dictionary<ValueSymbol, DestructuredBindingAlias> _destructuredBindingAliases = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<ValueSymbol, ExpressionSyntax> _narrowingConditionAliases = new(ReferenceEqualityComparer.Instance);
+    private readonly HashSet<ValueSymbol> _resolvingAliasRootSymbols = new(ReferenceEqualityComparer.Instance);
     private readonly HashSet<ValueSymbol> _activeNarrowingConditionAliases = new(ReferenceEqualityComparer.Instance);
     private readonly HashSet<ValueSymbol> _activeDiscriminantAliasPropagation = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<ValueSymbol, List<FlowAssignmentSite>> _flowAssignmentSitesBySymbol = new(ReferenceEqualityComparer.Instance);
@@ -2060,6 +2061,20 @@ public sealed partial class Checker
                         }
                     }
                 }
+                else if (TryEvaluateConstantCondition(binary.Right, out var rightValue))
+                {
+                    if (binary.OperatorToken == SyntaxKind.AmpersandAmpersandToken && !rightValue)
+                    {
+                        value = false;
+                        return true;
+                    }
+
+                    if (binary.OperatorToken == SyntaxKind.BarBarToken && rightValue)
+                    {
+                        value = true;
+                        return true;
+                    }
+                }
 
                 break;
         }
@@ -2290,8 +2305,23 @@ public sealed partial class Checker
                 case SyntaxKind.AmpersandAmpersandToken:
                     if (whenTrue)
                     {
-                        foreach (var operand in CollectLogicalOperands(binary, SyntaxKind.AmpersandAmpersandToken))
+                        var operands = CollectLogicalOperands(binary, SyntaxKind.AmpersandAmpersandToken);
+                        if (operands.Any(static operand =>
+                                TryEvaluateConstantCondition(operand, out var constantValue) && !constantValue))
                         {
+                            state.IsUnreachable = true;
+                            state.Assigned.Clear();
+                            state.Narrowed.Clear();
+                            return;
+                        }
+
+                        foreach (var operand in operands)
+                        {
+                            if (TryEvaluateConstantCondition(operand, out _))
+                            {
+                                continue;
+                            }
+
                             ApplyNarrowing(state, operand, true);
                         }
                     }
@@ -2304,8 +2334,23 @@ public sealed partial class Checker
                 case SyntaxKind.BarBarToken:
                     if (!whenTrue)
                     {
-                        foreach (var operand in CollectLogicalOperands(binary, SyntaxKind.BarBarToken))
+                        var operands = CollectLogicalOperands(binary, SyntaxKind.BarBarToken);
+                        if (operands.Any(static operand =>
+                                TryEvaluateConstantCondition(operand, out var constantValue) && constantValue))
                         {
+                            state.IsUnreachable = true;
+                            state.Assigned.Clear();
+                            state.Narrowed.Clear();
+                            return;
+                        }
+
+                        foreach (var operand in operands)
+                        {
+                            if (TryEvaluateConstantCondition(operand, out _))
+                            {
+                                continue;
+                            }
+
                             ApplyNarrowing(state, operand, false);
                         }
                     }
@@ -2435,18 +2480,72 @@ public sealed partial class Checker
         {
             var operand = operands[i];
             var isLast = i + 1 == operands.Count;
-            if (whenTrue && operatorToken == SyntaxKind.BarBarToken && IsFalseLiteral(operand))
+            var hasConstantValue = TryEvaluateConstantCondition(operand, out var constantValue);
+            if (whenTrue && operatorToken == SyntaxKind.BarBarToken)
             {
-                continue;
+                if (hasConstantValue && !constantValue)
+                {
+                    continue;
+                }
+
+                var alternative = prefix.Clone();
+                if (!hasConstantValue)
+                {
+                    ApplyNarrowing(alternative, operand, whenTrue: true);
+                }
+
+                alternatives.Add(alternative);
+                if (hasConstantValue && constantValue)
+                {
+                    break;
+                }
+            }
+            else if (!whenTrue && operatorToken == SyntaxKind.AmpersandAmpersandToken)
+            {
+                if (hasConstantValue && constantValue)
+                {
+                    continue;
+                }
+
+                var alternative = prefix.Clone();
+                if (!hasConstantValue)
+                {
+                    ApplyNarrowing(alternative, operand, whenTrue: false);
+                }
+
+                alternatives.Add(alternative);
+                if (hasConstantValue && !constantValue)
+                {
+                    break;
+                }
+            }
+            else
+            {
+                if (whenTrue && operatorToken == SyntaxKind.BarBarToken && IsFalseLiteral(operand))
+                {
+                    continue;
+                }
+
+                var alternative = prefix.Clone();
+                ApplyNarrowing(alternative, operand, whenTrue);
+                alternatives.Add(alternative);
             }
 
-            var alternative = prefix.Clone();
-            ApplyNarrowing(alternative, operand, whenTrue);
-            alternatives.Add(alternative);
-            if (!isLast)
+            if (!isLast && !(hasConstantValue &&
+                    ((operatorToken == SyntaxKind.BarBarToken && constantValue) ||
+                     (operatorToken == SyntaxKind.AmpersandAmpersandToken && !constantValue))))
             {
-                ApplyNarrowing(prefix, operand, !whenTrue);
+                ApplyNarrowing(prefix, operand, whenTrue: !whenTrue);
             }
+        }
+
+        alternatives.RemoveAll(static alternative => alternative.IsUnreachable);
+        if (alternatives.Count == 0)
+        {
+            state.IsUnreachable = true;
+            state.Assigned.Clear();
+            state.Narrowed.Clear();
+            return;
         }
 
         MergeLogicalAlternatives(state, alternatives);
@@ -3099,7 +3198,8 @@ public sealed partial class Checker
         try
         {
             var constructorType = TypeRelations.Materialize(CheckExpression(constructorExpression));
-            if (constructorType is PrimitiveType { DisplayName: "any" or "unknown" } or ErrorType)
+            if (constructorType is PrimitiveType { DisplayName: "any" or "unknown" } or ErrorType ||
+                !IsFunctionOrConstructorLikeType(constructorType))
             {
                 return false;
             }
@@ -3112,7 +3212,7 @@ public sealed partial class Checker
             candidateType = TypeRelations.Materialize(prototypeType);
             return !candidateType.IsAny &&
                 candidateType is not PrimitiveType { DisplayName: "object" } &&
-                candidateType.DisplayName is not ("Object" or "Function");
+                !IsGlobalObjectOrFunctionInstance(candidateType);
         }
         finally
         {
@@ -3121,7 +3221,26 @@ public sealed partial class Checker
         }
     }
 
-    private static TsType FilterConstructedBy(TsType rawType, TsType candidateType)
+    private static bool IsFunctionOrConstructorLikeType(TsType rawType, int depth = 0)
+    {
+        if (depth > 16)
+        {
+            return false;
+        }
+
+        var type = TypeRelations.Materialize(rawType);
+        return type switch
+        {
+            FunctionType or ConstructorType => true,
+            ObjectType objectType =>
+                objectType.CallSignatures.Count > 0 || objectType.ConstructSignatures.Count > 0,
+            IntersectionType intersection =>
+                intersection.Types.Any(member => IsFunctionOrConstructorLikeType(member, depth + 1)),
+            _ => false,
+        };
+    }
+
+    private TsType FilterConstructedBy(TsType rawType, TsType candidateType)
     {
         var type = TypeRelations.Materialize(rawType);
         if (type.IsAny)
@@ -3151,12 +3270,21 @@ public sealed partial class Checker
         return IsConstructedBy(type, candidateType) ? type : PrimitiveType.Never;
     }
 
-    private static bool IsConstructedBy(TsType rawType, TsType candidateType)
+    private bool IsConstructedBy(TsType rawType, TsType candidateType)
     {
         var type = TypeRelations.Materialize(rawType);
         if (type.IsAny)
         {
             return true;
+        }
+
+        var sourceClass = GetExplicitClassSymbol(type);
+        var candidateClass = GetExplicitClassSymbol(candidateType);
+        if (sourceClass is not null || candidateClass is not null)
+        {
+            return sourceClass is not null &&
+                candidateClass is not null &&
+                ReferenceEquals(sourceClass, candidateClass);
         }
 
         if (TypeRelations.IsAssignableTo(type, candidateType))
@@ -3308,6 +3436,24 @@ public sealed partial class Checker
                 if (constructedParts.Count > 0)
                 {
                     instanceType = CombineFlowTypes(constructedParts);
+                    return true;
+                }
+
+                break;
+
+            case IntersectionType constructorIntersection:
+                var intersectionInstances = new List<TsType>(constructorIntersection.Types.Count);
+                foreach (var member in constructorIntersection.Types)
+                {
+                    if (TryGetInstanceofInstanceType(member, out var memberInstance))
+                    {
+                        intersectionInstances.Add(memberInstance);
+                    }
+                }
+
+                if (intersectionInstances.Count > 0)
+                {
+                    instanceType = CombineFlowTypes(intersectionInstances);
                     return true;
                 }
 
@@ -3590,15 +3736,46 @@ public sealed partial class Checker
         var target = TypeRelations.Materialize(rawTarget);
         var memberBaseName = GetInstanceofBaseName(member);
         var targetBaseName = GetInstanceofBaseName(target);
-        if (memberBaseName is not null &&
-            string.Equals(memberBaseName, targetBaseName, StringComparison.Ordinal))
+        var memberClass = GetObjectClassSymbol(member);
+        var targetClass = GetObjectClassSymbol(target);
+        if (memberClass is not null && targetClass is not null)
         {
-            // Generic instantiations of the same class are all instances of that constructor.
+            if (ReferenceEquals(memberClass, targetClass))
+            {
+                // Generic instantiations of the same class are instances of that constructor.
+                return InstanceofRelation.MemberDerivedFromTarget;
+            }
+
+            var memberDerivation = GetClassDerivation(
+                memberClass,
+                targetClass,
+                new HashSet<ClassSymbol>(ReferenceEqualityComparer.Instance));
+            if (memberDerivation == ClassDerivation.Derived)
+            {
+                return InstanceofRelation.MemberDerivedFromTarget;
+            }
+
+            var targetDerivation = GetClassDerivation(
+                targetClass,
+                memberClass,
+                new HashSet<ClassSymbol>(ReferenceEqualityComparer.Instance));
+            if (targetDerivation == ClassDerivation.Derived)
+            {
+                return InstanceofRelation.TargetDerivedFromMember;
+            }
+
+            if (memberDerivation == ClassDerivation.Unrelated &&
+                targetDerivation == ClassDerivation.Unrelated)
+            {
+                return InstanceofRelation.Unrelated;
+            }
+        }
+        else if (memberBaseName is not null &&
+                 string.Equals(memberBaseName, targetBaseName, StringComparison.Ordinal))
+        {
             return InstanceofRelation.MemberDerivedFromTarget;
         }
 
-        var memberClass = GetObjectClassSymbol(member);
-        var targetClass = GetObjectClassSymbol(target);
         if (memberClass is not null && targetBaseName is not null)
         {
             var memberDerivation = GetClassDerivation(
@@ -3692,6 +3869,80 @@ public sealed partial class Checker
 
     private ClassDerivation GetClassDerivation(
         ClassSymbol classSymbol,
+        ClassSymbol targetClass,
+        HashSet<ClassSymbol> active)
+    {
+        if (ReferenceEquals(classSymbol, targetClass))
+        {
+            return ClassDerivation.Derived;
+        }
+
+        if (!active.Add(classSymbol))
+        {
+            return ClassDerivation.Unknown;
+        }
+
+        var hasUnknownClause = false;
+        foreach (var clause in classSymbol.Declaration.HeritageClauses)
+        {
+            if (clause.Token != SyntaxKind.ExtendsKeyword)
+            {
+                continue;
+            }
+
+            foreach (var heritage in clause.Types)
+            {
+                if (heritage.Expression is not IdentifierExpressionSyntax identifier)
+                {
+                    hasUnknownClause = true;
+                    continue;
+                }
+
+                TypeSymbol? baseSymbol = null;
+                if (!_types.TryGetValue(identifier.Value, out baseSymbol) &&
+                    (_libraries is null || !_libraries.TryGetType(identifier.Value, out baseSymbol)))
+                {
+                    hasUnknownClause = true;
+                    continue;
+                }
+
+                while (baseSymbol is ImportedTypeSymbol imported)
+                {
+                    var result = imported.LookupTarget();
+                    if (result.Status != ExportLookupStatus.Found ||
+                        result.Binding?.TypeSymbol is not { } resolvedTarget)
+                    {
+                        baseSymbol = null;
+                        break;
+                    }
+
+                    baseSymbol = resolvedTarget;
+                }
+
+                if (baseSymbol is not ClassSymbol baseClass)
+                {
+                    hasUnknownClause = true;
+                    continue;
+                }
+
+                var baseDerivation = GetClassDerivation(baseClass, targetClass, active);
+                if (baseDerivation == ClassDerivation.Derived)
+                {
+                    return ClassDerivation.Derived;
+                }
+
+                if (baseDerivation == ClassDerivation.Unknown)
+                {
+                    hasUnknownClause = true;
+                }
+            }
+        }
+
+        return hasUnknownClause ? ClassDerivation.Unknown : ClassDerivation.Unrelated;
+    }
+
+    private ClassDerivation GetClassDerivation(
+        ClassSymbol classSymbol,
         string targetBaseName,
         HashSet<ClassSymbol> active)
     {
@@ -3768,6 +4019,22 @@ public sealed partial class Checker
         return hasUnknownClause ? ClassDerivation.Unknown : ClassDerivation.Unrelated;
     }
 
+    private static ClassSymbol? GetExplicitClassSymbol(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        if (type is not ObjectType objectType)
+        {
+            return null;
+        }
+
+        if (objectType.InstantiationIdentity?.Symbol is ClassSymbol identityClass)
+        {
+            return identityClass;
+        }
+
+        return objectType.GenericSymbol as ClassSymbol;
+    }
+
     private static string? GetInstanceofBaseName(TsType type) =>
         TypeRelations.Materialize(type) switch
         {
@@ -3782,8 +4049,27 @@ public sealed partial class Checker
         return genericStart < 0 ? name : name[..genericStart];
     }
 
-    private static bool IsGlobalObjectOrFunctionInstance(TsType type) =>
-        TypeRelations.Materialize(type) is ObjectType { Name: "Object" or "Function" };
+    private static bool IsGlobalObjectOrFunctionInstance(TsType type)
+    {
+        if (TypeRelations.Materialize(type) is not ObjectType objectType ||
+            objectType.Name is not ("Object" or "Function"))
+        {
+            return false;
+        }
+
+        if (GetExplicitClassSymbol(objectType) is not null)
+        {
+            return false;
+        }
+
+        if (objectType.GenericSymbol is InterfaceSymbol interfaceSymbol &&
+            !interfaceSymbol.Declaration.Source.FilePath.StartsWith("<bundled>/", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        return true;
+    }
 
     private static TsType CombineFlowTypes(IReadOnlyList<TsType> types)
     {
@@ -4885,7 +5171,8 @@ public sealed partial class Checker
             return;
         }
 
-        if (ContainsTypeofNarrowingCondition(initializer) &&
+        if ((ContainsTypeofNarrowingCondition(initializer) ||
+             ContainsPropertyReference(initializer)) &&
             !AreNarrowingConditionAliasTargetsStable(initializer))
         {
             return;
@@ -4900,6 +5187,8 @@ public sealed partial class Checker
         return expression switch
         {
             IdentifierExpressionSyntax => true,
+            PropertyAccessExpressionSyntax => true,
+            ElementAccessExpressionSyntax => true,
             CallExpressionSyntax => true,
             PrefixUnaryExpressionSyntax { OperatorToken: SyntaxKind.ExclamationToken } negated =>
                 IsNarrowingConditionAliasExpression(negated.Operand),
@@ -4911,6 +5200,23 @@ public sealed partial class Checker
                 SyntaxKind.InstanceOfKeyword or SyntaxKind.InKeyword or
                 SyntaxKind.EqualsEqualsEqualsToken or SyntaxKind.ExclamationEqualsEqualsToken or
                 SyntaxKind.EqualsEqualsToken or SyntaxKind.ExclamationEqualsToken => true,
+            _ => false,
+        };
+    }
+
+    private static bool ContainsPropertyReference(ExpressionSyntax expression)
+    {
+        expression = UnwrapParentheses(expression);
+        return expression switch
+        {
+            PropertyAccessExpressionSyntax => true,
+            ElementAccessExpressionSyntax => true,
+            NonNullExpressionSyntax nonNull => ContainsPropertyReference(nonNull.Expression),
+            PrefixUnaryExpressionSyntax { OperatorToken: SyntaxKind.ExclamationToken } negated =>
+                ContainsPropertyReference(negated.Operand),
+            BinaryExpressionSyntax binary =>
+                ContainsPropertyReference(binary.Left) || ContainsPropertyReference(binary.Right),
+            CallExpressionSyntax call => call.Arguments.Any(ContainsPropertyReference),
             _ => false,
         };
     }
@@ -5100,6 +5406,23 @@ public sealed partial class Checker
         string[] segments,
         bool allowMutableDiscriminantLeaf)
     {
+        if (!isThis && rootSymbol is not null && !rootSymbol.IsTypeResolved)
+        {
+            if (!_resolvingAliasRootSymbols.Add(rootSymbol))
+            {
+                return false;
+            }
+
+            try
+            {
+                ResolveValueSymbolType(rootSymbol, topLevel: false);
+            }
+            finally
+            {
+                _resolvingAliasRootSymbols.Remove(rootSymbol);
+            }
+        }
+
         var rootType = isThis ? _currentThisType : rootSymbol?.Type;
         if (rootType is null)
         {
@@ -7222,6 +7545,52 @@ public sealed partial class Checker
     private static TsType FilterFlowType(TsType rawType, Func<TsType, bool> predicate)
     {
         var type = TypeRelations.Materialize(rawType);
+        if (type is PrimitiveType { DisplayName: "boolean" })
+        {
+            var keptBooleanMembers = new List<TsType>(2);
+            if (predicate(BooleanTrueLiteral))
+            {
+                keptBooleanMembers.Add(BooleanTrueLiteral);
+            }
+
+            if (predicate(BooleanFalseLiteral))
+            {
+                keptBooleanMembers.Add(BooleanFalseLiteral);
+            }
+
+            return keptBooleanMembers.Count == 2
+                ? type
+                : CombineFlowTypes(keptBooleanMembers);
+        }
+
+        if (type is EnumType { IsNumeric: true, HasUnknownValues: false } enumType &&
+            enumType.KnownNumericValues.Count > 0)
+        {
+            var knownValues = enumType.KnownNumericValues.Distinct().ToArray();
+            var keptValues = new List<double>(knownValues.Length);
+            foreach (var knownValue in knownValues)
+            {
+                var singleMemberEnum = new EnumType(
+                    enumType.Name,
+                    [knownValue],
+                    hasUnknownValues: false,
+                    isNumeric: true);
+                if (predicate(singleMemberEnum))
+                {
+                    keptValues.Add(knownValue);
+                }
+            }
+
+            if (keptValues.Count == knownValues.Length)
+            {
+                return type;
+            }
+
+            return keptValues.Count == 0
+                ? PrimitiveType.Never
+                : new EnumType(enumType.Name, keptValues, hasUnknownValues: false, isNumeric: true);
+        }
+
         if (type is not UnionType union)
         {
             return predicate(type) ? type : PrimitiveType.Never;
@@ -7248,6 +7617,12 @@ public sealed partial class Checker
         var source = TypeRelations.Materialize(rawSource);
         var target = TypeRelations.Materialize(rawTarget);
         if (FlowTypesMatch(source, target) || IsFlowNeverType(source))
+        {
+            return true;
+        }
+
+        if (source is EnumType &&
+            TypeRelations.IsAssignableTo(source, target))
         {
             return true;
         }

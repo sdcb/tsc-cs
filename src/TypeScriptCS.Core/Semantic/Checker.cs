@@ -2161,7 +2161,10 @@ public sealed partial class Checker
             environment,
             constructSignatures: constructSignatures,
             callSignatures: callSignatures,
-            indexSignatureResolver: () => ResolveClassStaticIndexSignatures(declaration, environment));
+            indexSignatureResolver: () => ResolveClassStaticIndexSignatures(declaration, environment))
+        {
+            IsClassConstructorValue = true,
+        };
     }
 
     private IReadOnlyList<TsProperty> ResolveClassValueProperties(
@@ -2200,7 +2203,42 @@ public sealed partial class Checker
             substitutions[typeParameter.Identity] = PrimitiveType.Any;
         }
 
-        return TypeRelations.Materialize(TypeRelations.Substitute(instanceType, substitutions));
+        return ApplyErasedClassPrototypeDisplay(
+            TypeRelations.Materialize(TypeRelations.Substitute(instanceType, substitutions)),
+            typeParameters.Count);
+    }
+
+    // Provenance: pinned typescript-go internal/binder/binder.go bindClassLikeDeclaration
+    // creates a prototype member on class declarations and class expressions, and
+    // internal/checker/checker.go getTypeOfPrototypeProperty erases the declared class type
+    // parameters to any. Ordinary interfaces and constructor types with construct signatures
+    // have no class prototype member and resolve prototype through Function/NewableFunction.
+    private static bool TryGetClassPrototypeType(ObjectType objectType, out TsType prototypeType)
+    {
+        if (objectType.IsClassConstructorValue && objectType.ConstructSignatures.Count > 0)
+        {
+            var constructor = objectType.ConstructSignatures[0];
+            prototypeType = ApplyErasedClassPrototypeDisplay(
+                TypeRelations.Materialize(GetErasedConstructorInstanceType(constructor)),
+                constructor.TypeParameters.Count);
+            return true;
+        }
+
+        prototypeType = PrimitiveType.Any;
+        return false;
+    }
+
+    private static TsType ApplyErasedClassPrototypeDisplay(TsType prototypeType, int typeParameterCount)
+    {
+        if (typeParameterCount > 0 &&
+            prototypeType is ObjectType { AliasDisplayName: null, Name: { } name } prototypeObject &&
+            !name.Contains('<', StringComparison.Ordinal))
+        {
+            prototypeObject.AliasDisplayName =
+                $"{name}<{string.Join(", ", Enumerable.Repeat("any", typeParameterCount))}>";
+        }
+
+        return prototypeType;
     }
 
     private IReadOnlyList<ParameterType> ResolveClassConstructorParameters(
@@ -8467,7 +8505,10 @@ public sealed partial class Checker
             arrayElementType: source.ArrayElementType,
             isArrayDerived: source.IsArrayDerived,
             aliasDisplayName: source.AliasDisplayName,
-            indexSignatures: source.IndexSignatures);
+            indexSignatures: source.IndexSignatures)
+        {
+            IsClassConstructorValue = source.IsClassConstructorValue,
+        };
 
 
     private static bool HasApplicableInstantiationArity(
@@ -8821,6 +8862,7 @@ public sealed partial class Checker
             IsFreshLiteral = objectType.IsFreshLiteral,
             OriginatesFromObjectLiteral = shouldClearOrigin ? false : objectType.OriginatesFromObjectLiteral,
             ContainsSpread = objectType.ContainsSpread,
+            IsClassConstructorValue = objectType.IsClassConstructorValue,
         };
     }
 
@@ -9222,7 +9264,7 @@ public sealed partial class Checker
 
                 return false;
             case IntersectionType intersection:
-                if (_unionOrIntersectionPropertyResolver.GetPropertyOfUnionOrIntersectionType(intersection, propertyName) is { } intersectionProperty)
+                if (GetPropertyOfIntersectionType(intersection, propertyName, skipObjectFunctionPropertyAugment: false) is { } intersectionProperty)
                 {
                     propertyType = GetResolvedPropertyReadType(intersectionProperty);
                     return true;
@@ -11364,7 +11406,7 @@ public sealed partial class Checker
     private TsType CheckUnknownTypeWithReporter(ExpressionSyntax operand, TsType rawType)
     {
         var type = TypeRelations.Materialize(rawType);
-        if (!StrictNullChecks || type is not PrimitiveType { DisplayName: "unknown" })
+        if (!StrictNullChecks || !IsCollapsedUnknownType(type))
         {
             return rawType;
         }
@@ -11380,6 +11422,22 @@ public sealed partial class Checker
         }
 
         return ErrorType.Instance;
+    }
+
+    private static bool IsCollapsedUnknownType(TsType rawType, int depth = 0)
+    {
+        // Explicit union syntax uses UnionType.CreateFromResolvedTypes, which keeps a
+        // single-unknown union wrapper (for example from `unknown | number`) instead
+        // of returning the intrinsic type instance. Treat that wrapper as the collapsed
+        // upstream unknownType so callee diagnostics follow the oracle.
+        var type = TypeRelations.Materialize(rawType);
+        return type switch
+        {
+            PrimitiveType { DisplayName: "unknown" } => true,
+            UnionType { Types.Count: 1 } union when depth < 16 =>
+                IsCollapsedUnknownType(union.Types[0], depth + 1),
+            _ => false,
+        };
     }
 
     private TsType CheckLogicalAnd(BinaryExpressionSyntax expression, TsType? contextualType = null)
@@ -12281,7 +12339,7 @@ public sealed partial class Checker
         }
 
         var isOptionalUnknownCall = IsOptionalChainParticipant(call) &&
-            TypeRelations.Materialize(callee) is PrimitiveType { DisplayName: "unknown" };
+            IsCollapsedUnknownType(callee);
         if (isOptionalUnknownCall)
         {
             Report(
@@ -15266,17 +15324,12 @@ public sealed partial class Checker
                     .ToArray();
                 if (callables.Length == 0)
                 {
-                    if (isTypeParameterCallee && !isNew)
+                    if (!isNew)
                     {
-                        Report(
-                            calleeSpan,
-                            2349,
-                            $"This expression is not callable.\n  No constituent of type '{union.DisplayName}' is callable.");
-                        return ErrorType.Instance;
-                    }
-
-                    if (!isNew && isOptionalChainCall)
-                    {
+                        // Provenance: pinned typescript-go internal/checker/checker.go
+                        // invocationErrorDetails reports every union without a shared callable
+                        // signature, including ordinary calls whose constituents are all
+                        // non-callable (for example `Function | number`).
                         Report(
                             calleeSpan,
                             2349,
@@ -20238,7 +20291,10 @@ public sealed partial class Checker
                             : RewriteReverseMappedTemplate(obj.ArrayElementType, constraintTarget, mappedParameter, placeholder, active, depth + 1),
                         isArrayDerived: obj.IsArrayDerived,
                         aliasDisplayName: obj.AliasDisplayName,
-                        indexSignatures: indexSignatures);
+                        indexSignatures: indexSignatures)
+                    {
+                        IsClassConstructorValue = obj.IsClassConstructorValue,
+                    };
                 default:
                     return type;
             }
@@ -22946,7 +23002,10 @@ public sealed partial class Checker
                     indexValueType: indexValueType,
                     constructSignatures: obj.ConstructSignatures,
                     callSignatures: obj.CallSignatures,
-                    indexSignatures: indexSignatures);
+                    indexSignatures: indexSignatures)
+                {
+                    IsClassConstructorValue = obj.IsClassConstructorValue,
+                };
             default:
                 return source;
         }
@@ -23878,6 +23937,31 @@ public sealed partial class Checker
             : resolvedType;
     }
 
+    // Provenance: pinned typescript-go internal/checker/checker.go getPropertyOfTypeEx for
+    // intersections first looks up the property with skipObjectFunctionPropertyAugment=true
+    // and only falls back to the augmented lookup when that finds nothing. This keeps an
+    // explicit member (including an explicit prototype) from being erased by the
+    // Function/NewableFunction prototype: any augmentation of another constituent.
+    private UnionOrIntersectionPropertyResult? GetPropertyOfIntersectionType(
+        IntersectionType intersection,
+        string propertyName,
+        bool skipObjectFunctionPropertyAugment)
+    {
+        var property = _unionOrIntersectionPropertyResolver.GetPropertyOfUnionOrIntersectionType(
+            intersection,
+            propertyName,
+            skipObjectFunctionPropertyAugment: true);
+        if (property is not null || skipObjectFunctionPropertyAugment)
+        {
+            return property;
+        }
+
+        return _unionOrIntersectionPropertyResolver.GetPropertyOfUnionOrIntersectionType(
+            intersection,
+            propertyName,
+            skipObjectFunctionPropertyAugment: false);
+    }
+
     private UnionOrIntersectionPropertyResolver CreateUnionOrIntersectionPropertyResolver() =>
         new(
             lookupConstituentProperty: LookupConstituentPropertyForUnionOrIntersection,
@@ -23943,7 +24027,6 @@ public sealed partial class Checker
         string propertyName,
         bool skipObjectFunctionPropertyAugment)
     {
-        _ = skipObjectFunctionPropertyAugment;
         var type = TypeRelations.Materialize(rawType);
         if (type is TypeParameterType { Constraint: { } constraint })
         {
@@ -23969,20 +24052,20 @@ public sealed partial class Checker
             }
 
             if (propertyName == "prototype" &&
-                objectType.ConstructSignatures.Count > 0 &&
-                objectType.Name is { } classValueName &&
-                classValueName.StartsWith("typeof ", StringComparison.Ordinal))
+                TryGetClassPrototypeType(objectType, out var classPrototypeType))
             {
-                return new TsProperty(propertyName, objectType.ConstructSignatures[0].InstanceType, false, false);
+                return new TsProperty(propertyName, classPrototypeType, false, false);
             }
 
-            if ((objectType.CallSignatures.Count > 0 || objectType.ConstructSignatures.Count > 0) &&
+            if (!skipObjectFunctionPropertyAugment &&
+                (objectType.CallSignatures.Count > 0 || objectType.ConstructSignatures.Count > 0) &&
                 TryGetFunctionLikePropertyType(propertyName, out var functionLikeType))
             {
                 return new TsProperty(propertyName, functionLikeType, false, false);
             }
 
-            if (TryGetObjectPrototypePropertyType(propertyName, out var objectPrototypeType))
+            if (!skipObjectFunctionPropertyAugment &&
+                TryGetObjectPrototypePropertyType(propertyName, out var objectPrototypeType))
             {
                 return new TsProperty(propertyName, objectPrototypeType, false, false);
             }
@@ -24005,7 +24088,7 @@ public sealed partial class Checker
 
         if (type is ArrayType or TupleType or PrimitiveType or LiteralType or FunctionType or ConstructorType or EnumType)
         {
-            if (!TryGetPropertyType(type, propertyName, out var propertyType))
+            if (!TryGetPropertyType(type, propertyName, out var propertyType, out _, skipObjectFunctionPropertyAugment))
             {
                 return null;
             }
@@ -24196,7 +24279,8 @@ public sealed partial class Checker
         TsType rawType,
         string propertyName,
         out TsType propertyType,
-        out bool fromIndexSignature)
+        out bool fromIndexSignature,
+        bool skipObjectFunctionPropertyAugment = false)
     {
         fromIndexSignature = false;
         var type = TypeRelations.Materialize(rawType);
@@ -24214,26 +24298,26 @@ public sealed partial class Checker
                 }
 
                 if (propertyName == "prototype" &&
-                    objectType.ConstructSignatures.Count > 0 &&
-                    objectType.Name is { } classValueName &&
-                    classValueName.StartsWith("typeof ", StringComparison.Ordinal))
+                    TryGetClassPrototypeType(objectType, out propertyType))
                 {
-                    propertyType = objectType.ConstructSignatures[0].InstanceType;
                     return true;
                 }
 
-                if ((objectType.CallSignatures.Count > 0 || objectType.ConstructSignatures.Count > 0) &&
+                if (!skipObjectFunctionPropertyAugment &&
+                    (objectType.CallSignatures.Count > 0 || objectType.ConstructSignatures.Count > 0) &&
                     TryGetFunctionLikePropertyType(propertyName, out propertyType))
                 {
                     return true;
                 }
 
-                if (TryGetObjectPrototypePropertyType(propertyName, out propertyType))
+                if (!skipObjectFunctionPropertyAugment &&
+                    TryGetObjectPrototypePropertyType(propertyName, out propertyType))
                 {
                     return true;
                 }
 
-                if (objectType.GetIndexValueType(PrimitiveType.String) is { } indexValueType)
+                if (!skipObjectFunctionPropertyAugment &&
+                    objectType.GetIndexValueType(PrimitiveType.String) is { } indexValueType)
                 {
                     propertyType = indexValueType;
                     fromIndexSignature = true;
@@ -24256,7 +24340,8 @@ public sealed partial class Checker
                     return true;
                 }
 
-                if (TryGetObjectPrototypePropertyType(propertyName, out propertyType))
+                if (!skipObjectFunctionPropertyAugment &&
+                    TryGetObjectPrototypePropertyType(propertyName, out propertyType))
                 {
                     return true;
                 }
@@ -24282,7 +24367,8 @@ public sealed partial class Checker
                     return true;
                 }
 
-                if (TryGetObjectPrototypePropertyType(propertyName, out propertyType))
+                if (!skipObjectFunctionPropertyAugment &&
+                    TryGetObjectPrototypePropertyType(propertyName, out propertyType))
                 {
                     return true;
                 }
@@ -24303,12 +24389,14 @@ public sealed partial class Checker
                 return TryGetPrimitiveWrapperPropertyType("Object", PrimitiveType.Object, propertyName, out propertyType);
             case FunctionType:
             case ConstructorType:
-                if (TryGetFunctionLikePropertyType(propertyName, out propertyType))
+                if (!skipObjectFunctionPropertyAugment &&
+                    TryGetFunctionLikePropertyType(propertyName, out propertyType))
                 {
                     return true;
                 }
 
-                if (TryGetObjectPrototypePropertyType(propertyName, out propertyType))
+                if (!skipObjectFunctionPropertyAugment &&
+                    TryGetObjectPrototypePropertyType(propertyName, out propertyType))
                 {
                     return true;
                 }
@@ -24319,12 +24407,24 @@ public sealed partial class Checker
                 propertyType = PrimitiveType.Any;
                 return true;
             case LiteralType literal:
-                return TryGetPropertyType(literal.BaseType, propertyName, out propertyType, out fromIndexSignature);
+                return TryGetPropertyType(
+                    literal.BaseType,
+                    propertyName,
+                    out propertyType,
+                    out fromIndexSignature,
+                    skipObjectFunctionPropertyAugment);
             case TypeParameterType parameter when parameter.Constraint is not null:
-                return TryGetPropertyType(parameter.Constraint, propertyName, out propertyType, out fromIndexSignature);
+                return TryGetPropertyType(
+                    parameter.Constraint,
+                    propertyName,
+                    out propertyType,
+                    out fromIndexSignature,
+                    skipObjectFunctionPropertyAugment);
             case IntersectionType intersection:
-                var resolvedIntersectionProperty = _unionOrIntersectionPropertyResolver
-                    .GetPropertyOfUnionOrIntersectionType(intersection, propertyName);
+                var resolvedIntersectionProperty = GetPropertyOfIntersectionType(
+                    intersection,
+                    propertyName,
+                    skipObjectFunctionPropertyAugment);
                 if (resolvedIntersectionProperty is not null)
                 {
                     propertyType = GetResolvedPropertyReadType(resolvedIntersectionProperty);
@@ -24333,7 +24433,12 @@ public sealed partial class Checker
 
                 foreach (var member in intersection.Types)
                 {
-                    if (TryGetPropertyType(member, propertyName, out propertyType, out fromIndexSignature))
+                    if (TryGetPropertyType(
+                            member,
+                            propertyName,
+                            out propertyType,
+                            out fromIndexSignature,
+                            skipObjectFunctionPropertyAugment))
                     {
                         return true;
                     }
@@ -24358,7 +24463,10 @@ public sealed partial class Checker
                         ? union
                         : new UnionType(nonNullishMembers);
                     var resolvedUnionProperty = _unionOrIntersectionPropertyResolver
-                        .GetPropertyOfUnionOrIntersectionType(effectiveUnion, propertyName);
+                        .GetPropertyOfUnionOrIntersectionType(
+                            effectiveUnion,
+                            propertyName,
+                            skipObjectFunctionPropertyAugment);
                     if (resolvedUnionProperty is not null)
                     {
                         propertyType = GetResolvedPropertyReadType(resolvedUnionProperty);
@@ -24375,7 +24483,12 @@ public sealed partial class Checker
                         continue;
                     }
 
-                    if (!TryGetPropertyType(member, propertyName, out var memberType, out var memberFromIndexSignature))
+                    if (!TryGetPropertyType(
+                            member,
+                            propertyName,
+                            out var memberType,
+                            out var memberFromIndexSignature,
+                            skipObjectFunctionPropertyAugment))
                     {
                         fromIndexSignature = false;
                         propertyType = PrimitiveType.Any;
@@ -25014,18 +25127,18 @@ public sealed partial class Checker
 
     private bool TryGetObjectPrototypePropertyType(string propertyName, out TsType propertyType)
     {
-        if (_libraries is not null &&
-            _libraries.TryGetType("Object", out var libraryObject) &&
-            libraryObject is InterfaceSymbol libraryObjectInterface &&
-            TryGetInstantiatedInterfaceProperty(libraryObjectInterface, PrimitiveType.Object, propertyName, out propertyType))
-        {
-            return true;
-        }
-
         if (_module?.Syntax.IsExternalModule != true &&
             _types.TryGetValue("Object", out var localObject) &&
             localObject is InterfaceSymbol localObjectInterface &&
             TryGetInstantiatedInterfaceProperty(localObjectInterface, PrimitiveType.Object, propertyName, out propertyType))
+        {
+            return true;
+        }
+
+        if (_libraries is not null &&
+            _libraries.TryGetType("Object", out var libraryObject) &&
+            libraryObject is InterfaceSymbol libraryObjectInterface &&
+            TryGetInstantiatedInterfaceProperty(libraryObjectInterface, PrimitiveType.Object, propertyName, out propertyType))
         {
             return true;
         }
@@ -25076,18 +25189,18 @@ public sealed partial class Checker
 
     private bool TryGetGlobalInterfaceProperty(string interfaceName, string propertyName, out TsType propertyType)
     {
-        if (_libraries is not null &&
-            _libraries.TryGetType(interfaceName, out var libraryType) &&
-            libraryType is InterfaceSymbol libraryInterface &&
-            TryGetInstantiatedInterfaceProperty(libraryInterface, PrimitiveType.Object, propertyName, out propertyType))
-        {
-            return true;
-        }
-
         if (_module?.Syntax.IsExternalModule != true &&
             _types.TryGetValue(interfaceName, out var localType) &&
             localType is InterfaceSymbol localInterface &&
             TryGetInstantiatedInterfaceProperty(localInterface, PrimitiveType.Object, propertyName, out propertyType))
+        {
+            return true;
+        }
+
+        if (_libraries is not null &&
+            _libraries.TryGetType(interfaceName, out var libraryType) &&
+            libraryType is InterfaceSymbol libraryInterface &&
+            TryGetInstantiatedInterfaceProperty(libraryInterface, PrimitiveType.Object, propertyName, out propertyType))
         {
             return true;
         }
@@ -25104,18 +25217,6 @@ public sealed partial class Checker
         out TsType propertyType)
     {
         TsType BindReceiverThis(TsType type) => TypeRelations.SubstituteThis(type, receiverType);
-
-        if (_libraries is not null)
-        {
-            var libraryArrayName = isReadonly ? "ReadonlyArray" : "Array";
-            if (_libraries.TryGetType(libraryArrayName, out var libraryArray) &&
-                libraryArray is InterfaceSymbol libraryArrayInterface &&
-                TryGetInstantiatedInterfaceProperty(libraryArrayInterface, elementType, propertyName, out propertyType))
-            {
-                propertyType = BindReceiverThis(propertyType);
-                return true;
-            }
-        }
 
         if (_module?.Syntax.IsExternalModule != true && !isReadonly &&
             _types.TryGetValue("Array", out var localArray) &&
@@ -25135,6 +25236,18 @@ public sealed partial class Checker
             return true;
         }
 
+        if (_libraries is not null)
+        {
+            var libraryArrayName = isReadonly ? "ReadonlyArray" : "Array";
+            if (_libraries.TryGetType(libraryArrayName, out var libraryArray) &&
+                libraryArray is InterfaceSymbol libraryArrayInterface &&
+                TryGetInstantiatedInterfaceProperty(libraryArrayInterface, elementType, propertyName, out propertyType))
+            {
+                propertyType = BindReceiverThis(propertyType);
+                return true;
+            }
+        }
+
         propertyType = PrimitiveType.Any;
         return false;
     }
@@ -25148,23 +25261,6 @@ public sealed partial class Checker
         }
 
         var hasWrapperInterface = false;
-        if (_libraries is not null && _libraries.TryGetType("String", out var libraryString))
-        {
-            hasWrapperInterface = true;
-            if (libraryString is InterfaceSymbol libraryStringInterface &&
-                TryGetInstantiatedInterfaceProperty(libraryStringInterface, PrimitiveType.String, propertyName, out propertyType))
-            {
-                return true;
-            }
-        }
-
-        if (_libraries is not null && _libraries.TryGetType("Object", out var libraryObject) &&
-            libraryObject is InterfaceSymbol libraryObjectInterface &&
-            TryGetInstantiatedInterfaceProperty(libraryObjectInterface, PrimitiveType.String, propertyName, out propertyType))
-        {
-            return true;
-        }
-
         if (_module?.Syntax.IsExternalModule != true &&
             _types.TryGetValue("String", out var localString) &&
             localString is InterfaceSymbol localStringInterface)
@@ -25176,10 +25272,27 @@ public sealed partial class Checker
             }
         }
 
+        if (_libraries is not null && _libraries.TryGetType("String", out var libraryString))
+        {
+            hasWrapperInterface = true;
+            if (libraryString is InterfaceSymbol libraryStringInterface &&
+                TryGetInstantiatedInterfaceProperty(libraryStringInterface, PrimitiveType.String, propertyName, out propertyType))
+            {
+                return true;
+            }
+        }
+
         if (_module?.Syntax.IsExternalModule != true &&
             _types.TryGetValue("Object", out var localObject) &&
             localObject is InterfaceSymbol localObjectInterface &&
             TryGetInstantiatedInterfaceProperty(localObjectInterface, PrimitiveType.String, propertyName, out propertyType))
+        {
+            return true;
+        }
+
+        if (_libraries is not null && _libraries.TryGetType("Object", out var libraryObject) &&
+            libraryObject is InterfaceSymbol libraryObjectInterface &&
+            TryGetInstantiatedInterfaceProperty(libraryObjectInterface, PrimitiveType.String, propertyName, out propertyType))
         {
             return true;
         }
@@ -25206,25 +25319,6 @@ public sealed partial class Checker
         // primitive member both hid TS2339 errors and erased method return types
         // such as Number.prototype.toString(): string.
         var hasWrapperInterface = false;
-        if (_libraries is not null && _libraries.TryGetType(wrapperName, out var libraryWrapper))
-        {
-            hasWrapperInterface = true;
-            if (libraryWrapper is InterfaceSymbol libraryWrapperInterface &&
-                TryGetInstantiatedInterfaceProperty(libraryWrapperInterface, primitive, propertyName, out propertyType))
-            {
-                return true;
-            }
-        }
-
-        if (wrapperName != "Object" &&
-            _libraries is not null &&
-            _libraries.TryGetType("Object", out var libraryObject) &&
-            libraryObject is InterfaceSymbol libraryObjectInterface &&
-            TryGetInstantiatedInterfaceProperty(libraryObjectInterface, primitive, propertyName, out propertyType))
-        {
-            return true;
-        }
-
         if (_module?.Syntax.IsExternalModule != true &&
             _types.TryGetValue(wrapperName, out var localWrapper) &&
             localWrapper is InterfaceSymbol localWrapperInterface)
@@ -25236,10 +25330,29 @@ public sealed partial class Checker
             }
         }
 
+        if (_libraries is not null && _libraries.TryGetType(wrapperName, out var libraryWrapper))
+        {
+            hasWrapperInterface = true;
+            if (libraryWrapper is InterfaceSymbol libraryWrapperInterface &&
+                TryGetInstantiatedInterfaceProperty(libraryWrapperInterface, primitive, propertyName, out propertyType))
+            {
+                return true;
+            }
+        }
+
         if (_module?.Syntax.IsExternalModule != true && wrapperName != "Object" &&
             _types.TryGetValue("Object", out var localObject) &&
             localObject is InterfaceSymbol localObjectInterface &&
             TryGetInstantiatedInterfaceProperty(localObjectInterface, primitive, propertyName, out propertyType))
+        {
+            return true;
+        }
+
+        if (wrapperName != "Object" &&
+            _libraries is not null &&
+            _libraries.TryGetType("Object", out var libraryObject) &&
+            libraryObject is InterfaceSymbol libraryObjectInterface &&
+            TryGetInstantiatedInterfaceProperty(libraryObjectInterface, primitive, propertyName, out propertyType))
         {
             return true;
         }
@@ -27539,7 +27652,7 @@ public sealed partial class Checker
                 property = null!;
                 return false;
             case IntersectionType intersection:
-                if (_unionOrIntersectionPropertyResolver.GetPropertyOfUnionOrIntersectionType(intersection, propertyName) is { } resolvedIntersection)
+                if (GetPropertyOfIntersectionType(intersection, propertyName, skipObjectFunctionPropertyAugment: false) is { } resolvedIntersection)
                 {
                     property = resolvedIntersection.Property;
                     return true;
@@ -28369,13 +28482,24 @@ public sealed partial class Checker
                 return parameter.Type;
             }
 
+            TsType? initializerType = null;
             if (ContainsUndefinedInUnion(declaredType))
             {
-                var initializerType = CheckParameterInitializerExpression(parameterSyntax.Initializer);
+                initializerType = CheckParameterInitializerExpression(parameterSyntax.Initializer);
                 if (!ContainsUndefinedInUnion(initializerType))
                 {
-                    return RemoveUndefinedType(declaredType);
+                    declaredType = RemoveUndefinedType(declaredType);
                 }
+            }
+
+            if (parameterSyntax.Name is IdentifierNameSyntax)
+            {
+                initializerType ??= CheckParameterInitializerExpression(parameterSyntax.Initializer);
+                CheckParameterInitializerAssignable(
+                    parameterSyntax.Initializer,
+                    initializerType,
+                    declaredType,
+                    parameterSyntax.Name.Span);
             }
 
             return declaredType;
@@ -28384,13 +28508,24 @@ public sealed partial class Checker
         if (contextualParameter is not null)
         {
             var contextualType = contextualParameter.Type;
+            TsType? initializerType = null;
             if (contextualParameter.IsOptional && !contextualParameter.IsRest)
             {
-                var initializerType = CheckParameterInitializerExpression(parameterSyntax.Initializer);
+                initializerType = CheckParameterInitializerExpression(parameterSyntax.Initializer);
                 if (!ContainsUndefinedInUnion(initializerType))
                 {
-                    return RemoveUndefinedType(contextualType);
+                    contextualType = RemoveUndefinedType(contextualType);
                 }
+            }
+
+            if (parameterSyntax.Name is IdentifierNameSyntax)
+            {
+                initializerType ??= CheckParameterInitializerExpression(parameterSyntax.Initializer);
+                CheckParameterInitializerAssignable(
+                    parameterSyntax.Initializer,
+                    initializerType,
+                    contextualType,
+                    parameterSyntax.Name.Span);
             }
 
             return contextualType;
@@ -28418,6 +28553,28 @@ public sealed partial class Checker
         {
             _flow = previousFlow;
         }
+    }
+
+    private void CheckParameterInitializerAssignable(
+        ExpressionSyntax initializer,
+        TsType initializerType,
+        TsType expectedType,
+        TextSpan diagnosticSpan)
+    {
+        // Provenance: pinned typescript-go internal/checker/checker.go checkParameter
+        // checks a default initializer against the parameter type after optional
+        // undefined removal, reporting TS2322 on the parameter name.
+        var widened = WidenForAssignment(initializerType, expectedType);
+        if (IsSameInstantiationOrAssignable(widened, expectedType))
+        {
+            return;
+        }
+
+        var displayedInitializerType = GetFreshLiteralRelationDisplayType(
+            widened,
+            expectedType,
+            initializer);
+        ReportRelationFailure(displayedInitializerType, expectedType, diagnosticSpan, 2322);
     }
 
     private void BindParameterPattern(
@@ -31179,6 +31336,7 @@ public sealed partial class Checker
             ContainsSpread = source.ContainsSpread,
             IsMaterializedMappedType = source.IsMaterializedMappedType,
             IsUnknownEmptyObject = source.IsUnknownEmptyObject,
+            IsClassConstructorValue = source.IsClassConstructorValue,
         };
 
     private static void CollectProgramBindingIdentifiers(NameSyntax name, List<(string Name, TextSpan Span)> names)

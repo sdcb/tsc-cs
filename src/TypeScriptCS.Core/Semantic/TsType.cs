@@ -420,10 +420,13 @@ public sealed class UnionType : TsType
 
     public override string DisplayName => AliasDisplayName ?? string.Join(" | ", _displayTypes.Select(static type => FormatUnionMember(type)));
 
-    private static string FormatUnionMember(TsType type) =>
-        type is FunctionType or ConstructorType or IntersectionType
-            ? "(" + type.DisplayName + ")"
-            : type.DisplayName;
+    private static string FormatUnionMember(TsType type) => type switch
+    {
+        FunctionType { AliasDisplayName: null } or
+            ConstructorType or
+            IntersectionType { AliasDisplayName: null } => "(" + type.DisplayName + ")",
+        _ => type.DisplayName,
+    };
 
     private static TsType[] ReduceStructuralSubtypes(TsType[] types)
     {
@@ -898,6 +901,7 @@ public sealed class UnionType : TsType
         LiteralType literal => GetLiteralUnionRank(literal.BaseType),
         EnumType => 5,
         TypeParameterType => 7,
+        FunctionType { AliasDisplayName: not null } => 8,
         ObjectType obj when (obj.Name ?? obj.AliasDisplayName) is not null => 8,
         ArrayType => 9,
         ObjectType or FunctionType or ConstructorType => 10,
@@ -957,6 +961,7 @@ public sealed class UnionType : TsType
 
     private static string GetUnionSortName(TsType type) => type switch
     {
+        FunctionType { AliasDisplayName: not null } function => function.AliasDisplayName,
         ObjectType { Name: not null } obj => obj.Name,
         ObjectType { AliasDisplayName: not null } obj => obj.AliasDisplayName,
         TypeParameterType parameter => parameter.Name,
@@ -1395,6 +1400,15 @@ public sealed class ObjectType : TsType
     /// Its name is the property name and it is not a receiver for polymorphic <c>this</c>.
     /// </summary>
     internal bool IsSyntheticOverloadHolder { get; init; }
+
+    /// <summary>
+    /// True for the constructor-side value type of a class declaration or class expression.
+    /// Provenance: pinned typescript-go internal/binder/binder.go bindClassLikeDeclaration
+    /// attaches an explicit <c>prototype</c> symbol to both class declarations and class
+    /// expressions; ordinary object types with construct signatures (interfaces and type
+    /// literals) do not receive that member and fall back to Function/NewableFunction instead.
+    /// </summary>
+    internal bool IsClassConstructorValue { get; init; }
 
     /// <summary>True for an object type produced directly from an object literal expression.</summary>
     internal bool IsFreshLiteral { get; init; }
@@ -2191,6 +2205,11 @@ public sealed class FunctionType(
 
     private static string FormatParameterType(ParameterType parameter)
     {
+        if (parameter.IsOptional && TypeRelations.StrictNullChecks)
+        {
+            return parameter.ValueOptionalType.DisplayName;
+        }
+
         if (parameter.IsOptional && parameter.Type is UnionType union &&
             union.Types.Any(static type => type is PrimitiveType { DisplayName: "undefined" }))
         {
@@ -2229,6 +2248,9 @@ public sealed record ParameterType
     public bool IsOptional { get; init; }
 
     public bool IsRest { get; init; }
+
+    internal TsType ValueOptionalType =>
+        IsOptional && !IsRest && IsValueOptionalParameterType(Type) ? AddUndefined(Type) : Type;
 
     private static bool IsValueOptionalParameterType(TsType type) => type switch
     {
@@ -5097,6 +5119,20 @@ public static class TypeRelations
             }
         }
 
+        // Provenance: pinned typescript-go internal/checker/relater.go
+        // propertiesRelatedTo resolves target members from every intersection constituent.
+        // An array or tuple constituent contributes its Array/ReadonlyArray interface members
+        // (including [Symbol.iterator]); when that constituent already satisfies the target,
+        // the intersection satisfies it as well.
+        foreach (var member in sources)
+        {
+            if (member is ArrayType or TupleType &&
+                IsAssignableTo(member, target, active, out _))
+            {
+                return true;
+            }
+        }
+
         foreach (var targetProperty in target.Properties)
         {
             var matchingProperties = new List<(ObjectType Owner, TsProperty Property)>();
@@ -7377,7 +7413,10 @@ public static class TypeRelations
                     source.ArrayElementType,
                     source.IsArrayDerived,
                     source.AliasDisplayName,
-                    source.IndexSignatures);
+                    source.IndexSignatures)
+                {
+                    IsClassConstructorValue = source.IsClassConstructorValue,
+                };
                 if (!matches.Any(candidate => IsAssignableTo(narrowed, candidate, active, out _)))
                 {
                     allMatched = false;
@@ -11985,7 +12024,7 @@ public static class TypeRelations
         var nonRestCount = parameters.Count - (hasRest ? 1 : 0);
         if (position < nonRestCount)
         {
-            return parameters[position].Type;
+            return GetTypeOfParameter(parameters[position]);
         }
 
         if (!hasRest)
@@ -12012,6 +12051,28 @@ public static class TypeRelations
         }
 
         return restType is ArrayType array ? array.ElementType : restType;
+    }
+
+    private static TsType GetTypeOfParameter(ParameterType parameter)
+    {
+        // Provenance: pinned typescript-go internal/checker/checker.go getTypeOfParameter/
+        // addOptionalityEx and internal/checker/relater.go tryGetTypeAtPosition. Under
+        // strictNullChecks an optional non-rest parameter relates as T | undefined after
+        // generic substitution, while ParameterType.Type keeps the declared type for
+        // control-flow narrowing and call diagnostics.
+        if (!parameter.IsOptional || parameter.IsRest || !StrictNullChecks)
+        {
+            return parameter.Type;
+        }
+
+        var type = parameter.Type;
+        if (type.IsAny || type is PrimitiveType { DisplayName: "unknown" or "undefined" } ||
+            ContainsUndefinedForRelation(type))
+        {
+            return type;
+        }
+
+        return new UnionType(new[] { type, PrimitiveType.Undefined }.AsEnumerable());
     }
 
     private static string GetSignatureParameterNameAtPosition(FunctionType signature, int position)
@@ -14413,6 +14474,7 @@ public static class TypeRelations
                     SourceMappedType = obj.SourceMappedType,
                     IsContextualMappedObject = obj.IsContextualMappedObject,
                     IsMaterializedMappedType = obj.IsMaterializedMappedType,
+                    IsClassConstructorValue = obj.IsClassConstructorValue,
                 };
                 _objects[obj] = result;
                 return result;
@@ -14463,6 +14525,7 @@ public static class TypeRelations
                 IsUnresolvedMappedProxy = true,
                 UnresolvedMappedKeyConstraint = keyConstraint,
                 SourceMappedType = sourceProxy.SourceMappedType,
+                IsClassConstructorValue = canonicalObject.IsClassConstructorValue,
             };
             return true;
         }
