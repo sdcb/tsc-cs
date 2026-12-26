@@ -290,6 +290,150 @@ public sealed class CompilationTests
     }
 
     [Fact]
+    public void DeclarationDirWithoutOutDirDoesNotTreatJsonAsEmittedForTs5011()
+    {
+        using var mixed = TemporaryProject.Create(
+            """
+            {
+              "compilerOptions": {
+                "target": "es2022",
+                "module": "esnext",
+                "moduleResolution": "bundler",
+                "declaration": true,
+                "declarationDir": "types",
+                "skipLibCheck": true
+              },
+              "include": ["src/**/*.ts", "data/*.json"]
+            }
+            """,
+            ("src/a.ts", "export const a: number = 1;\n"),
+            ("data/d.json", "{ \"x\": 1 }\n"));
+        var mixedResult = Compiler.CompileProject(ProjectLoader.Load(mixed.Directory));
+        var mixedDiagnostic = Assert.Single(mixedResult.Diagnostics, static diagnostic => diagnostic.Code == 5011);
+        Assert.Contains("'./src'", mixedDiagnostic.Message, StringComparison.Ordinal);
+
+        using var jsonOnly = TemporaryProject.Create(
+            """
+            {
+              "compilerOptions": {
+                "target": "es2022",
+                "module": "esnext",
+                "moduleResolution": "bundler",
+                "declaration": true,
+                "declarationDir": "types",
+                "skipLibCheck": true
+              },
+              "include": ["data/*.json"]
+            }
+            """,
+            ("data/d.json", "{ \"x\": 1 }\n"));
+        Assert.Empty(Compiler.CompileProject(ProjectLoader.Load(jsonOnly.Directory)).Diagnostics);
+    }
+
+    [Fact]
+    public void Ts5011KeepsExactParentRelativePath()
+    {
+        using var project = TemporaryProject.Create(
+            """
+            {
+              "compilerOptions": {
+                "target": "es2022",
+                "module": "esnext",
+                "moduleResolution": "bundler",
+                "outDir": "out",
+                "skipLibCheck": true
+              },
+              "files": ["../a.ts"]
+            }
+            """,
+            ("proj/tsconfig.json", "{}"),
+            ("a.ts", "export const a: number = 1;\n"));
+        // Replace the placeholder config with the real one and load from the nested project.
+        File.WriteAllText(
+            Path.Combine(project.Directory, "proj", "tsconfig.json"),
+            """
+            {
+              "compilerOptions": {
+                "target": "es2022",
+                "module": "esnext",
+                "moduleResolution": "bundler",
+                "outDir": "out",
+                "skipLibCheck": true
+              },
+              "files": ["../a.ts"]
+            }
+            """);
+
+        var result = Compiler.CompileProject(ProjectLoader.Load(Path.Combine(project.Directory, "proj")), emit: false);
+
+        var diagnostic = Assert.Single(result.Diagnostics, static diagnostic => diagnostic.Code == 5011);
+        Assert.Contains("'..'", diagnostic.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("'./..'", diagnostic.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void PackageDirectoryIndexAcceptsTsAndDtsInGoOrderButNotMtsDeclarations()
+    {
+        foreach (var extension in new[] { ".d.mts", ".d.cts" })
+        {
+            using var rejected = PackageTypesProject(
+                "{\"name\":\"@types/pkg\",\"types\":\"./types\"}\n",
+                ("node_modules/@types/pkg/types/index" + extension, "declare const MAGIC: number;\n"));
+            var result = Compiler.CompileProject(ProjectLoader.Load(rejected.Directory), emit: false);
+            Assert.Contains(result.Diagnostics, static diagnostic => diagnostic.Code == 2688);
+        }
+
+        foreach (var extension in new[] { ".ts", ".tsx" })
+        {
+            using var accepted = PackageTypesProject(
+                "{\"name\":\"@types/pkg\",\"types\":\"./types\"}\n",
+                ("node_modules/@types/pkg/types/index" + extension, "declare const MAGIC: number;\n"));
+            var result = Compiler.CompileProject(ProjectLoader.Load(accepted.Directory), emit: false);
+            Assert.Empty(result.Diagnostics);
+        }
+
+        using var priority = PackageTypesProject(
+            "{\"name\":\"@types/pkg\",\"types\":\"./types\"}\n",
+            ("node_modules/@types/pkg/types/index.d.ts", "declare const MAGIC: string;\n"),
+            ("node_modules/@types/pkg/types/index.ts", "declare const MAGIC: number;\n"));
+        Assert.Empty(Compiler.CompileProject(ProjectLoader.Load(priority.Directory), emit: false).Diagnostics);
+    }
+
+    [Fact]
+    public void PackageExportsDirectoryTargetDoesNotFallBackToIndex()
+    {
+        using var rejected = PackageTypesProject(
+            "{\"name\":\"@types/pkg\",\"exports\":{\".\":{\"types\":\"./types\"}}}\n",
+            ("node_modules/@types/pkg/types/index.d.ts", "declare const MAGIC: number;\n"));
+        var rejectedResult = Compiler.CompileProject(ProjectLoader.Load(rejected.Directory), emit: false);
+        Assert.Contains(rejectedResult.Diagnostics, static diagnostic => diagnostic.Code == 2688);
+
+        using var accepted = PackageTypesProject(
+            "{\"name\":\"@types/pkg\",\"exports\":{\".\":{\"types\":\"./types.d.ts\"}}}\n",
+            ("node_modules/@types/pkg/types.d.ts", "declare const MAGIC: number;\n"));
+        Assert.Empty(Compiler.CompileProject(ProjectLoader.Load(accepted.Directory), emit: false).Diagnostics);
+    }
+
+    private static TemporaryProject PackageTypesProject(
+        string packageJson,
+        params (string Path, string Content)[] extraFiles) =>
+        TemporaryProject.Create(
+            """
+            {
+              "compilerOptions": {
+                "types": ["pkg"],
+                "strict": true,
+                "noEmit": true,
+                "skipLibCheck": true
+              },
+              "files": ["main.ts"]
+            }
+            """,
+            [("main.ts", "const value: number = MAGIC;\n"),
+             ("node_modules/@types/pkg/package.json", packageJson),
+             .. extraFiles]);
+
+    [Fact]
     public void RootFileDiagnosticsWithoutConfigPathSuppressSemanticChecking()
     {
         using var project = TemporaryProject.Create(

@@ -699,7 +699,7 @@ public static partial class ProjectLoader
                     target = target.Replace("*", patternMatch, StringComparison.Ordinal);
                 }
 
-                return ResolvePackageJsonDeclarationTarget(packageDirectory, target);
+                return ResolvePackageJsonDeclarationTarget(packageDirectory, target, allowDirectoryIndexFallback: false);
             case JsonValueKind.Array:
                 foreach (var item in value.EnumerateArray())
                 {
@@ -755,7 +755,10 @@ public static partial class ProjectLoader
         return false;
     }
 
-    private static string? ResolvePackageJsonDeclarationTarget(string packageDirectory, string? target)
+    private static string? ResolvePackageJsonDeclarationTarget(
+        string packageDirectory,
+        string? target,
+        bool allowDirectoryIndexFallback = true)
     {
         if (string.IsNullOrWhiteSpace(target))
         {
@@ -790,9 +793,22 @@ public static partial class ProjectLoader
                 return directDeclaration;
             }
 
-            return Directory.Exists(candidate)
-                ? ResolveDeclarationFile(Path.Combine(candidate, "index"))
-                : null;
+            if (!allowDirectoryIndexFallback || !Directory.Exists(candidate))
+            {
+                return null;
+            }
+
+            var indexBase = Path.Combine(candidate, "index");
+            foreach (var indexExtension in new[] { ".ts", ".tsx", ".d.ts" })
+            {
+                var indexed = indexBase + indexExtension;
+                if (File.Exists(indexed))
+                {
+                    return Path.GetFullPath(indexed);
+                }
+            }
+
+            return null;
         }
 
         var declaration = ResolveDeclarationFile(candidate);

@@ -56,11 +56,45 @@ public static class CompilerOptionValidator
             (!string.IsNullOrEmpty(options.OutDir) ||
              options.HasCompositeOrDeclaration && !string.IsNullOrEmpty(options.DeclarationDir)))
         {
+            var configDirectory = Path.GetFullPath(project.Directory);
+            var comparison = OperatingSystem.IsWindows()
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal;
+            string? outDirectory = null;
+            if (!string.IsNullOrEmpty(options.OutDir))
+            {
+                outDirectory = Path.GetFullPath(Path.IsPathRooted(options.OutDir)
+                    ? options.OutDir
+                    : Path.Combine(configDirectory, options.OutDir));
+            }
+
+            bool MayBeEmitted(string file)
+            {
+                if (file.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase) ||
+                    file.EndsWith(".d.mts", StringComparison.OrdinalIgnoreCase) ||
+                    file.EndsWith(".d.cts", StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+
+                if (!file.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+
+                if (outDirectory is null)
+                {
+                    return false;
+                }
+
+                var sourcePath = Path.GetFullPath(file);
+                var relativePath = Path.GetRelativePath(configDirectory, sourcePath);
+                var outputPath = Path.GetFullPath(Path.Combine(outDirectory, relativePath));
+                return !string.Equals(sourcePath, outputPath, comparison);
+            }
+
             var emittedDirectories = project.SourceFiles
-                .Where(static file =>
-                    !file.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase) &&
-                    !file.EndsWith(".d.mts", StringComparison.OrdinalIgnoreCase) &&
-                    !file.EndsWith(".d.cts", StringComparison.OrdinalIgnoreCase))
+                .Where(MayBeEmitted)
                 .Select(Path.GetDirectoryName)
                 .Where(static directory => !string.IsNullOrEmpty(directory))
                 .Select(static directory => Path.GetFullPath(directory!))
@@ -68,10 +102,6 @@ public static class CompilerOptionValidator
             if (emittedDirectories.Length > 0)
             {
                 var commonDirectory = GetCommonDirectory(emittedDirectories);
-                var configDirectory = Path.GetFullPath(project.Directory);
-                var comparison = OperatingSystem.IsWindows()
-                    ? StringComparison.OrdinalIgnoreCase
-                    : StringComparison.Ordinal;
                 var normalizedCommon = commonDirectory.TrimEnd(
                     Path.DirectorySeparatorChar,
                     Path.AltDirectorySeparatorChar);
@@ -85,7 +115,8 @@ public static class CompilerOptionValidator
                         : "declarationDir";
                     var relativeDirectory = Path.GetRelativePath(configDirectory, commonDirectory)
                         .Replace('\\', '/');
-                    if (!relativeDirectory.StartsWith("./", StringComparison.Ordinal) &&
+                    if (relativeDirectory is not ("." or "..") &&
+                        !relativeDirectory.StartsWith("./", StringComparison.Ordinal) &&
                         !relativeDirectory.StartsWith("../", StringComparison.Ordinal))
                     {
                         relativeDirectory = "./" + relativeDirectory;
