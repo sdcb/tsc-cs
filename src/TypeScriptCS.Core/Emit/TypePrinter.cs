@@ -46,6 +46,24 @@ public sealed class TypePrintContext
             ResolveValueQueries = ResolveValueQueries,
         };
     }
+
+    public TypePrintContext WithRenames(IReadOnlyDictionary<string, string> additionalRenames)
+    {
+        var renames = new Dictionary<string, string>(Renames, StringComparer.Ordinal);
+        foreach (var pair in additionalRenames)
+        {
+            renames[pair.Key] = pair.Value;
+        }
+
+        return new TypePrintContext
+        {
+            ScopeNames = ScopeNames,
+            Renames = renames,
+            InferRenames = InferRenames,
+            ValueTypeAnnotations = ValueTypeAnnotations,
+            ResolveValueQueries = ResolveValueQueries,
+        };
+    }
 }
 
 public sealed class TypePrinter(
@@ -232,7 +250,7 @@ public sealed class TypePrinter(
                 if (importType.Attributes is not null)
                 {
                     writer.Write(", ");
-                    Print(importType.Attributes, context);
+                    PrintImportTypeAttributes(importType.Attributes, context);
                 }
 
                 writer.Write(')');
@@ -256,6 +274,11 @@ public sealed class TypePrinter(
             case FunctionTypeSyntax function:
                 if (function.IsConstructor)
                 {
+                    if (function.IsAbstract)
+                    {
+                        writer.Write("abstract ");
+                    }
+
                     writer.Write("new ");
                 }
 
@@ -310,6 +333,21 @@ public sealed class TypePrinter(
             }
 
             var parameter = typeParameters[i];
+            if ((parameter.Modifiers & SyntaxModifiers.Const) != 0)
+            {
+                writer.Write("const ");
+            }
+
+            if ((parameter.Modifiers & SyntaxModifiers.In) != 0)
+            {
+                writer.Write("in ");
+            }
+
+            if ((parameter.Modifiers & SyntaxModifiers.Out) != 0)
+            {
+                writer.Write("out ");
+            }
+
             writer.Write(printedNames[i]);
             if (parameter.Constraint is not null)
             {
@@ -419,6 +457,56 @@ public sealed class TypePrinter(
         writer.Write('}');
     }
 
+    private void PrintImportTypeAttributes(TypeSyntax attributes, TypePrintContext? context)
+    {
+        if (attributes is not ObjectTypeSyntax { Members.Count: > 0 } outer ||
+            outer.Members.Any(static member =>
+                member is not PropertySignatureSyntax
+                {
+                    Type: ObjectTypeSyntax,
+                }))
+        {
+            Print(attributes, context);
+            return;
+        }
+
+        writer.Write("{ ");
+        for (var outerIndex = 0; outerIndex < outer.Members.Count; outerIndex++)
+        {
+            if (outerIndex > 0)
+            {
+                writer.Write(", ");
+            }
+
+            var outerProperty = (PropertySignatureSyntax)outer.Members[outerIndex];
+            PrintSourceName(outerProperty.Name);
+            writer.Write(": { ");
+            var inner = (ObjectTypeSyntax)outerProperty.Type!;
+            for (var innerIndex = 0; innerIndex < inner.Members.Count; innerIndex++)
+            {
+                if (innerIndex > 0)
+                {
+                    writer.Write(", ");
+                }
+
+                if (inner.Members[innerIndex] is PropertySignatureSyntax { Type: { } valueType } innerProperty)
+                {
+                    PrintSourceName(innerProperty.Name);
+                    writer.Write(": ");
+                    Print(valueType, context);
+                }
+                else
+                {
+                    PrintTypeElement(inner.Members[innerIndex], context);
+                }
+            }
+
+            writer.Write(" }");
+        }
+
+        writer.Write(" }");
+    }
+
     private void PrintConditionalType(ConditionalTypeSyntax conditional, TypePrintContext? context)
     {
         var inferRenames = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -500,6 +588,15 @@ public sealed class TypePrinter(
         writer.Indent();
         if ((mapped.Modifiers & SyntaxModifiers.Readonly) != 0)
         {
+            if (mapped.ReadonlyModifierToken == SyntaxKind.MinusToken)
+            {
+                writer.Write('-');
+            }
+            else if (mapped.ReadonlyModifierToken == SyntaxKind.PlusToken)
+            {
+                writer.Write('+');
+            }
+
             writer.Write("readonly ");
         }
 
@@ -516,6 +613,15 @@ public sealed class TypePrinter(
         writer.Write(']');
         if (mapped.QuestionToken is not null)
         {
+            if (mapped.QuestionModifierToken == SyntaxKind.MinusToken)
+            {
+                writer.Write('-');
+            }
+            else if (mapped.QuestionModifierToken == SyntaxKind.PlusToken)
+            {
+                writer.Write('+');
+            }
+
             writer.Write('?');
         }
 

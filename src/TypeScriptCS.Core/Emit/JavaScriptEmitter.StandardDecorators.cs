@@ -368,7 +368,7 @@ public sealed partial class JavaScriptEmitter
             }
 
             if (native2022
-                    ? plan.HasPrivateMember && plan.HasClassDecorators && plan.HasStaticPrivateElement
+                    ? plan.HasClassDecorators && plan.HasDecoratedStaticPrivateMember
                     : plan.HasDecoratedPrivateMember)
             {
                 needsPrivateIn = true;
@@ -458,6 +458,60 @@ public sealed partial class JavaScriptEmitter
                 if (needsPrivateGet) RequestHelper(EmitHelperKind.ClassPrivateFieldGet);
                 if (needsPrivateSet) RequestHelper(EmitHelperKind.ClassPrivateFieldSet);
             }
+        }
+    }
+
+    private void PrepareStandardPrivateOperationPlans(
+        StandardClassPlan plan,
+        IReadOnlyList<ClassElementSyntax> members,
+        bool native2022)
+    {
+        if (plan.PrivateRewritePlan is null)
+        {
+            return;
+        }
+
+        var previousPlan = _currentClassPlan;
+        var previousReplaceThis = _replaceThisWith;
+        var previousHoistedSink = _privateOperationHoistedTempSink;
+        _currentClassPlan = plan.PrivateRewritePlan;
+        try
+        {
+            _replaceThisWith = null;
+            PreparePrivateOperationParameterHoists(members);
+
+            _replaceThisWith = plan.StaticReceiverName;
+            _privateOperationHoistedTempSink = plan.HoistedVarNames;
+            PreparePrivateOperationTempsForClassStaticInitializers(plan.PrivateRewritePlan, members);
+
+            foreach (var staticBlock in members.OfType<ClassStaticBlockDeclarationSyntax>())
+            {
+                if (native2022)
+                {
+                    if (!_plannedPrivateOperationScopes.Add(staticBlock.Body))
+                    {
+                        continue;
+                    }
+
+                    foreach (var statement in staticBlock.Body.Statements)
+                    {
+                        PlanPrivateOperationStatement(ClassStaticPrivateOperationScope, statement);
+                    }
+                }
+                else
+                {
+                    PreparePrivateOperationTempsForScope(
+                        staticBlock.Body,
+                        null,
+                        staticBlock.Body.Statements);
+                }
+            }
+        }
+        finally
+        {
+            _privateOperationHoistedTempSink = previousHoistedSink;
+            _replaceThisWith = previousReplaceThis;
+            _currentClassPlan = previousPlan;
         }
     }
 
@@ -565,6 +619,8 @@ public sealed partial class JavaScriptEmitter
             PrepareObjectRestAssignmentsForBlock(block);
         }
 
+        PreparePrivateOperationTempsForScope(block, null, block.Statements);
+
         EnterNamespaceFunctionBody();
         try
         {
@@ -585,7 +641,8 @@ public sealed partial class JavaScriptEmitter
         if (block.Statements.Count == 0 &&
             !HasBlockComments(block) &&
             objectRestPlan is null &&
-            !hasObjectRestHoistedTemps)
+            !hasObjectRestHoistedTemps &&
+            _hoistedParameterProloguesByScopeStorage?.ContainsKey(block) != true)
         {
             _writer.Write("{ ");
             WriteCloseBraceToken(block);
@@ -596,11 +653,13 @@ public sealed partial class JavaScriptEmitter
             ShouldEmitFunctionBodyOnSingleLine(block))
         {
             _writer.Write("{ ");
+            EmitScopeTempDeclarations(block, singleLine: true);
             if (hasObjectRestHoistedTemps)
             {
                 EmitObjectRestHoistedTempDeclaration(objectRestHoistedTemps, singleLine: true);
             }
 
+            EmitHoistedParameterPrologues(block, singleLine: true);
             if (objectRestPlan is not null)
             {
                 EmitObjectRestParameterPrologues(objectRestPlan, singleLine: true);
@@ -627,11 +686,13 @@ public sealed partial class JavaScriptEmitter
 
         _writer.WriteLine("{");
         _writer.Indent();
+        EmitScopeTempDeclarations(block);
         if (hasObjectRestHoistedTemps)
         {
             EmitObjectRestHoistedTempDeclaration(objectRestHoistedTemps);
         }
 
+        EmitHoistedParameterPrologues(block);
         if (objectRestPlan is not null)
         {
             EmitObjectRestParameterPrologues(objectRestPlan);
@@ -657,7 +718,7 @@ public sealed partial class JavaScriptEmitter
                 if (returnStatement.Expression is not null)
                 {
                     _writer.Write(' ');
-                    WriteExpression(returnStatement.Expression);
+                    WriteExpression(returnStatement.Expression, parenthesizePrivateUpdateResult: false);
                 }
 
                 _writer.Write(';');
@@ -1522,6 +1583,8 @@ public sealed partial class JavaScriptEmitter
             plan.PrivateRewritePlan.ConstructorTempName = plan.StaticReceiverName;
         }
 
+        PrepareStandardPrivateOperationPlans(plan, members, native2022);
+
         if (isAnonymousClassExpression && plan.AssignedName is not null)
         {
             plan.RequiresNamedEvaluation = true;
@@ -1909,6 +1972,7 @@ public sealed partial class JavaScriptEmitter
 
                 try
                 {
+                    EmitScopeTempDeclarations(staticBlock.Body);
                     if (plan.ClassSuperName is not null &&
                         plan.ClassThisName is not null &&
                         StandardStaticBlockNeedsSuperRewrite(staticBlock.Body))
@@ -3692,22 +3756,35 @@ public sealed partial class JavaScriptEmitter
     {
         void WriteInitializer()
         {
-            if (memberPlan.Initializer is null)
+            var previousReplaceThis = _replaceThisWith;
+            if (isStatic)
             {
-                _writer.Write("void 0");
-                return;
+                _replaceThisWith = plan.StaticReceiverName;
             }
 
-            if (isStatic &&
-                plan.ClassSuperName is not null &&
-                plan.ClassThisName is not null &&
-                StandardExpressionContainsLexicalSuper(memberPlan.Initializer))
+            try
             {
-                WriteStandardStaticSuperExpression(memberPlan.Initializer, plan);
+                if (memberPlan.Initializer is null)
+                {
+                    _writer.Write("void 0");
+                    return;
+                }
+
+                if (isStatic &&
+                    plan.ClassSuperName is not null &&
+                    plan.ClassThisName is not null &&
+                    StandardExpressionContainsLexicalSuper(memberPlan.Initializer))
+                {
+                    WriteStandardStaticSuperExpression(memberPlan.Initializer, plan);
+                }
+                else
+                {
+                    WriteExpression(memberPlan.Initializer);
+                }
             }
-            else
+            finally
             {
-                WriteExpression(memberPlan.Initializer);
+                _replaceThisWith = previousReplaceThis;
             }
         }
 
@@ -4125,9 +4202,14 @@ public sealed partial class JavaScriptEmitter
                 if (plan.HasClassDecorators)
                 {
                     EmitStandardStaticPublicAccessorBlock(plan, memberPlan);
-                    WriteStandardAccessorForwarder(plan, memberPlan, isGetter: true, staticMember: true);
-                    WriteStandardAccessorForwarder(plan, memberPlan, isGetter: false, staticMember: true);
                 }
+                else
+                {
+                    WriteStandardNativePrivateAccessorStorage(plan, memberPlan);
+                }
+
+                WriteStandardAccessorForwarder(plan, memberPlan, isGetter: true, staticMember: true);
+                WriteStandardAccessorForwarder(plan, memberPlan, isGetter: false, staticMember: true);
 
                 return;
             }
@@ -4175,14 +4257,11 @@ public sealed partial class JavaScriptEmitter
 
         if (memberPlan.IsStatic)
         {
-            if (memberPlan.IsPrivate || plan.HasClassDecorators)
+            plan.StaticPostClassElements.Add(memberPlan.Member);
+            if (!memberPlan.IsPrivate)
             {
-                plan.StaticPostClassElements.Add(memberPlan.Member);
-                if (!memberPlan.IsPrivate)
-                {
-                    WriteStandardAccessorForwarder(plan, memberPlan, isGetter: true, staticMember: true);
-                    WriteStandardAccessorForwarder(plan, memberPlan, isGetter: false, staticMember: true);
-                }
+                WriteStandardAccessorForwarder(plan, memberPlan, isGetter: true, staticMember: true);
+                WriteStandardAccessorForwarder(plan, memberPlan, isGetter: false, staticMember: true);
             }
 
             return;
@@ -4292,6 +4371,33 @@ public sealed partial class JavaScriptEmitter
 
         if (staticMember)
         {
+            if (plan.Native2022 && !plan.HasClassDecorators)
+            {
+                var directReceiver = string.IsNullOrEmpty(plan.ClassName)
+                    ? plan.StaticReceiverName
+                    : plan.ClassName;
+                if (isGetter)
+                {
+                    _writer.Write("() { return ");
+                    _writer.Write(directReceiver);
+                    _writer.Write('.');
+                    _writer.Write(memberPlan.BackingPrivateName!);
+                    _writer.Write("; }");
+                }
+                else
+                {
+                    _writer.Write("(value) { ");
+                    _writer.Write(directReceiver);
+                    _writer.Write('.');
+                    _writer.Write(memberPlan.BackingPrivateName!);
+                    _writer.Write(" = value; }");
+                }
+
+                MapSourcePosition(SourceMapRanges.GetEnd(memberPlan.Member));
+                _writer.WriteLine();
+                return;
+            }
+
             var receiver = plan.StaticReceiverName;
             if (isGetter)
             {
@@ -4730,6 +4836,7 @@ public sealed partial class JavaScriptEmitter
 
                 try
                 {
+                    EmitScopeTempDeclarations(staticBlock.Body);
                     if (plan.ClassSuperName is not null &&
                         plan.ClassThisName is not null &&
                         StandardStaticBlockNeedsSuperRewrite(staticBlock.Body))
@@ -4777,17 +4884,33 @@ public sealed partial class JavaScriptEmitter
                 continue;
             }
 
-            if (memberPlan.IsPrivate)
+            var previousStaticReplaceThis = _replaceThisWith;
+            var previousStaticClassPlan = _currentClassPlan;
+            if (plan.PrivateRewritePlan is not null)
             {
-                WriteStandardStaticFieldAssignment(plan, memberPlan);
+                _currentClassPlan = plan.PrivateRewritePlan;
             }
-            else if (memberPlan.IsField)
+
+            _replaceThisWith = plan.StaticReceiverName;
+            try
             {
-                WriteStandardPublicStaticFieldAssignment(plan, memberPlan);
+                if (memberPlan.IsPrivate)
+                {
+                    WriteStandardStaticFieldAssignment(plan, memberPlan);
+                }
+                else if (memberPlan.IsField)
+                {
+                    WriteStandardPublicStaticFieldAssignment(plan, memberPlan);
+                }
+                else if (memberPlan.IsAccessor)
+                {
+                    WriteStandardStaticFieldAssignment(plan, memberPlan);
+                }
             }
-            else if (memberPlan.IsAccessor)
+            finally
             {
-                WriteStandardStaticFieldAssignment(plan, memberPlan);
+                _replaceThisWith = previousStaticReplaceThis;
+                _currentClassPlan = previousStaticClassPlan;
             }
         }
 

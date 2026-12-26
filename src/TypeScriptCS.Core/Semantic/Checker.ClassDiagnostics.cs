@@ -212,10 +212,146 @@ public sealed partial class Checker
     {
         foreach (var statement in block.Statements)
         {
-            switch (statement)
-            {
+            CollectClassBodyIdentifiers(statement, allowInstance, instanceAllowedByStart);
+        }
+    }
+
+    private static void CollectClassBodyIdentifiers(
+        StatementSyntax statement,
+        bool allowInstance,
+        Dictionary<int, bool> instanceAllowedByStart)
+    {
+        switch (statement)
+        {
                 case BlockSyntax nestedBlock:
                     CollectClassBodyIdentifiers(nestedBlock, allowInstance, instanceAllowedByStart);
+                    break;
+                case IfStatementSyntax ifStatement:
+                    CollectClassExpressionIdentifiers(ifStatement.Condition, allowInstance, instanceAllowedByStart);
+                    CollectClassBodyIdentifiers(ifStatement.ThenStatement, allowInstance, instanceAllowedByStart);
+                    if (ifStatement.ElseStatement is not null)
+                    {
+                        CollectClassBodyIdentifiers(ifStatement.ElseStatement, allowInstance, instanceAllowedByStart);
+                    }
+
+                    break;
+                case WhileStatementSyntax whileStatement:
+                    CollectClassExpressionIdentifiers(whileStatement.Condition, allowInstance, instanceAllowedByStart);
+                    CollectClassBodyIdentifiers(whileStatement.Statement, allowInstance, instanceAllowedByStart);
+                    break;
+                case DoStatementSyntax doStatement:
+                    CollectClassBodyIdentifiers(doStatement.Statement, allowInstance, instanceAllowedByStart);
+                    CollectClassExpressionIdentifiers(doStatement.Condition, allowInstance, instanceAllowedByStart);
+                    break;
+                case ForStatementSyntax forStatement:
+                    if (forStatement.InitializerDeclaration is not null)
+                    {
+                        foreach (var declaration in forStatement.InitializerDeclaration.Declarations)
+                        {
+                            if (declaration.Initializer is not null)
+                            {
+                                CollectClassExpressionIdentifiers(declaration.Initializer, allowInstance, instanceAllowedByStart);
+                            }
+                        }
+                    }
+
+                    if (forStatement.InitializerExpression is not null)
+                    {
+                        CollectClassExpressionIdentifiers(forStatement.InitializerExpression, allowInstance, instanceAllowedByStart);
+                    }
+
+                    if (forStatement.Condition is not null)
+                    {
+                        CollectClassExpressionIdentifiers(forStatement.Condition, allowInstance, instanceAllowedByStart);
+                    }
+
+                    if (forStatement.Incrementor is not null)
+                    {
+                        CollectClassExpressionIdentifiers(forStatement.Incrementor, allowInstance, instanceAllowedByStart);
+                    }
+
+                    CollectClassBodyIdentifiers(forStatement.Statement, allowInstance, instanceAllowedByStart);
+                    break;
+                case ForInStatementSyntax forInStatement:
+                    if (forInStatement.InitializerDeclaration is not null)
+                    {
+                        foreach (var declaration in forInStatement.InitializerDeclaration.Declarations)
+                        {
+                            if (declaration.Initializer is not null)
+                            {
+                                CollectClassExpressionIdentifiers(declaration.Initializer, allowInstance, instanceAllowedByStart);
+                            }
+                        }
+                    }
+
+                    if (forInStatement.InitializerExpression is not null)
+                    {
+                        CollectClassExpressionIdentifiers(forInStatement.InitializerExpression, allowInstance, instanceAllowedByStart);
+                    }
+
+                    CollectClassExpressionIdentifiers(forInStatement.Expression, allowInstance, instanceAllowedByStart);
+                    CollectClassBodyIdentifiers(forInStatement.Statement, allowInstance, instanceAllowedByStart);
+                    break;
+                case ForOfStatementSyntax forOfStatement:
+                    if (forOfStatement.InitializerDeclaration is not null)
+                    {
+                        foreach (var declaration in forOfStatement.InitializerDeclaration.Declarations)
+                        {
+                            if (declaration.Initializer is not null)
+                            {
+                                CollectClassExpressionIdentifiers(declaration.Initializer, allowInstance, instanceAllowedByStart);
+                            }
+                        }
+                    }
+
+                    if (forOfStatement.InitializerExpression is not null)
+                    {
+                        CollectClassExpressionIdentifiers(forOfStatement.InitializerExpression, allowInstance, instanceAllowedByStart);
+                    }
+
+                    CollectClassExpressionIdentifiers(forOfStatement.Expression, allowInstance, instanceAllowedByStart);
+                    CollectClassBodyIdentifiers(forOfStatement.Statement, allowInstance, instanceAllowedByStart);
+                    break;
+                case SwitchStatementSyntax switchStatement:
+                    CollectClassExpressionIdentifiers(switchStatement.Expression, allowInstance, instanceAllowedByStart);
+                    foreach (var clause in switchStatement.Clauses)
+                    {
+                        if (clause is CaseClauseSyntax caseClause)
+                        {
+                            CollectClassExpressionIdentifiers(caseClause.Expression, allowInstance, instanceAllowedByStart);
+                        }
+
+                        foreach (var child in clause.Statements)
+                        {
+                            CollectClassBodyIdentifiers(child, allowInstance, instanceAllowedByStart);
+                        }
+                    }
+
+                    break;
+                case TryStatementSyntax tryStatement:
+                    CollectClassBodyIdentifiers(tryStatement.TryBlock, allowInstance, instanceAllowedByStart);
+                    if (tryStatement.CatchClause is { } catchClause)
+                    {
+                        if (catchClause.VariableDeclaration?.Initializer is { } catchInitializer)
+                        {
+                            CollectClassExpressionIdentifiers(catchInitializer, allowInstance, instanceAllowedByStart);
+                        }
+
+                        CollectClassBodyIdentifiers(catchClause.Block, allowInstance, instanceAllowedByStart);
+                    }
+
+                    if (tryStatement.FinallyBlock is not null)
+                    {
+                        CollectClassBodyIdentifiers(tryStatement.FinallyBlock, allowInstance, instanceAllowedByStart);
+                    }
+
+                    break;
+                case WithStatementSyntax withStatement:
+                    CollectClassExpressionIdentifiers(withStatement.Expression, allowInstance, instanceAllowedByStart);
+                    CollectClassBodyIdentifiers(withStatement.Statement, allowInstance, instanceAllowedByStart);
+                    break;
+                case LabeledStatementSyntax labeledStatement:
+                    CollectClassBodyIdentifiers(labeledStatement.Statement, allowInstance, instanceAllowedByStart);
                     break;
                 case ExpressionStatementSyntax expressionStatement:
                     CollectClassExpressionIdentifiers(expressionStatement.Expression, allowInstance, instanceAllowedByStart);
@@ -236,12 +372,26 @@ public sealed partial class Checker
                     }
 
                     break;
-                case FunctionDeclarationSyntax { Body: { } nestedBody }:
+                case FunctionDeclarationSyntax nestedFunction:
                     // A nested non-arrow function is its own this container; only static
                     // members of the enclosing class remain eligible suggestions.
-                    CollectClassBodyIdentifiers(nestedBody, allowInstance: false, instanceAllowedByStart);
-                    break;
-            }
+                    foreach (var parameter in nestedFunction.Parameters)
+                    {
+                        if (parameter.Initializer is not null)
+                        {
+                            CollectClassExpressionIdentifiers(
+                                parameter.Initializer,
+                                allowInstance: false,
+                                instanceAllowedByStart);
+                        }
+                    }
+
+                    if (nestedFunction.Body is { } nestedBody)
+                    {
+                        CollectClassBodyIdentifiers(nestedBody, allowInstance: false, instanceAllowedByStart);
+                    }
+
+                break;
         }
     }
 
@@ -535,7 +685,10 @@ public sealed partial class Checker
                 continue;
             }
 
-            var message = DiagnosticMessages.Format(2300, first.Name);
+            var declarationName = first.NameSpan.Length > 0
+                ? source.ToString(first.NameSpan)
+                : first.Name;
+            var message = DiagnosticMessages.Format(2300, declarationName);
             for (var matchIndex = firstIndex; matchIndex < memberCount; matchIndex++)
             {
                 var candidate = members[matchIndex];
@@ -598,7 +751,10 @@ public sealed partial class Checker
                 continue;
             }
 
-            var message = DiagnosticMessages.Format(2300, key.Name);
+            var declarationName = group[0].NameSpan.Length > 0
+                ? source.ToString(group[0].NameSpan)
+                : key.Name;
+            var message = DiagnosticMessages.Format(2300, declarationName);
             for (var memberIndex = 0; memberIndex < group.Count; memberIndex++)
             {
                 diagnostics.ReportError(source, group[memberIndex].NameSpan, 2300, message);
@@ -631,7 +787,9 @@ public sealed partial class Checker
                (group.Count == 2 && allAccessors && hasGetter && hasSetter);
     }
 
-    private void CheckClassMemberDuplicates(ClassDeclarationSyntax declaration)
+    private void CheckClassMemberDuplicates(
+        ClassDeclarationSyntax declaration,
+        IReadOnlyList<string> namespacePath)
     {
         if (declaration.Members.Count == 0 ||
             (declaration.Members.Count == 1 && declaration.Members[0] is not ConstructorDeclarationSyntax))
@@ -640,12 +798,18 @@ public sealed partial class Checker
         }
 
         var members = new List<DuplicateMemberDeclaration>(declaration.Members.Count);
+        HashSet<string>? earlierParameterProperties = null;
         for (var memberIndex = 0; memberIndex < declaration.Members.Count; memberIndex++)
         {
             var member = declaration.Members[memberIndex];
             switch (member)
             {
-                case PropertyDeclarationSyntax property when TryGetDuplicateMemberName(property.Name, out var propertyName):
+                case PropertyDeclarationSyntax property when TryGetResolvedDuplicateMemberName(property.Name, namespacePath, out var propertyName):
+                    if (IsLateBoundComputedName(property.Name) &&
+                        earlierParameterProperties?.Contains(propertyName) == true)
+                    {
+                        break;
+                    }
                     members.Add(new DuplicateMemberDeclaration(
                         propertyName,
                         property.Name.Span,
@@ -654,14 +818,24 @@ public sealed partial class Checker
                             : DuplicateMemberKind.Property,
                         (property.Modifiers & SyntaxModifiers.Static) != 0));
                     break;
-                case MethodDeclarationSyntax method when TryGetDuplicateMemberName(method.Name, out var methodName):
+                case MethodDeclarationSyntax method when TryGetResolvedDuplicateMemberName(method.Name, namespacePath, out var methodName):
+                    if (IsLateBoundComputedName(method.Name) &&
+                        earlierParameterProperties?.Contains(methodName) == true)
+                    {
+                        break;
+                    }
                     members.Add(new DuplicateMemberDeclaration(
                         methodName,
                         method.Name.Span,
                         DuplicateMemberKind.Method,
                         (method.Modifiers & SyntaxModifiers.Static) != 0));
                     break;
-                case GetAccessorDeclarationSyntax getter when TryGetDuplicateMemberName(getter.Name, out var getterName):
+                case GetAccessorDeclarationSyntax getter when TryGetResolvedDuplicateMemberName(getter.Name, namespacePath, out var getterName):
+                    if (IsLateBoundComputedName(getter.Name) &&
+                        earlierParameterProperties?.Contains(getterName) == true)
+                    {
+                        break;
+                    }
                     members.Add(new DuplicateMemberDeclaration(
                         getterName,
                         getter.Name.Span,
@@ -669,7 +843,12 @@ public sealed partial class Checker
                         (getter.Modifiers & SyntaxModifiers.Static) != 0,
                         AccessorKind.Get));
                     break;
-                case SetAccessorDeclarationSyntax setter when TryGetDuplicateMemberName(setter.Name, out var setterName):
+                case SetAccessorDeclarationSyntax setter when TryGetResolvedDuplicateMemberName(setter.Name, namespacePath, out var setterName):
+                    if (IsLateBoundComputedName(setter.Name) &&
+                        earlierParameterProperties?.Contains(setterName) == true)
+                    {
+                        break;
+                    }
                     members.Add(new DuplicateMemberDeclaration(
                         setterName,
                         setter.Name.Span,
@@ -691,6 +870,8 @@ public sealed partial class Checker
                             parameterName.Span,
                             DuplicateMemberKind.Property,
                             IsStatic: false));
+                        (earlierParameterProperties ??= new HashSet<string>(StringComparer.Ordinal))
+                            .Add(parameterName.Value);
                     }
 
                     break;
@@ -698,9 +879,73 @@ public sealed partial class Checker
         }
 
         ReportDuplicateMembers(declaration.Source, _diagnostics, members);
+        CheckAccessorPairModifiers(declaration, namespacePath);
     }
 
-    private void CheckInterfaceMemberDuplicates(InterfaceDeclarationSyntax declaration)
+    private static bool IsLateBoundComputedName(NameSyntax name) =>
+        name is ComputedPropertyNameSyntax { Expression: not LiteralExpressionSyntax };
+
+    private void CheckAccessorPairModifiers(
+        ClassDeclarationSyntax declaration,
+        IReadOnlyList<string> namespacePath)
+    {
+        var checkedKeys = new HashSet<(bool IsStatic, string Name)>();
+        foreach (var member in declaration.Members)
+        {
+            if (member is not GetAccessorDeclarationSyntax getter ||
+                !TryGetResolvedDuplicateMemberName(getter.Name, namespacePath, out var getterName))
+            {
+                continue;
+            }
+
+            var isStatic = (getter.Modifiers & SyntaxModifiers.Static) != 0;
+            if (!checkedKeys.Add((isStatic, getterName)))
+            {
+                continue;
+            }
+
+            SetAccessorDeclarationSyntax? setter = null;
+            foreach (var candidate in declaration.Members)
+            {
+                if (candidate is SetAccessorDeclarationSyntax candidateSetter &&
+                    ((candidateSetter.Modifiers & SyntaxModifiers.Static) != 0) == isStatic &&
+                    TryGetResolvedDuplicateMemberName(candidateSetter.Name, namespacePath, out var setterName) &&
+                    string.Equals(setterName, getterName, StringComparison.Ordinal))
+                {
+                    setter = candidateSetter;
+                    break;
+                }
+            }
+
+            if (setter is null)
+            {
+                continue;
+            }
+
+            var getterAbstract = (getter.Modifiers & SyntaxModifiers.Abstract) != 0;
+            var setterAbstract = (setter.Modifiers & SyntaxModifiers.Abstract) != 0;
+            if (getterAbstract != setterAbstract)
+            {
+                Report(getter.Name.Span, 2676, DiagnosticMessages.Format(2676));
+                Report(setter.Name.Span, 2676, DiagnosticMessages.Format(2676));
+            }
+
+            var getterProtected = (getter.Modifiers & SyntaxModifiers.Protected) != 0;
+            var getterPrivate = (getter.Modifiers & SyntaxModifiers.Private) != 0;
+            var setterProtected = (setter.Modifiers & SyntaxModifiers.Protected) != 0;
+            var setterPrivate = (setter.Modifiers & SyntaxModifiers.Private) != 0;
+            if ((getterProtected && !(setterProtected || setterPrivate)) ||
+                (getterPrivate && !setterPrivate))
+            {
+                Report(getter.Name.Span, 2808, DiagnosticMessages.Format(2808));
+                Report(setter.Name.Span, 2808, DiagnosticMessages.Format(2808));
+            }
+        }
+    }
+
+    private void CheckInterfaceMemberDuplicates(
+        InterfaceDeclarationSyntax declaration,
+        IReadOnlyList<string> namespacePath)
     {
         if (declaration.Members.Count < 2)
         {
@@ -713,14 +958,14 @@ public sealed partial class Checker
             var member = declaration.Members[memberIndex];
             switch (member)
             {
-                case PropertySignatureSyntax property when TryGetDuplicateMemberName(property.Name, out var propertyName):
+                case PropertySignatureSyntax property when TryGetResolvedDuplicateMemberName(property.Name, namespacePath, out var propertyName):
                     members.Add(new DuplicateMemberDeclaration(
                         propertyName,
                         property.Name.Span,
                         DuplicateMemberKind.Property,
                         (property.Modifiers & SyntaxModifiers.Static) != 0));
                     break;
-                case MethodSignatureSyntax method when TryGetDuplicateMemberName(method.Name, out var methodName):
+                case MethodSignatureSyntax method when TryGetResolvedDuplicateMemberName(method.Name, namespacePath, out var methodName):
                     var kind = method.AccessorKind is AccessorKind.Get or AccessorKind.Set
                         ? DuplicateMemberKind.Accessor
                         : DuplicateMemberKind.Method;
@@ -750,10 +995,42 @@ public sealed partial class Checker
         return true;
     }
 
+    private bool TryGetResolvedDuplicateMemberName(
+        NameSyntax name,
+        IReadOnlyList<string> namespacePath,
+        out string propertyName)
+    {
+        if (TryGetDuplicateMemberName(name, out propertyName))
+        {
+            return true;
+        }
+
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // lateBindMember/addDeclarationToLateBoundSymbol resolves computed keys that
+        // evaluate to a usable property name (string, number, enum, or unique symbol).
+        if (name is ComputedPropertyNameSyntax computed &&
+            TryResolveConstantEntityPropertyKey(
+                computed.Expression,
+                Array.Empty<Dictionary<string, LocalConstantBinding>>(),
+                EmptyTypeEnvironment,
+                namespacePath,
+                new HashSet<SyntaxNode>(ReferenceEqualityComparer.Instance),
+                out propertyName))
+        {
+            return true;
+        }
+
+        propertyName = string.Empty;
+        return false;
+    }
+
     // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
     // internal/checker/checker.go checkFunctionOrConstructorSymbolWorker /
     // reportImplementationExpectedError.
-    private void CheckClassMemberImplementations(ClassDeclarationSyntax declaration, bool inAmbientContext)
+    private void CheckClassMemberImplementations(
+        ClassDeclarationSyntax declaration,
+        bool inAmbientContext,
+        IReadOnlyList<string> namespacePath)
     {
         if (inAmbientContext ||
             (declaration.Modifiers & SyntaxModifiers.Declare) != 0 ||
@@ -779,6 +1056,13 @@ public sealed partial class Checker
             var missing = constructors[^1];
             Report(missing.Span, 2390, DiagnosticMessages.Format(2390));
         }
+        else if (constructors.Count(static constructor => constructor.Body is not null) > 1)
+        {
+            foreach (var constructor in constructors.Where(static constructor => constructor.Body is not null))
+            {
+                Report(constructor.Span, 2392, DiagnosticMessages.Format(2392));
+            }
+        }
 
         var methodsByKey = new Dictionary<
             (bool IsStatic, string Name),
@@ -787,7 +1071,7 @@ public sealed partial class Checker
         for (var memberIndex = 0; memberIndex < declaration.Members.Count; memberIndex++)
         {
             if (declaration.Members[memberIndex] is not MethodDeclarationSyntax method ||
-                !TryGetDuplicateMemberName(method.Name, out var methodName))
+                !TryGetResolvedDuplicateMemberName(method.Name, namespacePath, out var methodName))
             {
                 continue;
             }
@@ -806,6 +1090,20 @@ public sealed partial class Checker
         foreach (var key in methodOrder)
         {
             var group = methodsByKey[key];
+            var implementationCount = group.Count(static entry => entry.Method.Body is not null);
+            if (implementationCount > 1)
+            {
+                for (var index = 0; index < group.Count; index++)
+                {
+                    Report(
+                        group[index].Method.Name.Span,
+                        2393,
+                        DiagnosticMessages.Format(2393));
+                }
+
+                continue;
+            }
+
             var hasAbstract = group.Any(static entry =>
                 (entry.Method.Modifiers & SyntaxModifiers.Abstract) != 0);
             var hasConcrete = group.Any(static entry =>
@@ -1014,7 +1312,7 @@ public sealed partial class Checker
             foreach (var implemented in clause.Types)
             {
                 var resolved = TypeRelations.Materialize(_resolver.ResolveImplementedInterfaceType(implemented, environment));
-                if (resolved is not ObjectType targetType)
+                if (resolved is not (ObjectType or IntersectionType))
                 {
                     continue;
                 }
@@ -1028,18 +1326,36 @@ public sealed partial class Checker
                 }
 
                 var className = classSymbol?.Name ?? declaration.Name?.Value ?? "default";
-                var interfaceName = targetType.DisplayName;
+                var targetClass = resolved is ObjectType { GenericSymbol: ClassSymbol resolvedClass }
+                    ? resolvedClass
+                    : null;
+                var implementationCode = targetClass is not null ? 2720 : 2420;
+                var interfaceName = targetClass?.Name ?? resolved.DisplayName;
                 var diagnosticSpan = declaration.Name?.Span ?? declaration.Span;
 
-                if (TryGetPrivatePropertyMismatch(instanceType, targetType, className, interfaceName, out var privateMessage))
+                if (resolved is ObjectType targetType &&
+                    TryGetPrivatePropertyMismatch(
+                        instanceType,
+                        targetType,
+                        className,
+                        interfaceName,
+                        implementationCode,
+                        out var privateMessage))
                 {
-                    Report(diagnosticSpan, 2420, privateMessage);
+                    Report(diagnosticSpan, implementationCode, privateMessage);
                     continue;
                 }
 
-                if (!TypeRelations.TryCheckAssignable(instanceType, targetType, out var failure))
+                if (!TypeRelations.TryCheckAssignable(instanceType, resolved, out var failure))
                 {
-                    Report(diagnosticSpan, 2420, FormatClassImplementationFailure(className, interfaceName, failure));
+                    Report(
+                        diagnosticSpan,
+                        implementationCode,
+                        FormatClassImplementationFailure(
+                            className,
+                            interfaceName,
+                            failure,
+                            implementationCode));
                 }
             }
         }
@@ -1050,6 +1366,7 @@ public sealed partial class Checker
         ObjectType target,
         string className,
         string interfaceName,
+        int implementationCode,
         out string message)
     {
         var sourceProperties = source.Properties;
@@ -1076,14 +1393,14 @@ public sealed partial class Checker
                     continue;
                 }
 
-                message = DiagnosticMessages.Format(2420, className, interfaceName) +
+                message = DiagnosticMessages.Format(implementationCode, className, interfaceName) +
                     "\n  " + DiagnosticMessages.Format(2442, propertyName);
                 return true;
             }
 
             var privateOwner = sourcePrivate ? className : interfaceName;
             var otherOwner = sourcePrivate ? interfaceName : className;
-            message = DiagnosticMessages.Format(2420, className, interfaceName) +
+            message = DiagnosticMessages.Format(implementationCode, className, interfaceName) +
                 "\n  " + DiagnosticMessages.Format(2325, propertyName, privateOwner, otherOwner);
             return true;
         }
@@ -1113,9 +1430,10 @@ public sealed partial class Checker
     private static string FormatClassImplementationFailure(
         string className,
         string interfaceName,
-        RelationFailure failure)
+        RelationFailure failure,
+        int implementationCode = 2420)
     {
-        var message = DiagnosticMessages.Format(2420, className, interfaceName);
+        var message = DiagnosticMessages.Format(implementationCode, className, interfaceName);
         if (failure.Chain.Count > 0)
         {
             message += "\n" + string.Join("\n", failure.Chain);
@@ -1214,6 +1532,95 @@ public sealed partial class Checker
             }
 
             Report(nameSpan, 2611, DiagnosticMessages.Format(2611, name, baseName, derivedName));
+        }
+    }
+
+    // Provenance: pinned typescript-go internal/checker/checker.go
+    // checkKindsOfPropertyMemberOverrides (TS2612 branch under useDefineForClassFields).
+    private void ReportClassFieldOverwritesBaseProperty(
+        ClassDeclarationSyntax declaration,
+        IReadOnlyDictionary<string, TsType> typeEnvironment,
+        IReadOnlyList<string> namespacePath)
+    {
+        if (!EmitStandardClassFields ||
+            (declaration.Modifiers & SyntaxModifiers.Abstract) != 0 ||
+            !TryGetDirectBaseClassDeclaration(declaration, out var baseDeclaration, out var baseSymbol) ||
+            baseDeclaration is null ||
+            (baseDeclaration.Modifiers & SyntaxModifiers.Abstract) != 0)
+        {
+            return;
+        }
+
+        var baseName = baseSymbol?.Name ?? baseDeclaration.Name?.Value ?? "base";
+        ConstructorDeclarationSyntax? constructor = null;
+        ClassAssignmentFlowResult? constructorFlow = null;
+        var hasLookedUpConstructor = false;
+        foreach (var member in declaration.Members)
+        {
+            if (member is not PropertyDeclarationSyntax property ||
+                IsStaticClassElement(property) ||
+                (property.Modifiers & (SyntaxModifiers.Abstract | SyntaxModifiers.Declare | SyntaxModifiers.Accessor)) != 0 ||
+                property.Initializer is not null ||
+                IsPrivateModifierMember(property) ||
+                GetClassElementName(property) is not { } name ||
+                name.StartsWith('#'))
+            {
+                continue;
+            }
+
+            if (!TryLookupInheritedClassInstanceMember(baseDeclaration, name, out var baseKind, out _) ||
+                baseKind is not (ClassInstanceMemberKind.PropertyField or ClassInstanceMemberKind.ParameterProperty))
+            {
+                continue;
+            }
+
+            if (property.HasExclamation)
+            {
+                Report(property.Name.Span, 2612, DiagnosticMessages.Format(2612, name, baseName));
+                continue;
+            }
+
+            if (!hasLookedUpConstructor)
+            {
+                hasLookedUpConstructor = true;
+                constructor = declaration.Members
+                    .OfType<ConstructorDeclarationSyntax>()
+                    .FirstOrDefault(static candidate => candidate.Body is not null);
+                if (constructor?.Body is not null)
+                {
+                    constructorFlow = AnalyzeClassAssignmentFlow(
+                        constructor.Body.Statements,
+                        typeEnvironment,
+                        namespacePath);
+                }
+            }
+
+            if (constructor is null || property.Name is not IdentifierNameSyntax)
+            {
+                Report(property.Name.Span, 2612, DiagnosticMessages.Format(2612, name, baseName));
+                continue;
+            }
+
+            if (!StrictNullChecks || constructorFlow is null)
+            {
+                Report(property.Name.Span, 2612, DiagnosticMessages.Format(2612, name, baseName));
+                continue;
+            }
+
+            if (!constructorFlow.HasExitAntecedent)
+            {
+                continue;
+            }
+
+            var key = TryGetClassPropertyDeclarationKey(property, typeEnvironment, namespacePath, out var resolvedKey)
+                ? resolvedKey
+                : name;
+            if (constructorFlow.ExitState.TryGetValue(key, out var state) && state.DefinitelyAssigned)
+            {
+                continue;
+            }
+
+            Report(property.Name.Span, 2612, DiagnosticMessages.Format(2612, name, baseName));
         }
     }
 

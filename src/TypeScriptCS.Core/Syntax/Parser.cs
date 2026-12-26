@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using TypeScriptCS.Diagnostics;
+using TypeScriptCS.StringUtil;
 using TypeScriptCS.Text;
 
 namespace TypeScriptCS.Syntax;
@@ -25,12 +26,20 @@ public sealed class Parser
     private int _moduleBlockNestingDepth;
     private int _diagnosticCountAtStart;
     private List<PendingReservedAwaitIdentifier>? _pendingReservedWordDiagnostics;
-    private List<TextSpan>? _pendingReturnOutsideFunctionDiagnostics;
     private bool _hasBufferedNext;
     private Token _bufferedNext;
     private ScannerState _bufferedNextState;
+    private readonly bool _isNoCheck;
 
     private readonly record struct PendingReservedAwaitIdentifier(TextSpan Span, bool IsTopLevelModuleCandidate);
+
+    private enum TypeParameterOwnerKind
+    {
+        Other,
+        VarianceOnly,
+        VarianceAndConst,
+        ConstOnly,
+    }
 
     public Parser(SourceText source, DiagnosticBag diagnostics)
         : this(source, diagnostics, IsJsxFilePath(source.FilePath))
@@ -44,6 +53,7 @@ public sealed class Parser
         _diagnosticBag = diagnostics;
         _diagnostics = new DiagnosticSink(diagnostics);
         _isJsx = isJsx;
+        _isNoCheck = HasLeadingNoCheckPragma(source);
         _scanner = new Scanner(source, diagnostics, isJsx: isJsx);
         _scanner.SetErrorReporter((code, span, message) => _diagnostics.ReportError(source, span, code, message));
         _scanner.NextToken();
@@ -129,7 +139,157 @@ public sealed class Parser
         }
 
         FlushReservedWordDiagnostics(isExternalModule);
-        return new SourceFileSyntax(_source, statements, isExternalModule, hasAnyExport);
+        return new SourceFileSyntax(
+            _source,
+            statements,
+            isExternalModule,
+            hasAnyExport,
+            _scanner.CommentDirectives,
+            _isNoCheck);
+    }
+
+    // Provenance: pinned typescript-go internal/parser/parser.go
+    // getCommentPragmas/extractPragmas and processPragmasIntoFields. Only leading
+    // single-line @ts-check/@ts-nocheck pragmas participate; the last one wins.
+    private static bool HasLeadingNoCheckPragma(SourceText source)
+    {
+        var bytes = source.Bytes;
+        var position = 0;
+        bool? enabled = null;
+        if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
+        {
+            position = 3;
+        }
+
+        if (position + 1 < bytes.Length && bytes[position] == (byte)'#' && bytes[position + 1] == (byte)'!')
+        {
+            position += 2;
+            while (position < bytes.Length && !IsLineBreak(bytes, position))
+            {
+                position++;
+            }
+        }
+
+        while (position < bytes.Length)
+        {
+            while (position < bytes.Length)
+            {
+                var current = bytes[position];
+                if (current is (byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n' or (byte)'\v' or (byte)'\f')
+                {
+                    position++;
+                    continue;
+                }
+
+                if (current >= 0x80)
+                {
+                    var status = System.Text.Rune.DecodeFromUtf8(bytes[position..], out var rune, out var consumed);
+                    if (status == System.Buffers.OperationStatus.Done && System.Text.Rune.IsWhiteSpace(rune))
+                    {
+                        position += consumed;
+                        continue;
+                    }
+                }
+
+                break;
+            }
+
+            if (position + 1 >= bytes.Length || bytes[position] != (byte)'/')
+            {
+                break;
+            }
+
+            if (bytes[position + 1] == (byte)'/')
+            {
+                var start = position;
+                position += 2;
+                while (position < bytes.Length && !IsLineBreak(bytes, position))
+                {
+                    position++;
+                }
+
+                var end = position;
+                var cursor = start + 2;
+                var tripleSlash = cursor < end && bytes[cursor] == (byte)'/';
+                if (tripleSlash)
+                {
+                    cursor++;
+                }
+
+                while (cursor < end && bytes[cursor] is (byte)' ' or (byte)'\t')
+                {
+                    cursor++;
+                }
+
+                if (!(tripleSlash && cursor < end && bytes[cursor] == (byte)'<') &&
+                    cursor < end &&
+                    bytes[cursor] == (byte)'@')
+                {
+                    cursor++;
+                    var nameStart = cursor;
+                    while (cursor < end &&
+                           bytes[cursor] is >= (byte)'A' and <= (byte)'Z' or >= (byte)'a' and <= (byte)'z' or (byte)'-')
+                    {
+                        cursor++;
+                    }
+
+                    var name = bytes[nameStart..cursor];
+                    if (AsciiEqualsIgnoreCase(name, "ts-check"u8))
+                    {
+                        enabled = true;
+                    }
+                    else if (AsciiEqualsIgnoreCase(name, "ts-nocheck"u8))
+                    {
+                        enabled = false;
+                    }
+                }
+
+                continue;
+            }
+
+            if (bytes[position + 1] == (byte)'*')
+            {
+                position += 2;
+                var close = bytes[position..].IndexOf("*/"u8);
+                position = close < 0 ? bytes.Length : position + close + 2;
+                continue;
+            }
+
+            break;
+        }
+
+        return enabled == false;
+    }
+
+    private static bool IsLineBreak(ReadOnlySpan<byte> bytes, int position) =>
+        bytes[position] is (byte)'\r' or (byte)'\n' ||
+        bytes[position] == 0xE2 &&
+        position + 2 < bytes.Length &&
+        bytes[position + 1] == 0x80 &&
+        bytes[position + 2] is 0xA8 or 0xA9;
+
+    private static bool AsciiEqualsIgnoreCase(ReadOnlySpan<byte> value, ReadOnlySpan<byte> expected)
+    {
+        if (value.Length != expected.Length)
+        {
+            return false;
+        }
+
+        for (var index = 0; index < value.Length; index++)
+        {
+            var left = value[index];
+            if (left is >= (byte)'A' and <= (byte)'Z')
+            {
+                left = (byte)(left + ('a' - 'A'));
+            }
+
+            if (left != expected[index])
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     // Mirrors the pinned binder's contextual identifier check for `await` inside an
@@ -176,16 +336,6 @@ public sealed class Parser
             }
         }
 
-        if (_pendingReturnOutsideFunctionDiagnostics is { Count: > 0 } returnSpans)
-        {
-            // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
-            // internal/checker/checker.go checkReturnStatement reports TS1108 from the checker,
-            // and Compilation skips the checker when a module has parse diagnostics.
-            foreach (var span in returnSpans)
-            {
-                _diagnostics.ReportError(_source, span, 1108, DiagnosticMessages.Format(1108));
-            }
-        }
     }
 
     private bool HasBlockingParseDiagnostic()
@@ -279,12 +429,15 @@ public sealed class Parser
             switch (token.Kind)
             {
                 case SyntaxKind.VarKeyword:
-                case SyntaxKind.LetKeyword:
                 case SyntaxKind.ConstKeyword:
                 case SyntaxKind.FunctionKeyword:
                 case SyntaxKind.ClassKeyword:
                 case SyntaxKind.EnumKeyword:
                     return true;
+                case SyntaxKind.LetKeyword:
+                    var letFollowing = PeekKind(1);
+                    return letFollowing is SyntaxKind.OpenBraceToken or SyntaxKind.OpenBracketToken ||
+                        IsIdentifierToken(letFollowing);
                 case SyntaxKind.InterfaceKeyword:
                 case SyntaxKind.TypeKeyword:
                 case SyntaxKind.DeferKeyword:
@@ -442,12 +595,24 @@ public sealed class Parser
 
         if ((modifiers & SyntaxModifiers.Export) != 0)
         {
-            if (At(SyntaxKind.EqualsToken))
+            if ((modifiers & SyntaxModifiers.Default) == 0 && At(SyntaxKind.EqualsToken))
             {
                 NextToken();
-                var expression = ParseAssignmentExpression();
-                MatchSemicolon();
-                return WithDecorators(new ExportAssignmentSyntax(_source, SpanFrom(start), expression, isExportEquals: true), decorators);
+                var previousAwaitContext = _awaitContext;
+                _awaitContext = true;
+                ExportAssignmentSyntax exportAssignment;
+                try
+                {
+                    var expression = ParseAssignmentExpression();
+                    ParseSemicolon();
+                    exportAssignment = new ExportAssignmentSyntax(_source, SpanFrom(start), expression, isExportEquals: true);
+                }
+                finally
+                {
+                    _awaitContext = previousAwaitContext;
+                }
+
+                return WithDecorators(exportAssignment, decorators);
             }
 
             if (At(SyntaxKind.AsKeyword) && PeekKind(1) == SyntaxKind.NamespaceKeyword)
@@ -464,9 +629,27 @@ public sealed class Parser
 
             if ((modifiers & SyntaxModifiers.Default) != 0 && !IsDeclarationKeywordAfterModifiers(_current.Kind))
             {
-                var expression = ParseAssignmentExpression();
-                MatchSemicolon();
-                return WithDecorators(new ExportAssignmentSyntax(_source, SpanFrom(start), expression), decorators);
+                if (At(SyntaxKind.EqualsToken))
+                {
+                    _diagnostics.ReportError(_source, _current.Span, 1109, DiagnosticMessages.Format(1109));
+                    NextToken();
+                }
+
+                var previousAwaitContext = _awaitContext;
+                _awaitContext = true;
+                ExportAssignmentSyntax exportDefault;
+                try
+                {
+                    var expression = ParseAssignmentExpression();
+                    ParseSemicolon();
+                    exportDefault = new ExportAssignmentSyntax(_source, SpanFrom(start), expression);
+                }
+                finally
+                {
+                    _awaitContext = previousAwaitContext;
+                }
+
+                return WithDecorators(exportDefault, decorators);
             }
         }
 
@@ -506,7 +689,7 @@ public sealed class Parser
         }
 
         var fallback = ParseExpression();
-        MatchSemicolon();
+        ParseSemicolon();
         return WithDecorators(new ExpressionStatementSyntax(_source, SpanFrom(start), fallback), decorators);
     }
 
@@ -1189,19 +1372,32 @@ public sealed class Parser
     {
         Expect(SyntaxKind.InterfaceKeyword, 1005, "'interface' expected.");
         var name = ParseBindingIdentifier("interface name");
-        var typeParameters = ParseTypeParameters();
+        var typeParameters = ParseTypeParameters(TypeParameterOwnerKind.VarianceOnly);
         var extendsTypes = new SyntaxListBuilder<TypeSyntax>();
         // Mirrors internal/parser/parser.go parseHeritageClause/isListTerminator:
         // the heritage list ends before the interface body's opening brace.
-        if (At(SyntaxKind.ExtendsKeyword))
+        var seenExtendsClause = false;
+        while (At(SyntaxKind.ExtendsKeyword))
         {
+            var duplicateClause = seenExtendsClause;
+            if (duplicateClause)
+            {
+                _diagnostics.ReportError(_source, _current.Span, 1172, DiagnosticMessages.Format(1172));
+            }
+
+            seenExtendsClause = true;
             NextToken();
             int? trailingCommaStart = null;
             if (HasHeritageClauseElement())
             {
                 while (true)
                 {
-                    extendsTypes.Add(ParseType());
+                    var heritageType = ParseTypeCore(allowConditional: false);
+                    if (!duplicateClause)
+                    {
+                        extendsTypes.Add(heritageType);
+                    }
+
                     trailingCommaStart = null;
                     if (At(SyntaxKind.CommaToken))
                     {
@@ -1234,16 +1430,27 @@ public sealed class Parser
     private TypeAliasDeclarationSyntax ParseTypeAliasDeclaration(int start, SyntaxModifiers modifiers)
     {
         Expect(SyntaxKind.TypeKeyword, 1005, "'type' expected.");
+        if (_current.PrecedingLineBreak)
+        {
+            _diagnostics.ReportError(_source, _current.Span, 1142, DiagnosticMessages.Format(1142));
+        }
+
         var name = ParseBindingIdentifier("type alias name");
-        var typeParameters = ParseTypeParameters();
+        var typeParameters = ParseTypeParameters(TypeParameterOwnerKind.VarianceOnly);
         Expect(SyntaxKind.EqualsToken, 1005, "'=' expected.");
-        TypeSyntax type = At(SyntaxKind.IntrinsicKeyword) ? new KeywordTypeSyntax(_source, ConsumeToken().Span, SyntaxKind.IntrinsicKeyword) : ParseType();
-        MatchSemicolon();
+        // Provenance: internal/parser/parser.go parseTypeAliasDeclaration and nextIsNotDot.
+        TypeSyntax type = At(SyntaxKind.IntrinsicKeyword) && PeekKind(1) != SyntaxKind.DotToken
+            ? new KeywordTypeSyntax(_source, ConsumeToken().Span, SyntaxKind.IntrinsicKeyword)
+            : ParseType();
+        ParseSemicolon();
         return new TypeAliasDeclarationSyntax(_source, SpanFrom(start), modifiers, name, typeParameters, type);
     }
 
-    private IReadOnlyList<TypeParameterSyntax> ParseTypeParameters()
+    private IReadOnlyList<TypeParameterSyntax> ParseTypeParameters(
+        TypeParameterOwnerKind ownerKind = TypeParameterOwnerKind.Other)
     {
+        var allowVariance = ownerKind is TypeParameterOwnerKind.VarianceOnly or TypeParameterOwnerKind.VarianceAndConst;
+        var allowConst = ownerKind is TypeParameterOwnerKind.VarianceAndConst or TypeParameterOwnerKind.ConstOnly;
         var result = new SyntaxListBuilder<TypeParameterSyntax>();
         if (!At(SyntaxKind.LessThanToken))
         {
@@ -1251,10 +1458,15 @@ public sealed class Parser
         }
 
         NextToken();
-        while (!At(SyntaxKind.GreaterThanToken) && !At(SyntaxKind.EndOfFileToken))
+        while (!At(SyntaxKind.GreaterThanToken) &&
+               !At(SyntaxKind.EndOfFileToken) &&
+               !AtTypeParameterListRecoveryToken())
         {
             var start = _current.Start;
             var modifiers = SyntaxModifiers.None;
+            var seenIn = false;
+            var seenOut = false;
+            var seenConst = false;
             while (true)
             {
                 var modifier = _current.Kind switch
@@ -1262,11 +1474,90 @@ public sealed class Parser
                     SyntaxKind.InKeyword => SyntaxModifiers.In,
                     SyntaxKind.OutKeyword => SyntaxModifiers.Out,
                     SyntaxKind.ConstKeyword => SyntaxModifiers.Const,
-                    _ => SyntaxModifiers.None,
+                    _ => DeclarationModifierFlag(_current.Kind),
                 };
                 if (modifier == SyntaxModifiers.None)
                 {
                     break;
+                }
+
+                var modifierSpan = _current.Span;
+                var modifierText = _source.ToString(modifierSpan);
+                if (modifier is SyntaxModifiers.In or SyntaxModifiers.Out)
+                {
+                    if (!allowVariance)
+                    {
+                        _diagnostics.ReportError(
+                            _source,
+                            modifierSpan,
+                            1274,
+                            DiagnosticMessages.Format(1274, modifierText));
+                    }
+
+                    if (modifier == SyntaxModifiers.In)
+                    {
+                        if (seenIn)
+                        {
+                            _diagnostics.ReportError(
+                                _source,
+                                modifierSpan,
+                                1030,
+                                DiagnosticMessages.Format(1030, modifierText));
+                        }
+                        else if (seenOut)
+                        {
+                            _diagnostics.ReportError(
+                                _source,
+                                modifierSpan,
+                                1029,
+                                DiagnosticMessages.Format(1029, "in", "out"));
+                        }
+
+                        seenIn = true;
+                    }
+                    else
+                    {
+                        if (seenOut)
+                        {
+                            _diagnostics.ReportError(
+                                _source,
+                                modifierSpan,
+                                1030,
+                                DiagnosticMessages.Format(1030, modifierText));
+                        }
+
+                        seenOut = true;
+                    }
+                }
+                else if (modifier == SyntaxModifiers.Const)
+                {
+                    if (!allowConst)
+                    {
+                        _diagnostics.ReportError(
+                            _source,
+                            modifierSpan,
+                            1277,
+                            DiagnosticMessages.Format(1277, modifierText));
+                    }
+
+                    if (seenConst)
+                    {
+                        _diagnostics.ReportError(
+                            _source,
+                            modifierSpan,
+                            1030,
+                            DiagnosticMessages.Format(1030, modifierText));
+                    }
+
+                    seenConst = true;
+                }
+                else
+                {
+                    _diagnostics.ReportError(
+                        _source,
+                        modifierSpan,
+                        1273,
+                        DiagnosticMessages.Format(1273, modifierText));
                 }
 
                 modifiers |= ConsumeModifier(modifier);
@@ -1288,7 +1579,9 @@ public sealed class Parser
             result.Add(new TypeParameterSyntax(_source, SpanFrom(start), modifiers, name, constraint, @default));
             if (!Take(SyntaxKind.CommaToken))
             {
-                if (At(SyntaxKind.GreaterThanToken) || At(SyntaxKind.EndOfFileToken))
+                if (At(SyntaxKind.GreaterThanToken) ||
+                    At(SyntaxKind.EndOfFileToken) ||
+                    AtTypeParameterListRecoveryToken())
                 {
                     break;
                 }
@@ -1303,6 +1596,12 @@ public sealed class Parser
 
         ExpectGreaterThan();
         return result.ToList();
+
+        bool AtTypeParameterListRecoveryToken() =>
+            At(SyntaxKind.OpenParenToken) ||
+            At(SyntaxKind.OpenBraceToken) ||
+            At(SyntaxKind.ExtendsKeyword) ||
+            At(SyntaxKind.ImplementsKeyword);
     }
 
     private FunctionDeclarationSyntax ParseFunctionDeclaration(
@@ -1352,7 +1651,7 @@ public sealed class Parser
             RecordTopLevelAwaitIdentifierIfBinding(name);
         }
 
-        var typeParameters = ParseTypeParameters();
+        var typeParameters = ParseTypeParameters(TypeParameterOwnerKind.ConstOnly);
         var parameters = ParseParameters(isGenerator, isAsync);
         TypeSyntax? returnType = null;
         if (Take(SyntaxKind.ColonToken))
@@ -1574,21 +1873,32 @@ public sealed class Parser
     {
         Expect(SyntaxKind.ClassKeyword, 1005, "'class' expected.");
         IdentifierNameSyntax? name = null;
-        if (At(SyntaxKind.OpenBraceToken) || At(SyntaxKind.ExtendsKeyword) || At(SyntaxKind.ImplementsKeyword) || At(SyntaxKind.LessThanToken))
-        {
-            if ((modifiers & SyntaxModifiers.Default) == 0)
-            {
-                name = MissingIdentifier("class name");
-            }
-        }
-        else
+        if (!At(SyntaxKind.OpenBraceToken) &&
+            !At(SyntaxKind.ExtendsKeyword) &&
+            !At(SyntaxKind.ImplementsKeyword) &&
+            !At(SyntaxKind.LessThanToken) &&
+            IsIdentifierToken(_current.Kind))
         {
             name = ParseBindingIdentifier("class name", recordReservedAwait: true);
             RecordTopLevelAwaitIdentifierIfBinding(name);
         }
 
-        var typeParameters = ParseTypeParameters();
-        var heritageClauses = ParseHeritageClauses();
+        var typeParameters = ParseTypeParameters(TypeParameterOwnerKind.VarianceAndConst);
+        var previousAwaitContext = _awaitContext;
+        IReadOnlyList<HeritageClauseSyntax> heritageClauses;
+        if ((modifiers & SyntaxModifiers.Export) != 0)
+        {
+            _awaitContext = true;
+        }
+
+        try
+        {
+            heritageClauses = ParseHeritageClauses();
+        }
+        finally
+        {
+            _awaitContext = previousAwaitContext;
+        }
         var previousClassIsAbstract = _currentClassIsAbstract;
         _currentClassIsAbstract = (modifiers & SyntaxModifiers.Abstract) != 0;
         IReadOnlyList<ClassElementSyntax> members;
@@ -1615,8 +1925,22 @@ public sealed class Parser
             name = ParseBindingIdentifier("class name", recordReservedAwait: true);
         }
 
-        var typeParameters = ParseTypeParameters();
-        var heritageClauses = ParseHeritageClauses();
+        var typeParameters = ParseTypeParameters(TypeParameterOwnerKind.VarianceAndConst);
+        var previousAwaitContext = _awaitContext;
+        IReadOnlyList<HeritageClauseSyntax> heritageClauses;
+        if ((modifiers & SyntaxModifiers.Export) != 0)
+        {
+            _awaitContext = true;
+        }
+
+        try
+        {
+            heritageClauses = ParseHeritageClauses();
+        }
+        finally
+        {
+            _awaitContext = previousAwaitContext;
+        }
         var previousClassIsAbstract = _currentClassIsAbstract;
         _currentClassIsAbstract = (modifiers & SyntaxModifiers.Abstract) != 0;
         IReadOnlyList<ClassElementSyntax> members;
@@ -1645,17 +1969,20 @@ public sealed class Parser
             var start = _current.Start;
             var token = _current.Kind;
             var keywordSpan = _current.Span;
+            var duplicateHeritageClause = false;
             if (!reportedHeritageDuplicate)
             {
                 if (token == SyntaxKind.ExtendsKeyword && seenExtendsClause)
                 {
                     _diagnostics.ReportError(_source, keywordSpan, 1172, DiagnosticMessages.Format(1172));
                     reportedHeritageDuplicate = true;
+                    duplicateHeritageClause = true;
                 }
                 else if (token == SyntaxKind.ImplementsKeyword && seenImplementsClause)
                 {
                     _diagnostics.ReportError(_source, keywordSpan, 1175, DiagnosticMessages.Format(1175));
                     reportedHeritageDuplicate = true;
+                    duplicateHeritageClause = true;
                 }
             }
 
@@ -1704,7 +2031,10 @@ public sealed class Parser
                 _diagnostics.ReportError(_source, new TextSpan(commaStart, 1), 1009, DiagnosticMessages.Format(1009));
             }
 
-            clauses.Add(new HeritageClauseSyntax(_source, SpanFrom(start), token, types.ToList()));
+            if (!duplicateHeritageClause)
+            {
+                clauses.Add(new HeritageClauseSyntax(_source, SpanFrom(start), token, types.ToList()));
+            }
         }
 
         return clauses.ToList();
@@ -1920,7 +2250,7 @@ public sealed class Parser
         if (IsConstructorDeclarationStart())
         {
             NextToken();
-            var typeParameters = ParseTypeParameters();
+            var typeParameters = ParseTypeParameters(TypeParameterOwnerKind.ConstOnly);
             var parameters = ParseParameters();
             TypeSyntax? returnType = null;
             if (Take(SyntaxKind.ColonToken))
@@ -1969,7 +2299,7 @@ public sealed class Parser
         if (isGenerator || At(SyntaxKind.OpenParenToken) || At(SyntaxKind.LessThanToken))
         {
             var isAsync = (modifiers & SyntaxModifiers.Async) != 0;
-            var typeParameters = ParseTypeParameters();
+            var typeParameters = ParseTypeParameters(TypeParameterOwnerKind.ConstOnly);
             var parameters = ParseParameters(isGenerator, isAsync);
             TypeSyntax? returnType = null;
             if (Take(SyntaxKind.ColonToken))
@@ -2410,8 +2740,14 @@ public sealed class Parser
             return PeekKind(1) is SyntaxKind.OpenParenToken or SyntaxKind.LessThanToken;
         }
 
-        return At(SyntaxKind.StringLiteral) && _current.End - _current.Start == "constructor".Length + 2 &&
-            PeekKind(1) == SyntaxKind.OpenParenToken && UnquoteSimpleString(_source.ToString(_current.Span)) == "constructor";
+        if (!At(SyntaxKind.StringLiteral) || PeekKind(1) != SyntaxKind.OpenParenToken)
+        {
+            return false;
+        }
+
+        var raw = _source.ToString(_current.Span);
+        var decoded = JsStringLiteralDecoder.DecodeQuoted(_source.Slice(_current.Span));
+        return (decoded.IsValid ? decoded.Value : UnquoteSimpleString(raw)) == "constructor";
     }
 
     private bool LooksLikeIndexSignature()
@@ -2491,6 +2827,14 @@ public sealed class Parser
         Expect(SyntaxKind.EnumKeyword, 1005, "'enum' expected.");
         var name = ParseBindingIdentifier("enum name");
         var members = new SyntaxListBuilder<EnumMemberSyntax>();
+        // Provenance: internal/parser/parser.go parseEnumDeclaration clears the
+        // enclosing Yield/Await contexts while parsing enum members.
+        var previousGenerator = _inGenerator;
+        var previousAwaitContext = _awaitContext;
+        _inGenerator = false;
+        _awaitContext = false;
+        try
+        {
         if (Take(SyntaxKind.OpenBraceToken))
         {
             while (!At(SyntaxKind.CloseBraceToken) && !At(SyntaxKind.EndOfFileToken))
@@ -2528,6 +2872,12 @@ public sealed class Parser
         {
             Expect(SyntaxKind.OpenBraceToken, 1005, "'{' expected.");
         }
+        }
+        finally
+        {
+            _inGenerator = previousGenerator;
+            _awaitContext = previousAwaitContext;
+        }
 
         return new EnumDeclarationSyntax(_source, SpanFrom(start), modifiers, name, members.ToList());
     }
@@ -2541,7 +2891,7 @@ public sealed class Parser
             var body = At(SyntaxKind.OpenBraceToken) ? ParseModuleBlock(inNamespaceBlock: false) : null;
             if (body is null)
             {
-                MatchSemicolon();
+                ParseSemicolon();
             }
 
             return new ModuleDeclarationSyntax(_source, SpanFrom(start), modifiers, SyntaxKind.GlobalKeyword, globalName, body);
@@ -2555,7 +2905,7 @@ public sealed class Parser
             var body = At(SyntaxKind.OpenBraceToken) ? ParseModuleBlock(inNamespaceBlock: false) : null;
             if (body is null)
             {
-                MatchSemicolon();
+                ParseSemicolon();
             }
 
             return new ModuleDeclarationSyntax(_source, SpanFrom(start), modifiers, keyword, literal, body);
@@ -2571,7 +2921,12 @@ public sealed class Parser
         var segmentModifiers = modifiers;
         while (true)
         {
-            var name = ParseBindingIdentifier("namespace name");
+            // Provenance: internal/parser/parser.go parseModuleOrNamespaceDeclaration.
+            // Only the outer segment is a binding identifier; dotted segments are
+            // identifier names and may be keywords.
+            var name = segments.Count == 0
+                ? ParseBindingIdentifier("namespace name")
+                : ParseIdentifierName("namespace name");
             segments.Add((segmentStart, name, segmentModifiers));
             if (!Take(SyntaxKind.DotToken))
             {
@@ -2582,16 +2937,9 @@ public sealed class Parser
             segmentModifiers = SyntaxModifiers.Export;
         }
 
-        SyntaxNode? body;
-        if (At(SyntaxKind.OpenBraceToken))
-        {
-            body = ParseModuleBlock(inNamespaceBlock: true);
-        }
-        else
-        {
-            MatchSemicolon();
-            body = null;
-        }
+        // Provenance: internal/parser/parser.go parseModuleOrNamespaceDeclaration:
+        // identifier namespace/module declarations always require a module block.
+        var body = (SyntaxNode)ParseModuleBlock(inNamespaceBlock: true);
 
         var innermost = segments[^1];
         var declaration = new ModuleDeclarationSyntax(
@@ -2613,7 +2961,13 @@ public sealed class Parser
     private ModuleBlockSyntax ParseModuleBlock(bool inNamespaceBlock)
     {
         var start = _current.Start;
-        Expect(SyntaxKind.OpenBraceToken, 1005, "'{' expected.");
+        if (!At(SyntaxKind.OpenBraceToken))
+        {
+            Expect(SyntaxKind.OpenBraceToken, 1005, "'{' expected.");
+            return new ModuleBlockSyntax(_source, new TextSpan(start, 0), []);
+        }
+
+        NextToken();
         var statements = new SyntaxListBuilder<StatementSyntax>();
         var previousModuleElementContext = _inModuleElementContext;
         var previousNamespaceBlock = _inNamespaceBlock;
@@ -2675,12 +3029,15 @@ public sealed class Parser
     private VariableDeclarationListSyntax ParseVariableDeclarationList() =>
         ParseVariableDeclarationList(out _);
 
-    private VariableDeclarationListSyntax ParseVariableDeclarationList(out bool hadTrailingComma)
+    private VariableDeclarationListSyntax ParseVariableDeclarationList(
+        out bool hadTrailingComma,
+        bool allowExclamation = true)
     {
         // Mirrors PCVariableDeclarations list termination (ASI and comma tracking)
         // from internal/parser/parser.go, plus TS1009 trailing-comma grammar validation.
         var start = _current.Start;
         var declarationKind = _current.Kind;
+        var declarationKindEnd = _current.End;
         var isAwaitUsing = false;
         if (At(SyntaxKind.AwaitKeyword))
         {
@@ -2692,6 +3049,24 @@ public sealed class Parser
         else
         {
             NextToken();
+        }
+
+        if (At(SyntaxKind.OfKeyword) &&
+            IsIdentifierToken(PeekKind(1)) &&
+            PeekKind(2) == SyntaxKind.CloseParenToken)
+        {
+            _diagnostics.ReportError(
+                _source,
+                new TextSpan(declarationKindEnd, 0),
+                1123,
+                DiagnosticMessages.Format(1123));
+            hadTrailingComma = false;
+            return new VariableDeclarationListSyntax(
+                _source,
+                TextSpan.FromBounds(start, declarationKindEnd),
+                declarationKind,
+                [],
+                isAwaitUsing);
         }
 
         var declarations = new SyntaxListBuilder<VariableDeclarationSyntax>();
@@ -2720,7 +3095,15 @@ public sealed class Parser
                 break;
             }
 
-            declarations.Add(ParseVariableDeclaration(allowExclamation: true));
+            var declarationStart = _current.Start;
+            declarations.Add(ParseVariableDeclaration(allowExclamation));
+            if (_current.Start == declarationStart &&
+                !IsVariableDeclarationListTerminator() &&
+                !At(SyntaxKind.CommaToken))
+            {
+                NextToken();
+            }
+
             trailingCommaStart = null;
             if (At(SyntaxKind.CommaToken))
             {
@@ -2782,9 +3165,25 @@ public sealed class Parser
     private VariableDeclarationSyntax ParseVariableDeclaration(bool allowExclamation)
     {
         var declarationStart = _current.Start;
-        var name = ParseBindingNameOrPattern("variable name");
+        NameSyntax name;
+        if (At(SyntaxKind.PrivateIdentifier))
+        {
+            // Provenance: pinned typescript-go internal/parser/parser.go
+            // parseVariableDeclarationWorker reports TS18029 and consumes the private token.
+            var token = ConsumeToken();
+            _diagnostics.ReportError(_source, token.Span, 18029, DiagnosticMessages.Format(18029));
+            name = new IdentifierNameSyntax(_source, token.Span, isKeyword: false);
+        }
+        else
+        {
+            name = ParseBindingNameOrPattern("variable name");
+        }
+
         RecordTopLevelAwaitBindingNames(name);
-        var hasExclamation = allowExclamation && name is IdentifierNameSyntax && Take(SyntaxKind.ExclamationToken);
+        var hasExclamation = allowExclamation &&
+            name is IdentifierNameSyntax &&
+            !_current.PrecedingLineBreak &&
+            Take(SyntaxKind.ExclamationToken);
         TypeSyntax? type = null;
         ExpressionSyntax? initializer = null;
         if (Take(SyntaxKind.ColonToken))
@@ -2885,11 +3284,7 @@ public sealed class Parser
     private ReturnStatementSyntax ParseReturnStatement()
     {
         var start = _current.Start;
-        var keyword = Expect(SyntaxKind.ReturnKeyword, 1005, "'return' expected.");
-        if (_functionBodyDepth == 0 && keyword.Span.Length > 0)
-        {
-            (_pendingReturnOutsideFunctionDiagnostics ??= []).Add(keyword.Span);
-        }
+        _ = Expect(SyntaxKind.ReturnKeyword, 1005, "'return' expected.");
 
         ExpressionSyntax? expression = null;
         if (!At(SyntaxKind.SemicolonToken) && !At(SyntaxKind.CloseBraceToken) && !At(SyntaxKind.EndOfFileToken) && !_current.PrecedingLineBreak)
@@ -2897,7 +3292,7 @@ public sealed class Parser
             expression = ParseExpression();
         }
 
-        MatchSemicolon();
+        ParseSemicolon();
         return new ReturnStatementSyntax(_source, SpanFrom(start), expression);
     }
 
@@ -2945,7 +3340,9 @@ public sealed class Parser
                 At(SyntaxKind.UsingKeyword) && IsUsingDeclarationAt(0, disallowOf: true) ||
                 At(SyntaxKind.AwaitKeyword) && IsAwaitUsingDeclarationAt(0, disallowOf: true))
             {
-                initializerDeclaration = ParseVariableDeclarationList(out initializerHadTrailingComma);
+                initializerDeclaration = ParseVariableDeclarationList(
+                    out initializerHadTrailingComma,
+                    allowExclamation: false);
             }
             else if (!At(SyntaxKind.SemicolonToken))
             {
@@ -3036,6 +3433,8 @@ public sealed class Parser
         Expect(SyntaxKind.OpenParenToken, 1005, "'(' expected.");
         var condition = ParseExpression();
         Expect(SyntaxKind.CloseParenToken, 1005, "')' expected.");
+        // Provenance: internal/parser/parser.go parseDoStatement uses
+        // parseOptional(SemicolonToken): ASI is accepted even without a line break.
         MatchSemicolon();
         return new DoStatementSyntax(_source, SpanFrom(start), statement, condition);
     }
@@ -3045,7 +3444,7 @@ public sealed class Parser
         var start = _current.Start;
         NextToken();
         var expression = ParseExpression();
-        MatchSemicolon();
+        ParseSemicolon();
         return new ThrowStatementSyntax(_source, SpanFrom(start), expression);
     }
 
@@ -3128,11 +3527,10 @@ public sealed class Parser
             else
             {
                 _diagnostics.ReportError(_source, new TextSpan(_current.Start, 0), 1130, DiagnosticMessages.Format(1130));
-                while (!At(SyntaxKind.CaseKeyword) && !At(SyntaxKind.DefaultKeyword) &&
-                       !At(SyntaxKind.CloseBraceToken) && !At(SyntaxKind.EndOfFileToken))
-                {
-                    NextToken();
-                }
+                // Provenance: internal/parser/parser.go parseCaseBlock / PCSwitchClauses.
+                // Abort the clause list without consuming so the enclosing statement list
+                // can resume on the unexpected token and report any unmatched brace.
+                return new CaseBlockSyntax(_source, SpanFrom(start), clauses.ToList());
             }
 
             if (_current.Start == before && !At(SyntaxKind.CloseBraceToken) && !At(SyntaxKind.EndOfFileToken))
@@ -3176,6 +3574,17 @@ public sealed class Parser
             while (!At(SyntaxKind.CaseKeyword) && !At(SyntaxKind.DefaultKeyword) &&
                    !At(SyntaxKind.CloseBraceToken) && !At(SyntaxKind.EndOfFileToken))
             {
+                if (!IsStartOfStatement())
+                {
+                    _diagnostics.ReportError(
+                        _source,
+                        _current.Span,
+                        1129,
+                        DiagnosticMessages.Format(1129));
+                    NextToken();
+                    continue;
+                }
+
                 var before = _current.Start;
                 statements.Add(ParseStatement());
                 if (_current.Start == before && !At(SyntaxKind.CaseKeyword) && !At(SyntaxKind.DefaultKeyword) &&
@@ -3263,7 +3672,7 @@ public sealed class Parser
     {
         var start = _current.Start;
         NextToken();
-        MatchSemicolon();
+        ParseSemicolon();
         return new DebuggerStatementSyntax(_source, SpanFrom(start));
     }
 
@@ -3336,9 +3745,141 @@ public sealed class Parser
                 ReportErrorForInvalidDeclarationName(2457, 1439, SyntaxKind.EqualsToken);
                 return;
             default:
-                _diagnostics.ReportError(_source, span, 1434, DiagnosticMessages.Format(1434));
+                var suggestion = GetMissingSemicolonSpellingSuggestion(value);
+                if (suggestion.Length != 0)
+                {
+                    _diagnostics.ReportError(
+                        _source,
+                        span,
+                        1435,
+                        DiagnosticMessages.Format(1435, suggestion));
+                }
+                else
+                {
+                    _diagnostics.ReportError(_source, span, 1434, DiagnosticMessages.Format(1434));
+                }
+
                 return;
         }
+    }
+
+    private static string GetMissingSemicolonSpellingSuggestion(string text)
+    {
+        if (text.Length == 0)
+        {
+            return string.Empty;
+        }
+
+        var maximumLengthDifference = Math.Max(2, (int)(text.Length * 0.34));
+        var bestDistance = Math.Floor(text.Length * 0.4) + 0.9;
+        string? best = null;
+        for (var kindValue = (int)SyntaxFacts.FirstKeyword;
+             kindValue <= (int)SyntaxFacts.LastKeyword;
+             kindValue++)
+        {
+            var kind = (SyntaxKind)kindValue;
+            var candidate = kind.GetText();
+            if (candidate.Length <= 2 || candidate == text)
+            {
+                continue;
+            }
+
+            if (Math.Abs(candidate.Length - text.Length) > maximumLengthDifference)
+            {
+                continue;
+            }
+
+            var distance = GetLevenshteinDistance(text, candidate, bestDistance);
+            if (distance < 0)
+            {
+                continue;
+            }
+            if (distance < bestDistance ||
+                distance == bestDistance &&
+                (best is null || string.CompareOrdinal(candidate, best) < 0))
+            {
+                bestDistance = distance;
+                best = candidate;
+            }
+        }
+
+        if (best is not null)
+        {
+            return best;
+        }
+
+        for (var kindValue = (int)SyntaxFacts.FirstKeyword;
+             kindValue <= (int)SyntaxFacts.LastKeyword;
+             kindValue++)
+        {
+            var kind = (SyntaxKind)kindValue;
+            var keyword = kind.GetText();
+            if (text.Length > keyword.Length + 2 &&
+                text.StartsWith(keyword, StringComparison.Ordinal))
+            {
+                return keyword + " " + text[keyword.Length..];
+            }
+        }
+
+        return string.Empty;
+    }
+
+    // Provenance: pinned typescript-go internal/core/core.go levenshteinWithMax. Matching
+    // characters advance without cost, case-only substitutions cost 0.1, and other
+    // substitutions cost 2, with unit insertion/deletion cost.
+    private static double GetLevenshteinDistance(string left, string right, double maxValue)
+    {
+        var previous = new double[right.Length + 1];
+        var current = new double[right.Length + 1];
+        var big = maxValue + 0.01;
+        for (var j = 0; j <= right.Length; j++)
+        {
+            previous[j] = j;
+        }
+
+        for (var i = 1; i <= left.Length; i++)
+        {
+            current[0] = i;
+            var minJ = Math.Max((int)Math.Ceiling(i - maxValue), 1);
+            var maxJ = Math.Min((int)Math.Floor(maxValue + i), right.Length);
+            var columnMinimum = (double)i;
+            for (var j = 1; j < minJ; j++)
+            {
+                current[j] = big;
+            }
+
+            for (var j = minJ; j <= maxJ; j++)
+            {
+                var leftCharacter = left[i - 1];
+                var rightCharacter = right[j - 1];
+                var substitutionDistance = char.ToLowerInvariant(leftCharacter) ==
+                    char.ToLowerInvariant(rightCharacter)
+                    ? previous[j - 1] + 0.1
+                    : previous[j - 1] + 2;
+                var distance = leftCharacter == rightCharacter
+                    ? previous[j - 1]
+                    : Math.Min(
+                        previous[j] + 1,
+                        Math.Min(current[j - 1] + 1, substitutionDistance));
+                current[j] = distance;
+                columnMinimum = Math.Min(columnMinimum, distance);
+            }
+
+            for (var j = maxJ + 1; j <= right.Length; j++)
+            {
+                current[j] = big;
+            }
+
+            if (columnMinimum > maxValue)
+            {
+                return -1;
+            }
+
+            (previous, current) = (current, previous);
+        }
+
+        var result = previous[right.Length];
+        return result > maxValue ? -1 : result;
     }
 
     private void ReportErrorForInvalidDeclarationName(
@@ -3370,33 +3911,50 @@ public sealed class Parser
     private StatementSyntax ParseImportDeclarationOrEquals(int start, SyntaxModifiers modifiers)
     {
         Expect(SyntaxKind.ImportKeyword, 1005, "'import' expected.");
+        var diagnosticsBefore = _diagnostics.ReportCount;
         var clauseStart = _current.Start;
         var isTypeOnly = false;
         var isDeferred = false;
-        var typeIsBinding = At(SyntaxKind.TypeKeyword) && PeekKind(1) is SyntaxKind.FromKeyword or SyntaxKind.CommaToken or SyntaxKind.EqualsToken;
-        if (At(SyntaxKind.TypeKeyword) && !typeIsBinding)
+        // Provenance: internal/parser/parser.go
+        // parseImportDeclarationOrImportEqualsDeclaration phase-modifier disambiguation.
+        IdentifierNameSyntax? importBinding = IsIdentifier(_current.Kind)
+            ? ParseBindingIdentifier("import name")
+            : null;
+        if (importBinding is { Value: "type" } &&
+            (_current.Kind != SyntaxKind.FromKeyword ||
+             IsIdentifier(_current.Kind) && PeekKind(1) is SyntaxKind.FromKeyword or SyntaxKind.EqualsToken) &&
+            (IsIdentifier(_current.Kind) ||
+             _current.Kind is SyntaxKind.AsteriskToken or SyntaxKind.OpenBraceToken))
         {
-            NextToken();
             isTypeOnly = true;
+            importBinding = IsIdentifier(_current.Kind)
+                ? ParseBindingIdentifier("import name")
+                : null;
         }
-        else if (At(SyntaxKind.DeferKeyword))
+        else if (importBinding is { Value: "defer" })
         {
-            // Provenance: pinned typescript-go internal/parser/parser.go
-            // parseImportDeclarationOrImportEqualsDeclaration treats contextual `defer` as
-            // an import phase modifier unless it is a default import or import-equals name.
-            var nextKind = PeekKind(1);
-            var shouldParseAsDeferModifier = nextKind == SyntaxKind.FromKeyword
-                ? PeekKind(2) != SyntaxKind.StringLiteral
-                : nextKind is not (SyntaxKind.CommaToken or SyntaxKind.EqualsToken);
+            var shouldParseAsDeferModifier = _current.Kind == SyntaxKind.FromKeyword
+                ? PeekKind(1) != SyntaxKind.StringLiteral
+                : _current.Kind is not (SyntaxKind.CommaToken or SyntaxKind.EqualsToken);
             if (shouldParseAsDeferModifier)
             {
-                NextToken();
                 isDeferred = true;
+                importBinding = IsIdentifier(_current.Kind)
+                    ? ParseBindingIdentifier("import name")
+                    : null;
             }
         }
 
+        if (importBinding is not null &&
+            _current.Kind is not (SyntaxKind.CommaToken or SyntaxKind.FromKeyword) &&
+            !isDeferred)
+        {
+            RecordTopLevelAwaitIdentifierIfBinding(importBinding);
+            return ParseImportEqualsDeclaration(start, modifiers, isTypeOnly, importBinding);
+        }
+
         var namedImports = new SyntaxListBuilder<ImportSpecifierSyntax>();
-        IdentifierNameSyntax? defaultImport = null;
+        IdentifierNameSyntax? defaultImport = importBinding;
         IdentifierNameSyntax? namespaceImport = null;
         var hasNamedImportsClause = false;
 
@@ -3404,19 +3962,22 @@ public sealed class Parser
         {
             var sideEffectSpecifier = ParseCurrentStringLiteralText();
             var sideEffectAttributes = TryParseImportAttributes();
-            MatchSemicolon();
-            return new ImportDeclarationSyntax(_source, SpanFrom(start), isTypeOnly, namedImports.ToList(), null, null, sideEffectSpecifier, sideEffectAttributes);
+            ParseSemicolon();
+            return new ImportDeclarationSyntax(
+                _source,
+                SpanFrom(start),
+                isTypeOnly,
+                namedImports.ToList(),
+                null,
+                null,
+                sideEffectSpecifier,
+                sideEffectAttributes,
+                hasParseError: _diagnostics.ReportCount > diagnosticsBefore);
         }
 
-        if (IsIdentifierToken(_current.Kind) || At(SyntaxKind.TypeKeyword) && typeIsBinding)
+        if (defaultImport is not null)
         {
-            defaultImport = ParseBindingIdentifier("default import name");
             RecordTopLevelAwaitIdentifierIfBinding(defaultImport);
-            if (At(SyntaxKind.EqualsToken))
-            {
-                return ParseImportEqualsDeclaration(start, modifiers, isTypeOnly, defaultImport);
-            }
-
             Take(SyntaxKind.CommaToken);
         }
 
@@ -3455,7 +4016,7 @@ public sealed class Parser
         Expect(SyntaxKind.FromKeyword, 1005, "'from' expected.");
         var moduleSpecifier = ParseCurrentStringLiteralText("Module specifier expected.");
         var importAttributes = TryParseImportAttributes();
-        MatchSemicolon();
+        ParseSemicolon();
         return new ImportDeclarationSyntax(
             _source,
             SpanFrom(start),
@@ -3467,7 +4028,8 @@ public sealed class Parser
             importAttributes,
             isDeferred,
             importClauseSpan,
-            hasNamedImportsClause);
+            hasNamedImportsClause,
+            _diagnostics.ReportCount > diagnosticsBefore);
     }
 
     private ImportEqualsDeclarationSyntax ParseImportEqualsDeclaration(int start, SyntaxModifiers modifiers, bool isTypeOnly, IdentifierNameSyntax name)
@@ -3488,7 +4050,7 @@ public sealed class Parser
             moduleReference = ParseEntityName("module reference");
         }
 
-        MatchSemicolon();
+        ParseSemicolon();
         return new ImportEqualsDeclarationSyntax(_source, SpanFrom(start), modifiers, isTypeOnly, name, moduleReference);
     }
 
@@ -3497,17 +4059,20 @@ public sealed class Parser
         Expect(SyntaxKind.AsKeyword, 1005, "'as' expected.");
         Expect(SyntaxKind.NamespaceKeyword, 1005, "'namespace' expected.");
         var name = ParseBindingIdentifier("namespace name");
-        MatchSemicolon();
+        ParseSemicolon();
         return new NamespaceExportDeclarationSyntax(_source, SpanFrom(start), modifiers, name);
     }
 
     private ExportDeclarationSyntax ParseExportDeclaration(int start, SyntaxModifiers modifiers)
     {
         _ = modifiers;
+        var diagnosticsBefore = _diagnostics.ReportCount;
         var isTypeOnly = Take(SyntaxKind.TypeKeyword);
         var namedExports = new SyntaxListBuilder<ExportSpecifierSyntax>();
         NameSyntax? namespaceExport = null;
-        if (Take(SyntaxKind.AsteriskToken))
+        var isNamespaceReexport = Take(SyntaxKind.AsteriskToken);
+        var hasNamedExportsClause = !isNamespaceReexport;
+        if (isNamespaceReexport)
         {
             if (Take(SyntaxKind.AsKeyword))
             {
@@ -3537,22 +4102,43 @@ public sealed class Parser
         }
 
         string? moduleSpecifier = null;
-        if (Take(SyntaxKind.FromKeyword))
+        if (isNamespaceReexport)
         {
-            moduleSpecifier = ParseCurrentStringLiteralText("Module specifier expected.");
+            var hasFrom = Take(SyntaxKind.FromKeyword);
+            if (!hasFrom)
+            {
+                _diagnostics.ReportError(_source, _current.Span, 1005, "'from' expected.");
+            }
+
+            if (hasFrom || At(SyntaxKind.StringLiteral))
+            {
+                moduleSpecifier = ParseCurrentStringLiteralText("Module specifier expected.");
+            }
         }
-        else if (namespaceExport is not null && At(SyntaxKind.StringLiteral))
+        else if (At(SyntaxKind.FromKeyword) ||
+                 At(SyntaxKind.StringLiteral) && !_current.PrecedingLineBreak)
         {
-            moduleSpecifier = ParseCurrentStringLiteralText();
+            Expect(SyntaxKind.FromKeyword, 1005, "'from' expected.");
+            moduleSpecifier = ParseCurrentStringLiteralText("Module specifier expected.");
         }
 
         var importAttributes = moduleSpecifier is null ? null : TryParseImportAttributes();
-        MatchSemicolon();
-        return new ExportDeclarationSyntax(_source, SpanFrom(start), isTypeOnly, namedExports.ToList(), moduleSpecifier, namespaceExport, importAttributes);
+        ParseSemicolon();
+        return new ExportDeclarationSyntax(
+            _source,
+            SpanFrom(start),
+            isTypeOnly,
+            namedExports.ToList(),
+            moduleSpecifier,
+            namespaceExport,
+            importAttributes,
+            _diagnostics.ReportCount > diagnosticsBefore,
+            hasNamedExportsClause);
     }
 
     private (bool IsTypeOnly, NameSyntax PropertyName, NameSyntax Name) ParseImportOrExportSpecifier(bool isImport)
     {
+        var firstTokenWasReserved = _current.Kind.IsReservedWord();
         var firstWasTypeKeyword = At(SyntaxKind.TypeKeyword);
         var first = ParseModuleExportName(isImport ? "imported name" : "export name");
         var isTypeOnly = false;
@@ -3620,6 +4206,14 @@ public sealed class Parser
             _diagnostics.ReportError(_source, name.Span, 1003, "Identifier expected.");
             name = new IdentifierNameSyntax(_source, name.Span);
         }
+        else if (isImport &&
+                 firstTokenWasReserved &&
+                 propertyName is null &&
+                 name is IdentifierNameSyntax &&
+                 name.Span == first.Span)
+        {
+            _diagnostics.ReportError(_source, name.Span, 1003, "Identifier expected.");
+        }
 
         if (isImport && name is IdentifierNameSyntax importedLocalName)
         {
@@ -3656,7 +4250,8 @@ public sealed class Parser
             return new IdentifierNameSyntax(_source, token.Span, token.Kind != SyntaxKind.Identifier);
         }
 
-        return MissingIdentifier(expected);
+        _ = expected;
+        return MissingIdentifier("Identifier");
     }
 
     private bool CanParseModuleExportName() => At(SyntaxKind.StringLiteral) || _current.Kind == SyntaxKind.Identifier || _current.Kind.IsKeyword();
@@ -3702,14 +4297,39 @@ public sealed class Parser
             return _source.ToString(ConsumeToken().Span);
         }
 
-        var expectedMessage = expected ?? "Module specifier expected.";
-        Expect(SyntaxKind.StringLiteral, 1005, expectedMessage);
+        _ = expected;
+        // Provenance: pinned typescript-go internal/parser/parser.go parseModuleSpecifier
+        // parses an expression, so a missing specifier produces `Expression expected`.
+        _diagnostics.ReportError(
+            _source,
+            _current.Span,
+            1109,
+            DiagnosticMessages.Format(1109));
         return string.Empty;
     }
 
     private TypeSyntax ParseType() => ParseTypeCore(allowConditional: true);
 
     private TypeSyntax ParseTypeCore(bool allowConditional)
+    {
+        // Provenance: internal/parser/parser.go parseType clears NodeFlagsTypeExcludesFlags
+        // (YieldContext | AwaitContext) for the entire type grammar and restores them after.
+        var previousAwaitContext = _awaitContext;
+        var previousGenerator = _inGenerator;
+        _awaitContext = false;
+        _inGenerator = false;
+        try
+        {
+            return ParseTypeCoreWorker(allowConditional);
+        }
+        finally
+        {
+            _awaitContext = previousAwaitContext;
+            _inGenerator = previousGenerator;
+        }
+    }
+
+    private TypeSyntax ParseTypeCoreWorker(bool allowConditional)
     {
         RuntimeHelpers.EnsureSufficientExecutionStack();
         var start = _current.Start;
@@ -3927,17 +4547,25 @@ public sealed class Parser
 
     private FunctionTypeSyntax ParseFunctionOrConstructorType(int start, bool isConstructor)
     {
+        var isAbstract = false;
         if (isConstructor)
         {
-            Take(SyntaxKind.AbstractKeyword);
+            isAbstract = Take(SyntaxKind.AbstractKeyword);
             Expect(SyntaxKind.NewKeyword, 1005, "'new' expected.");
         }
 
-        var typeParameters = ParseTypeParameters();
+        var typeParameters = ParseTypeParameters(TypeParameterOwnerKind.ConstOnly);
         var parameters = ParseParameters();
         Expect(SyntaxKind.EqualsGreaterThanToken, 1005, "'=>' expected.");
         var returnType = ParseReturnType();
-        return new FunctionTypeSyntax(_source, SpanFrom(start), typeParameters, parameters, returnType, isConstructor);
+        return new FunctionTypeSyntax(
+            _source,
+            SpanFrom(start),
+            typeParameters,
+            parameters,
+            returnType,
+            isConstructor,
+            isAbstract);
     }
 
     private TypeSyntax ParseTypeOperator()
@@ -4014,12 +4642,29 @@ public sealed class Parser
         }
 
         if (_current.Kind is SyntaxKind.AnyKeyword or SyntaxKind.UnknownKeyword or SyntaxKind.NumberKeyword or SyntaxKind.StringKeyword or
-            SyntaxKind.BooleanKeyword or SyntaxKind.VoidKeyword or SyntaxKind.UndefinedKeyword or SyntaxKind.NullKeyword or SyntaxKind.NeverKeyword or
-            SyntaxKind.ObjectKeyword or SyntaxKind.BigIntKeyword or SyntaxKind.SymbolKeyword or SyntaxKind.IntrinsicKeyword)
+            SyntaxKind.BooleanKeyword or SyntaxKind.UndefinedKeyword or SyntaxKind.NeverKeyword or
+            SyntaxKind.ObjectKeyword or SyntaxKind.BigIntKeyword or SyntaxKind.SymbolKeyword)
         {
+            if (PeekKind(1) == SyntaxKind.DotToken)
+            {
+                // Provenance: internal/parser/parser.go parseNonArrayType rewinds a
+                // primitive keyword followed by '.' and parses a dotted type reference.
+                var dottedName = ParseEntityName("type name");
+                var dottedArguments = !_current.PrecedingLineBreak && At(SyntaxKind.LessThanToken)
+                    ? ParseTypeArguments()
+                    : [];
+                return new TypeReferenceSyntax(_source, SpanFrom(start), dottedName, dottedArguments);
+            }
+
             var keyword = _current.Kind;
             var token = ConsumeToken();
             return new KeywordTypeSyntax(_source, token.Span, keyword);
+        }
+
+        if (_current.Kind is SyntaxKind.VoidKeyword or SyntaxKind.NullKeyword)
+        {
+            var token = ConsumeToken();
+            return new KeywordTypeSyntax(_source, token.Span, token.Kind);
         }
 
         if (At(SyntaxKind.MinusToken) && PeekKind(1) is SyntaxKind.NumericLiteral or SyntaxKind.BigIntLiteral)
@@ -4056,7 +4701,7 @@ public sealed class Parser
             }
 
             NextToken();
-            var name = ParseEntityName("entity name");
+            var name = ParseEntityName("entity name", allowPrivateName: true);
             var queryTypeArguments = !_current.PrecedingLineBreak && At(SyntaxKind.LessThanToken) ? ParseTypeArguments() : [];
             return new TypeQuerySyntax(_source, SpanFrom(start), name, queryTypeArguments);
         }
@@ -4075,10 +4720,10 @@ public sealed class Parser
                 var elementStart = _current.Start;
                 var rest = Take(SyntaxKind.DotDotDotToken);
                 TypeSyntax element;
-                if (IsIdentifierToken(_current.Kind) &&
+                if ((IsIdentifierToken(_current.Kind) || _current.Kind.IsKeyword()) &&
                     (PeekKind(1) == SyntaxKind.ColonToken || PeekKind(1) == SyntaxKind.QuestionToken && PeekKind(2) == SyntaxKind.ColonToken))
                 {
-                    var tupleName = ParseBindingIdentifier("tuple member name");
+                    var tupleName = ParseIdentifierName("tuple member name");
                     var optional = Take(SyntaxKind.QuestionToken);
                     Expect(SyntaxKind.ColonToken, 1005, "':' expected.");
                     var tupleType = ParseType();
@@ -4135,7 +4780,7 @@ public sealed class Parser
             return new TypeReferenceSyntax(_source, SpanFrom(start), name, typeArguments);
         }
 
-        var missing = AddMissingToken(SyntaxKind.Identifier, "Type expected.");
+        var missing = AddMissingToken(SyntaxKind.Identifier, "Type expected.", 1110);
         return new KeywordTypeSyntax(_source, missing.Span, SyntaxKind.AnyKeyword);
     }
 
@@ -4149,20 +4794,21 @@ public sealed class Parser
 
         while (!At(SyntaxKind.GreaterThanToken) && !At(SyntaxKind.GreaterThanGreaterThanToken) && !At(SyntaxKind.EndOfFileToken))
         {
-            var before = _current.Start;
+            if (At(SyntaxKind.SemicolonToken) ||
+                At(SyntaxKind.CloseParenToken) ||
+                At(SyntaxKind.CloseBraceToken) ||
+                At(SyntaxKind.CloseBracketToken))
+            {
+                break;
+            }
+
             result.Add(ParseType());
+            // Provenance: pinned typescript-go internal/parser/parser.go
+            // isListTerminator(PCTypeArguments) treats every non-comma token as a list
+            // terminator; parseBracketedList then reports a single `>` expected error.
             if (!Take(SyntaxKind.CommaToken))
             {
-                if (At(SyntaxKind.GreaterThanToken) || At(SyntaxKind.GreaterThanGreaterThanToken) || At(SyntaxKind.EndOfFileToken))
-                {
-                    break;
-                }
-
-                _diagnostics.ReportError(_source, new TextSpan(_current.Start, 0), 1005, "',' expected.");
-                if (_current.Start == before)
-                {
-                    NextToken();
-                }
+                break;
             }
         }
 
@@ -4170,13 +4816,16 @@ public sealed class Parser
         return result.ToList();
     }
 
-    private NameSyntax ParseEntityName(string expected)
+    private NameSyntax ParseEntityName(string expected, bool allowPrivateName = false)
     {
+        _ = expected;
         var start = _current.Start;
-        NameSyntax left = ParseIdentifierName(expected);
+        NameSyntax left = ParseIdentifierName("Identifier");
         while (Take(SyntaxKind.DotToken))
         {
-            var right = ParseIdentifierName("entity name");
+            var right = allowPrivateName && At(SyntaxKind.PrivateIdentifier)
+                ? ParsePrivateIdentifierName()
+                : ParseIdentifierName("Identifier");
             left = new QualifiedNameSyntax(_source, SpanFrom(start), left, right);
         }
 
@@ -4186,18 +4835,28 @@ public sealed class Parser
     private TypeSyntax ParseReturnType()
     {
         var start = _current.Start;
-        if (Take(SyntaxKind.AssertsKeyword))
+        if (At(SyntaxKind.AssertsKeyword))
         {
-            var parameterName = At(SyntaxKind.ThisKeyword)
-                ? new IdentifierNameSyntax(_source, ConsumeToken().Span, isKeyword: true)
-                : ParseBindingIdentifier("type predicate parameter");
-            TypeSyntax? assertedType = null;
-            if (Take(SyntaxKind.IsKeyword))
+            // Provenance: pinned typescript-go internal/parser/parser.go parseType and
+            // nextTokenIsIdentifierOrKeywordOnSameLine. A contextual `asserts` return type
+            // is an assertion predicate only when followed by an identifier/keyword on the
+            // same line; otherwise it is an ordinary type reference (and may be an alias).
+            var following = PeekToken(1);
+            if (!following.PrecedingLineBreak &&
+                (following.Kind == SyntaxKind.Identifier || following.Kind.IsKeyword()))
             {
-                assertedType = ParseType();
-            }
+                NextToken();
+                var parameterName = At(SyntaxKind.ThisKeyword)
+                    ? new IdentifierNameSyntax(_source, ConsumeToken().Span, isKeyword: true)
+                    : ParseBindingIdentifier("type predicate parameter");
+                TypeSyntax? assertedType = null;
+                if (Take(SyntaxKind.IsKeyword))
+                {
+                    assertedType = ParseType();
+                }
 
-            return new TypePredicateSyntax(_source, SpanFrom(start), true, parameterName, assertedType);
+                return new TypePredicateSyntax(_source, SpanFrom(start), true, parameterName, assertedType);
+            }
         }
 
         if ((At(SyntaxKind.ThisKeyword) || IsIdentifierToken(_current.Kind)) && PeekKind(1) == SyntaxKind.IsKeyword)
@@ -4296,13 +4955,16 @@ public sealed class Parser
     private MappedTypeSyntax ParseMappedType(int start)
     {
         var modifiers = SyntaxModifiers.None;
+        SyntaxKind? readonlyModifierToken = null;
         if (At(SyntaxKind.ReadonlyKeyword))
         {
             modifiers |= SyntaxModifiers.Readonly;
+            readonlyModifierToken = _current.Kind;
             NextToken();
         }
         else if (At(SyntaxKind.PlusToken) || At(SyntaxKind.MinusToken))
         {
+            readonlyModifierToken = _current.Kind;
             NextToken();
             Expect(SyntaxKind.ReadonlyKeyword, 1005, "'readonly' expected.");
             modifiers |= SyntaxModifiers.Readonly;
@@ -4320,14 +4982,17 @@ public sealed class Parser
 
         Expect(SyntaxKind.CloseBracketToken, 1005, "']' expected.");
         SyntaxKind? questionToken = null;
+        SyntaxKind? questionModifierToken = null;
         if (At(SyntaxKind.PlusToken) || At(SyntaxKind.MinusToken))
         {
+            questionModifierToken = _current.Kind;
             NextToken();
         }
 
         if (At(SyntaxKind.QuestionToken))
         {
             questionToken = _current.Kind;
+            questionModifierToken ??= _current.Kind;
             NextToken();
         }
 
@@ -4339,7 +5004,17 @@ public sealed class Parser
 
         MatchSemicolonOrComma();
         Expect(SyntaxKind.CloseBraceToken, 1005, "'}' expected.");
-        return new MappedTypeSyntax(_source, SpanFrom(start), modifiers, parameterName, constraint, nameType, questionToken, valueType);
+        return new MappedTypeSyntax(
+            _source,
+            SpanFrom(start),
+            modifiers,
+            parameterName,
+            constraint,
+            nameType,
+            questionToken,
+            valueType,
+            readonlyModifierToken,
+            questionModifierToken);
     }
 
     private IReadOnlyList<TypeElementSyntax> ParseTypeMembers(SyntaxKind openToken, SyntaxKind closeToken)
@@ -4410,7 +5085,7 @@ public sealed class Parser
             if (!startsWithIdentifier && At(SyntaxKind.NewKeyword) && PeekKind(1) is SyntaxKind.OpenParenToken or SyntaxKind.LessThanToken)
             {
                 NextToken();
-                var typeParameters = ParseTypeParameters();
+                var typeParameters = ParseTypeParameters(TypeParameterOwnerKind.ConstOnly);
                 var parameters = ParseParameters();
                 TypeSyntax? returnType = null;
                 if (Take(SyntaxKind.ColonToken))
@@ -4449,7 +5124,7 @@ public sealed class Parser
                     break;
                 }
 
-                var typeParameters = ParseTypeParameters();
+                var typeParameters = ParseTypeParameters(TypeParameterOwnerKind.ConstOnly);
                 var parameters = ParseParameters();
                 TypeSyntax? returnType = null;
                 if (Take(SyntaxKind.ColonToken))
@@ -4500,7 +5175,7 @@ public sealed class Parser
             var optional = Take(SyntaxKind.QuestionToken);
             if (isGenerator || At(SyntaxKind.OpenParenToken) || At(SyntaxKind.LessThanToken))
             {
-                var typeParameters = ParseTypeParameters();
+                var typeParameters = ParseTypeParameters(TypeParameterOwnerKind.ConstOnly);
                 var parameters = ParseParameters();
                 TypeSyntax? returnType = null;
                 if (Take(SyntaxKind.ColonToken))
@@ -4527,6 +5202,12 @@ public sealed class Parser
                 type = ParseType();
             }
 
+            ExpressionSyntax? initializer = null;
+            if (Take(SyntaxKind.EqualsToken))
+            {
+                initializer = ParseAssignmentExpression();
+            }
+
             ConsumeTypeMemberTerminator(closeToken);
             ValidateMemberModifiers(
                 SyntaxKind.PropertySignature,
@@ -4535,7 +5216,7 @@ public sealed class Parser
                 ModifierParentKind.TypeMember,
                 IsPrivateIdentifierName(name),
                 isAbstractClass: false);
-            members.Add(WithDecorators(new PropertySignatureSyntax(_source, SpanFrom(start), modifiers, name, optional, type), decorators));
+            members.Add(WithDecorators(new PropertySignatureSyntax(_source, SpanFrom(start), modifiers, name, optional, type, initializer), decorators));
             EnsureTypeMemberProgress(start);
         }
 
@@ -4696,6 +5377,20 @@ public sealed class Parser
         return expression;
     }
 
+    private ExpressionSyntax ParseExpressionAllowIn()
+    {
+        var previousDisallowIn = _disallowIn;
+        _disallowIn = false;
+        try
+        {
+            return ParseExpression();
+        }
+        finally
+        {
+            _disallowIn = previousDisallowIn;
+        }
+    }
+
     private ExpressionSyntax ParseAssignmentExpression()
     {
         RuntimeHelpers.EnsureSufficientExecutionStack();
@@ -4727,6 +5422,12 @@ public sealed class Parser
         var start = _current.Start;
         if (IsIdentifier(_current.Kind) && PeekKind(1) == SyntaxKind.EqualsGreaterThanToken)
         {
+            var singleArrow = PeekToken(1);
+            if (singleArrow.PrecedingLineBreak)
+            {
+                _diagnostics.ReportError(_source, singleArrow.Span, 1200, DiagnosticMessages.Format(1200));
+            }
+
             var parameter = new ParameterSyntax(_source, _current.Span, SyntaxModifiers.None, false, ParseBindingIdentifier("parameter", recordReservedAwait: true), false, null, null);
             NextToken();
             return ParseArrowBody(start, SyntaxModifiers.None, [parameter]);
@@ -4736,6 +5437,12 @@ public sealed class Parser
         {
             if (IsIdentifier(PeekKind(1)) && PeekKind(2) == SyntaxKind.EqualsGreaterThanToken)
             {
+                var asyncArrow = PeekToken(2);
+                if (asyncArrow.PrecedingLineBreak)
+                {
+                    _diagnostics.ReportError(_source, asyncArrow.Span, 1200, DiagnosticMessages.Format(1200));
+                }
+
                 NextToken();
                 var parameter = new ParameterSyntax(_source, _current.Span, SyntaxModifiers.None, false, ParseBindingIdentifier("parameter", recordReservedAwait: true), false, null, null);
                 NextToken();
@@ -4766,7 +5473,7 @@ public sealed class Parser
                         asyncReturnType = ParseReturnType();
                     }
 
-                    Expect(SyntaxKind.EqualsGreaterThanToken, 1005, "'=>' expected.");
+                    ExpectArrowToken();
                     return ParseArrowBody(start, SyntaxModifiers.Async, asyncParameters, asyncReturnType);
                 }
             }
@@ -4788,7 +5495,7 @@ public sealed class Parser
                 if (looksLikeGenericArrow)
                 {
                     NextToken();
-                    var asyncTypeParameters = ParseTypeParameters();
+                    var asyncTypeParameters = ParseTypeParameters(TypeParameterOwnerKind.ConstOnly);
                     var asyncParameters = ParseParameters(isGenerator: false, isAsync: true);
                     TypeSyntax? asyncReturnType = null;
                     if (Take(SyntaxKind.ColonToken))
@@ -4796,7 +5503,7 @@ public sealed class Parser
                         asyncReturnType = ParseReturnType();
                     }
 
-                    Expect(SyntaxKind.EqualsGreaterThanToken, 1005, "'=>' expected.");
+                    ExpectArrowToken();
                     return ParseArrowBody(start, SyntaxModifiers.Async, asyncParameters, asyncReturnType, asyncTypeParameters);
                 }
             }
@@ -4804,7 +5511,7 @@ public sealed class Parser
 
         if (At(SyntaxKind.LessThanToken) && LooksLikeGenericArrowFunction())
         {
-            var typeParameters = ParseTypeParameters();
+            var typeParameters = ParseTypeParameters(TypeParameterOwnerKind.ConstOnly);
             var genericParameters = ParseParameters();
             TypeSyntax? genericReturnType = null;
             if (Take(SyntaxKind.ColonToken))
@@ -4812,7 +5519,7 @@ public sealed class Parser
                 genericReturnType = ParseReturnType();
             }
 
-            Expect(SyntaxKind.EqualsGreaterThanToken, 1005, "'=>' expected.");
+            ExpectArrowToken();
             return ParseArrowBody(start, SyntaxModifiers.None, genericParameters, genericReturnType, typeParameters);
         }
 
@@ -4833,8 +5540,18 @@ public sealed class Parser
             returnType = ParseReturnType();
         }
 
-        Expect(SyntaxKind.EqualsGreaterThanToken, 1005, "'=>' expected.");
+        ExpectArrowToken();
         return ParseArrowBody(start, SyntaxModifiers.None, parameters, returnType);
+    }
+
+    private void ExpectArrowToken()
+    {
+        if (At(SyntaxKind.EqualsGreaterThanToken) && _current.PrecedingLineBreak)
+        {
+            _diagnostics.ReportError(_source, _current.Span, 1200, DiagnosticMessages.Format(1200));
+        }
+
+        Expect(SyntaxKind.EqualsGreaterThanToken, 1005, "'=>' expected.");
     }
 
     private bool LooksLikeGenericArrowFunction()
@@ -5146,7 +5863,7 @@ public sealed class Parser
             return condition;
         }
 
-        var whenTrue = ParseAssignmentExpression();
+        var whenTrue = ParseAssignmentExpressionAllowIn();
         if (!Take(SyntaxKind.ColonToken))
         {
             // Mirrors parseConditionalExpressionRest: when the ':' is missing, the false
@@ -5585,7 +6302,7 @@ public sealed class Parser
             NextToken();
             AbsorbFlattenableParenthesizedGroups(openStarts);
 
-            var inner = ParseExpression();
+            var inner = ParseExpressionAllowIn();
             for (var index = openStarts.Count - 1; index >= 0; index--)
             {
                 Expect(SyntaxKind.CloseParenToken, 1005, "')' expected.");
@@ -5626,7 +6343,7 @@ public sealed class Parser
         if (At(SyntaxKind.PrivateIdentifier))
         {
             var token = ConsumeToken();
-            return new IdentifierExpressionSyntax(_source, token.Span);
+            return new IdentifierExpressionSyntax(_source, token.Span, SyntaxKind.PrivateIdentifier);
         }
 
         if (At(SyntaxKind.ImportKeyword) && PeekKind(1) == SyntaxKind.DotToken)
@@ -5652,7 +6369,19 @@ public sealed class Parser
 
         if (At(SyntaxKind.SuperKeyword))
         {
-            return new SuperExpressionSyntax(_source, ConsumeToken().Span);
+            var superExpression = new SuperExpressionSyntax(_source, ConsumeToken().Span);
+            if (!At(SyntaxKind.OpenParenToken) &&
+                !At(SyntaxKind.DotToken) &&
+                !At(SyntaxKind.OpenBracketToken))
+            {
+                _diagnostics.ReportError(
+                    _source,
+                    _current.Span,
+                    1034,
+                    DiagnosticMessages.Format(1034));
+            }
+
+            return superExpression;
         }
 
         if (At(SyntaxKind.TemplateHead))
@@ -5822,7 +6551,7 @@ public sealed class Parser
                 if (isGenerator || At(SyntaxKind.OpenParenToken) || At(SyntaxKind.LessThanToken))
                 {
                     var isAsync = (modifiers & SyntaxModifiers.Async) != 0;
-                    var typeParameters = ParseTypeParameters();
+                    var typeParameters = ParseTypeParameters(TypeParameterOwnerKind.ConstOnly);
                     var parameters = ParseParameters(isGenerator, isAsync);
                     TypeSyntax? returnType = null;
                     if (Take(SyntaxKind.ColonToken))
@@ -5978,11 +6707,11 @@ public sealed class Parser
             var argumentStart = _current.Start;
             if (Take(SyntaxKind.DotDotDotToken))
             {
-                result.Add(new SpreadElementSyntax(_source, SpanFrom(argumentStart), ParseAssignmentExpression()));
+                result.Add(new SpreadElementSyntax(_source, SpanFrom(argumentStart), ParseAssignmentExpressionAllowIn()));
             }
             else
             {
-                result.Add(ParseAssignmentExpression());
+                result.Add(ParseAssignmentExpressionAllowIn());
             }
 
             if (!At(SyntaxKind.CommaToken))
@@ -6189,14 +6918,23 @@ public sealed class Parser
     private NameSyntax ParseBindingNameOrPattern(string expected)
     {
         RuntimeHelpers.EnsureSufficientExecutionStack();
-        if (At(SyntaxKind.OpenBraceToken))
+        if (At(SyntaxKind.OpenBraceToken) || At(SyntaxKind.OpenBracketToken))
         {
-            return ParseObjectBindingPattern();
-        }
-
-        if (At(SyntaxKind.OpenBracketToken))
-        {
-            return ParseArrayBindingPattern();
+            // Provenance: internal/parser/parser.go parseArrayBindingPattern and
+            // parseObjectBindingPattern clear DisallowInContext for the whole pattern,
+            // including default initializers and computed property names.
+            var previousDisallowIn = _disallowIn;
+            _disallowIn = false;
+            try
+            {
+                return At(SyntaxKind.OpenBraceToken)
+                    ? ParseObjectBindingPattern()
+                    : ParseArrayBindingPattern();
+            }
+            finally
+            {
+                _disallowIn = previousDisallowIn;
+            }
         }
 
         return ParseBindingIdentifier(expected, recordReservedAwait: true);
@@ -6218,15 +6956,16 @@ public sealed class Parser
             }
             else
             {
+                var tokenIsBindingIdentifier = IsIdentifierToken(_current.Kind);
                 var first = ParsePropertyName();
                 NameSyntax? propertyName = null;
                 NameSyntax name;
                 if (Take(SyntaxKind.ColonToken))
                 {
                     propertyName = first;
-                    name = ParseBindingNameOrPattern("binding name");
+                    name = ParseBindingNameOrPattern("Identifier");
                 }
-                else if (first is IdentifierNameSyntax identifier)
+                else if (tokenIsBindingIdentifier && first is IdentifierNameSyntax identifier)
                 {
                     name = identifier;
                     if (_awaitContext && identifier.Value == "await")
@@ -6236,8 +6975,8 @@ public sealed class Parser
                 }
                 else
                 {
-                    _diagnostics.ReportError(_source, first.Span, 1003, "Identifier expected.");
-                    name = new IdentifierNameSyntax(_source, first.Span);
+                    _diagnostics.ReportError(_source, _current.Span, 1005, "':' expected.");
+                    name = new IdentifierNameSyntax(_source, new TextSpan(first.Span.Start, 0));
                 }
 
                 ExpressionSyntax? initializer = null;
@@ -6280,7 +7019,7 @@ public sealed class Parser
 
             var elementStart = _current.Start;
             var isRest = Take(SyntaxKind.DotDotDotToken);
-            var name = ParseBindingNameOrPattern("binding name");
+            var name = ParseBindingNameOrPattern("Identifier");
             ExpressionSyntax? initializer = null;
             if (!isRest && Take(SyntaxKind.EqualsToken))
             {
@@ -6310,7 +7049,10 @@ public sealed class Parser
         }
 
         var next = PeekKind(1);
-        return next == SyntaxKind.GreaterThanToken || next == SyntaxKind.Identifier || next.IsKeyword();
+        return next == SyntaxKind.GreaterThanToken ||
+            next == SyntaxKind.Identifier ||
+            next == SyntaxKind.PrivateIdentifier ||
+            next.IsKeyword();
     }
 
     private ExpressionSyntax ParseJsxElementOrSelfClosingElementOrFragment(
@@ -6320,6 +7062,7 @@ public sealed class Parser
     {
         RuntimeHelpers.EnsureSufficientExecutionStack();
         var start = _current.Start;
+        var fullStart = _current.FullStart;
         var opening = ParseJsxOpeningOrSelfClosingElementOrOpeningFragment(inExpressionContext);
         ExpressionSyntax result;
         var malformedClosingFragment = false;
@@ -6357,7 +7100,7 @@ public sealed class Parser
         }
         else if (opening is JsxOpeningFragmentSyntax openingFragment)
         {
-            var children = ParseJsxChildren(openingTag: null);
+            var children = ParseJsxChildren(openingTag: null, openingFragmentFullStart: fullStart);
             var closingFragment = ParseJsxClosingFragment(inExpressionContext, out malformedClosingFragment);
             result = new JsxFragmentSyntax(_source, SpanFrom(start), openingFragment, children, closingFragment);
         }
@@ -6532,7 +7275,9 @@ public sealed class Parser
         Expect(SyntaxKind.LessThanSlashToken, 1005, "'</' expected.");
     }
 
-    private IReadOnlyList<ExpressionSyntax> ParseJsxChildren(JsxOpeningElementSyntax? openingTag)
+    private IReadOnlyList<ExpressionSyntax> ParseJsxChildren(
+        JsxOpeningElementSyntax? openingTag,
+        int? openingFragmentFullStart = null)
     {
         var children = new SyntaxListBuilder<ExpressionSyntax>();
         while (true)
@@ -6596,6 +7341,18 @@ public sealed class Parser
         {
             if (openingTag is null)
             {
+                // Provenance: pinned typescript-go internal/parser/parser.go parseJsxChild
+                // reports TS17014 at the opening fragment's full start at EOF before the
+                // closing-fragment parser reports the missing `</` sequence.
+                if (openingFragmentFullStart is { } fragmentFullStart)
+                {
+                    _diagnostics.ReportError(
+                        _source,
+                        new TextSpan(fragmentFullStart, 0),
+                        17014,
+                        DiagnosticMessages.Format(17014));
+                }
+
                 _diagnostics.ReportError(_source, new TextSpan(_current.Start, 0), 1005, "'</' expected.");
             }
             else
@@ -6662,9 +7419,18 @@ public sealed class Parser
             {
                 properties.Add(ParseJsxSpreadAttribute());
             }
-            else if (_current.Kind == SyntaxKind.Identifier || _current.Kind.IsKeyword())
+            else if (_current.Kind == SyntaxKind.Identifier ||
+                _current.Kind == SyntaxKind.PrivateIdentifier ||
+                _current.Kind.IsKeyword())
             {
                 properties.Add(ParseJsxAttribute());
+            }
+            else if (IsStartOfStatement())
+            {
+                // Mirrors parseListIndex/abortParsingListOrMoveToNextToken for
+                // PCJsxAttributes: leave a token that belongs to an enclosing list
+                // untouched so the surrounding expression list performs recovery.
+                break;
             }
             else
             {
@@ -6751,8 +7517,23 @@ public sealed class Parser
 
         while (Take(SyntaxKind.DotToken))
         {
-            ScanCurrentJsxIdentifier();
-            var right = ParseJsxIdentifierName();
+            IdentifierNameSyntax right;
+            if (At(SyntaxKind.PrivateIdentifier))
+            {
+                // Provenance: pinned typescript-go internal/parser/parser.go
+                // parseJsxElementName -> parseRightSideOfDot with
+                // allowPrivateIdentifiers: false consumes the private token and
+                // reports a missing identifier immediately after it.
+                var privateToken = ConsumeToken();
+                var missingSpan = new TextSpan(privateToken.End, 0);
+                _diagnostics.ReportError(_source, missingSpan, 1003, DiagnosticMessages.Format(1003));
+                right = new IdentifierNameSyntax(_source, missingSpan);
+            }
+            else
+            {
+                right = ParseJsxIdentifierName();
+            }
+
             expression = new PropertyAccessExpressionSyntax(_source, SpanFrom(start), expression, right);
         }
 
@@ -6781,8 +7562,19 @@ public sealed class Parser
 
     private IdentifierNameSyntax ParseJsxIdentifierName()
     {
-        if (_current.Kind == SyntaxKind.Identifier || _current.Kind.IsKeyword())
+        if (_current.Kind == SyntaxKind.Identifier ||
+            _current.Kind == SyntaxKind.PrivateIdentifier ||
+            _current.Kind.IsKeyword())
         {
+            if (_source.Slice(_current.Span).IndexOf((byte)'\\') >= 0)
+            {
+                _diagnostics.ReportError(
+                    _source,
+                    _current.Span,
+                    17021,
+                    DiagnosticMessages.Format(17021));
+            }
+
             var token = ConsumeToken();
             return new IdentifierNameSyntax(_source, token.Span, token.Kind != SyntaxKind.Identifier);
         }
@@ -6792,7 +7584,9 @@ public sealed class Parser
 
     private void ScanCurrentJsxIdentifier()
     {
-        if (_current.Kind == SyntaxKind.Identifier || _current.Kind.IsKeyword())
+        if (_current.Kind == SyntaxKind.Identifier ||
+            _current.Kind == SyntaxKind.PrivateIdentifier ||
+            _current.Kind.IsKeyword())
         {
             _hasBufferedNext = false;
             _scanner.ScanJsxIdentifier();
@@ -6851,10 +7645,13 @@ public sealed class Parser
         return new IdentifierNameSyntax(_source, token.Span);
     }
 
-    private Token AddMissingToken(SyntaxKind kind, string message)
+    private Token AddMissingToken(SyntaxKind kind, string message, int code = 1003)
     {
         var position = _current.Start;
-        _diagnostics.ReportError(_source, new TextSpan(position, 0), 1003, message);
+        // Provenance: pinned typescript-go internal/parser/parser.go
+        // parseExpectedWithDiagnostic -> parseErrorAtCurrentToken uses the current
+        // token range (zero-width only for EOF), not an always-empty span.
+        _diagnostics.ReportError(_source, _current.Span, code, message);
         return new Token(kind, position, position, position, false);
     }
 
@@ -7108,7 +7905,7 @@ public sealed class Parser
         SyntaxKind.ObjectKeyword or SyntaxKind.AsteriskToken or SyntaxKind.QuestionToken or SyntaxKind.ExclamationToken or
         SyntaxKind.InferKeyword or SyntaxKind.ImportKeyword or SyntaxKind.AssertsKeyword or
         SyntaxKind.NoSubstitutionTemplateLiteral or SyntaxKind.TemplateHead ||
-        IsIdentifier(_current.Kind) || IsModifierKind(_current.Kind);
+        IsIdentifierToken(_current.Kind) || IsModifierKind(_current.Kind);
 
     private static string UnquoteSimpleString(string text) =>
         text.Length >= 2 && text[0] == text[^1] && text[0] is '\'' or '"' ? text[1..^1] : text;
@@ -7371,7 +8168,10 @@ public sealed class Parser
 
     private static int GetBinaryPrecedence(SyntaxKind kind) => kind switch
     {
-        SyntaxKind.QuestionQuestionToken => 1,
+        // Provenance: pinned typescript-go internal/ast/precedence.go defines
+        // OperatorPrecedenceCoalesce = OperatorPrecedenceLogicalOR so mixed `??`/`||`
+        // chains parse left-associatively and the checker can diagnose each adjacency.
+        SyntaxKind.QuestionQuestionToken => 2,
         SyntaxKind.BarBarToken => 2,
         SyntaxKind.AmpersandAmpersandToken => 3,
         SyntaxKind.BarToken => 4,

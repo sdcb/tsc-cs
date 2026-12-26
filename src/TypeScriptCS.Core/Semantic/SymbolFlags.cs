@@ -462,7 +462,9 @@ public static class SymbolFlagsAdapter
         return SymbolFlags.ConstEnum;
     }
 
-    internal static bool IsInstantiatedNamespace(IReadOnlyList<StatementSyntax> statements)
+    internal static bool IsInstantiatedNamespace(
+        IReadOnlyList<StatementSyntax> statements,
+        bool preserveConstEnums = false)
     {
         // Approximates ast.GetModuleInstanceState over the nested namespace binder's syntax:
         // type-only declarations (interfaces, type aliases, non-exported imports) do not
@@ -475,10 +477,22 @@ public static class SymbolFlagsAdapter
                 case VariableStatementSyntax:
                 case FunctionDeclarationSyntax:
                 case ClassDeclarationSyntax:
-                case EnumDeclarationSyntax:
+                    return true;
+                case EnumDeclarationSyntax @enum:
+                    if ((@enum.Modifiers & SyntaxModifiers.Const) == 0 || preserveConstEnums)
+                    {
+                        return true;
+                    }
+
+                    break;
+                case ImportEqualsDeclarationSyntax importEquals
+                    when (importEquals.Modifiers & SyntaxModifiers.Export) != 0:
+                    return true;
+                case ExportDeclarationSyntax exportDeclaration
+                    when exportDeclaration.ModuleSpecifier is not null:
                     return true;
                 case ModuleDeclarationSyntax { Keyword: not SyntaxKind.GlobalKeyword, ModuleBlock: { } nested }:
-                    if (IsInstantiatedNamespace(nested.Statements))
+                    if (IsInstantiatedNamespace(nested.Statements, preserveConstEnums))
                     {
                         return true;
                     }

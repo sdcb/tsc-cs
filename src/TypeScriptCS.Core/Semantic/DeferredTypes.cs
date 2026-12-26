@@ -1,6 +1,7 @@
 using System.Collections.Immutable;
 using System.Text.RegularExpressions;
 using TypeScriptCS.Diagnostics;
+using TypeScriptCS.StringUtil;
 
 namespace TypeScriptCS.Semantic;
 
@@ -278,7 +279,7 @@ internal sealed class ConditionalType(
         substitutedConditional.DistributiveAlias = DistributiveAlias;
         substitutedConditional.DistributiveArguments = distributiveArguments ?? DistributiveArguments;
         substitutedConditional.DistributiveArgumentIndex = DistributiveArgumentIndex;
-        return substitutedConditional;
+        return TypeOperations.ResolveConditional(substitutedConditional) ?? substitutedConditional;
     }
 }
 
@@ -627,6 +628,11 @@ internal static class TypeOperations
             var hasNumericIndexKey = false;
             foreach (var property in obj.Properties)
             {
+                if (IsNonPublicMember(property))
+                {
+                    continue;
+                }
+
                 keys.Add(property.IsSymbolKey ? PrimitiveType.Symbol : StringLiteral(property.Name));
             }
 
@@ -667,6 +673,7 @@ internal static class TypeOperations
                 keys.Add(StringLiteral(i.ToString(System.Globalization.CultureInfo.InvariantCulture)));
             }
 
+            keys.Add(PrimitiveType.Number);
             return new UnionType(keys);
         }
 
@@ -992,15 +999,71 @@ internal static class TypeOperations
                     return PrimitiveType.Number;
                 }
 
-                if (int.TryParse(keyName, out var position) && position >= 0 && position < tuple.ElementTypes.Count)
+                if (index is LiteralType { BaseType.DisplayName: "number" } &&
+                    System.Numerics.BigInteger.TryParse(
+                        keyName,
+                        System.Globalization.NumberStyles.Integer,
+                        System.Globalization.CultureInfo.InvariantCulture,
+                        out var largePosition) &&
+                    largePosition >= 0 &&
+                    largePosition >= tuple.ElementTypes.Count)
                 {
-                    return tuple.ElementTypes[position];
+                    var largeRestIndex = FindTupleRestIndex(tuple);
+                    return largeRestIndex >= 0
+                        ? ProjectTupleRestElement(tuple.ElementTypes[largeRestIndex])
+                        : PrimitiveType.Undefined;
+                }
+
+                if (int.TryParse(
+                        keyName,
+                        System.Globalization.NumberStyles.Integer,
+                        System.Globalization.CultureInfo.InvariantCulture,
+                        out var position) &&
+                    position >= 0 &&
+                    position.ToString(System.Globalization.CultureInfo.InvariantCulture) == keyName)
+                {
+                    if (position < tuple.ElementTypes.Count)
+                    {
+                        var element = tuple.ElementTypes[position];
+                        return tuple.IsRestElement(position)
+                            ? ProjectTupleRestElement(element)
+                            : element;
+                    }
+
+                    var restIndex = FindTupleRestIndex(tuple);
+                    if (restIndex >= 0)
+                    {
+                        return ProjectTupleRestElement(tuple.ElementTypes[restIndex]);
+                    }
+
+                    return PrimitiveType.Undefined;
                 }
             }
 
-            if (index is PrimitiveType { DisplayName: "number" } || index is LiteralType { BaseType.DisplayName: "number" })
+            if (index is PrimitiveType { DisplayName: "number" } ||
+                index is LiteralType { BaseType.DisplayName: "number" })
             {
-                return tuple.ElementTypes.Count == 0 ? PrimitiveType.Never : new UnionType(tuple.ElementTypes);
+                var elements = new List<TsType>(tuple.ElementTypes.Count + 1);
+                for (var i = 0; i < tuple.ElementTypes.Count; i++)
+                {
+                    var element = tuple.ElementTypes[i];
+                    elements.Add(tuple.IsRestElement(i)
+                        ? ProjectTupleRestElement(element)
+                        : element);
+                    if (tuple.IsOptionalElement(i))
+                    {
+                        elements.Add(PrimitiveType.Undefined);
+                    }
+                }
+
+                return elements.Count switch
+                {
+                    // Provenance: pinned typescript-go checker getIndexedAccessTypeOrUndefined
+                    // maps `[][number]` to never (the union of an empty tuple's elements).
+                    0 => PrimitiveType.Never,
+                    1 => elements[0],
+                    _ => new UnionType(elements),
+                };
             }
 
             return null;
@@ -1313,18 +1376,9 @@ internal static class TypeOperations
             return null;
         }
 
-        if (resolvedConstraint is PrimitiveType { IsAny: true })
-        {
-            return ResolveIndexMapped(mapped, PrimitiveType.String, null);
-        }
-
-        if (resolvedConstraint is PrimitiveType { DisplayName: "string" or "number" or "symbol" } indexKey)
-        {
-            return ResolveIndexMapped(mapped, indexKey, null);
-        }
-
         var keyTypes = resolvedConstraint is UnionType union ? union.Types.ToArray() : [resolvedConstraint];
         var properties = new List<TsProperty>();
+        var propertyIndexes = new Dictionary<string, int>(StringComparer.Ordinal);
         var indexSignatures = new List<IndexSignatureType>();
         var indexKeys = new HashSet<string>(StringComparer.Ordinal);
         // `Pick<T, K>` with `K extends keyof T` and similar aliases stay homomorphic even after
@@ -1334,22 +1388,34 @@ internal static class TypeOperations
         var projectedSource = GetProjectedMappedSource(mapped);
         foreach (var keyType in keyTypes)
         {
-            if (keyType is PrimitiveType { DisplayName: "string" or "number" or "symbol" } mappedIndexKey)
+            // Provenance: pinned typescript-go internal/checker/checker.go
+            // resolveMappedTypeMembers. Evaluate NameType for each iteration key and
+            // add finite properties and normalized index signatures to the same member
+            // table; a primitive constituent must not replace earlier finite properties.
+            var nameType = mapped.NameType is null
+                ? keyType
+                : TypeRelations.Materialize(TypeRelations.Substitute(
+                    mapped.NameType,
+                    TypeMapper.Simple(mapped.Parameter, keyType)));
+            if (nameType.IsNever)
             {
-                if (mapped.NameType is not null)
-                {
-                    return ResolveIndexMapped(mapped, mappedIndexKey, null);
-                }
-
-                foreach (var signature in CreateMappedIndexSignatures(mapped, mappedIndexKey))
-                {
-                    if (indexKeys.Add(signature.KeyType.DisplayName))
-                    {
-                        indexSignatures.Add(signature);
-                    }
-                }
-
                 continue;
+            }
+
+            foreach (var nameTypeCandidate in EnumerateMappedPropertyNameTypes(nameType))
+            {
+                var normalizedIndexKey = NormalizeMappedIndexKey(nameTypeCandidate);
+                if (normalizedIndexKey is null || UnquoteLiteralKey(nameTypeCandidate) is not null)
+                {
+                    continue;
+                }
+
+                AddMappedIndexSignature(
+                    mapped,
+                    keyType,
+                    normalizedIndexKey,
+                    indexSignatures,
+                    indexKeys);
             }
 
             var isOptional = mapped.IsOptional && !mapped.RemoveOptional;
@@ -1372,19 +1438,22 @@ internal static class TypeOperations
                 }
             }
 
-            var property = ResolveMappedProperty(
+            var mappedProperties = ResolveMappedProperties(
                 mapped,
                 keyType,
                 isOptional: isOptional,
                 isReadonly: isReadonly,
                 sourcePropertyType: sourceProperty?.Type);
-            if (property is not null)
+            foreach (var property in mappedProperties)
             {
-                properties.Add(ApplyMappedPropertyModifiers(
-                    property,
-                    mapped,
-                    sourceIsOptional: sourceProperty?.IsOptional == true,
-                    sourceIsReadonly: sourceProperty?.IsReadonly == true));
+                AddMappedProperty(
+                    properties,
+                    propertyIndexes,
+                    ApplyMappedPropertyModifiers(
+                        property,
+                        mapped,
+                        sourceIsOptional: sourceProperty?.IsOptional == true,
+                        sourceIsReadonly: sourceProperty?.IsReadonly == true));
             }
         }
 
@@ -1398,6 +1467,7 @@ internal static class TypeOperations
             aliasDisplayName: indexSignatures.Count > 0 ? mapped.AliasDisplayName : null,
             indexSignatures: indexSignatures.Count > 0 ? indexSignatures : null)
         {
+            AliasDisplayName = mapped.AliasDisplayName,
             IsMaterializedMappedType = true,
         };
     }
@@ -1669,6 +1739,55 @@ internal static class TypeOperations
         return obj;
     }
 
+    private static TsType? NormalizeMappedIndexKey(TsType rawNameType)
+    {
+        var nameType = TypeRelations.Materialize(rawNameType);
+        if (nameType is PrimitiveType { IsAny: true } ||
+            nameType is PrimitiveType { DisplayName: "string" })
+        {
+            return PrimitiveType.String;
+        }
+
+        if (nameType is PrimitiveType { DisplayName: "number" or "symbol" })
+        {
+            return nameType;
+        }
+
+        return null;
+    }
+
+    private static void AddMappedIndexSignature(
+        MappedType mapped,
+        TsType keyType,
+        TsType indexKey,
+        List<IndexSignatureType> indexSignatures,
+        HashSet<string> indexKeys)
+    {
+        var value = SubstituteMappedParameter(mapped, keyType);
+        var isReadonly = mapped.IsReadonly && !mapped.RemoveReadonly;
+        var key = indexKey.DisplayName;
+        if (!indexKeys.Add(key))
+        {
+            for (var i = 0; i < indexSignatures.Count; i++)
+            {
+                if (indexSignatures[i].KeyType.DisplayName != key)
+                {
+                    continue;
+                }
+
+                var existing = indexSignatures[i];
+                indexSignatures[i] = existing with
+                {
+                    ValueType = CombineMappedPropertyTypes(existing.ValueType, value),
+                    IsReadonly = existing.IsReadonly || isReadonly,
+                };
+                return;
+            }
+        }
+
+        indexSignatures.Add(new IndexSignatureType(indexKey, value, isReadonly));
+    }
+
     private static List<IndexSignatureType> CreateMappedIndexSignatures(MappedType mapped, TsType indexKey)
     {
         var value = SubstituteMappedParameter(mapped, indexKey);
@@ -1869,15 +1988,21 @@ internal static class TypeOperations
         if (source is ObjectType obj)
         {
             var properties = new List<TsProperty>();
+            var propertyIndexes = new Dictionary<string, int>(StringComparer.Ordinal);
             var useDirectSourceProperties = useDirectSourcePropertiesOverride || IsDirectMappedAccess(bound, obj);
             foreach (var property in obj.Properties)
             {
+                if (IsNonPublicMember(property))
+                {
+                    continue;
+                }
+
                 var keyType = StringLiteral(property.Name);
                 PushMappedPropertyContext(obj, property, bound);
-                TsProperty? mappedProperty;
+                IReadOnlyList<TsProperty> mappedProperties;
                 try
                 {
-                    mappedProperty = ResolveMappedProperty(
+                    mappedProperties = ResolveMappedProperties(
                         bound,
                         keyType,
                         isOptional: bound.RemoveOptional ? false : bound.IsOptional || property.IsOptional,
@@ -1889,13 +2014,16 @@ internal static class TypeOperations
                     PopMappedPropertyContext();
                 }
 
-                if (mappedProperty is not null)
+                foreach (var mappedProperty in mappedProperties)
                 {
-                    properties.Add(ApplyMappedPropertyModifiers(
-                        mappedProperty,
-                        bound,
-                        sourceIsOptional: property.IsOptional,
-                        sourceIsReadonly: property.IsReadonly));
+                    AddMappedProperty(
+                        properties,
+                        propertyIndexes,
+                        ApplyMappedPropertyModifiers(
+                            mappedProperty,
+                            bound,
+                            sourceIsOptional: property.IsOptional,
+                            sourceIsReadonly: property.IsReadonly));
                 }
             }
 
@@ -2076,6 +2204,7 @@ internal static class TypeOperations
             new HashSet<TsType>(ReferenceEqualityComparer.Instance));
 
         var properties = new List<TsProperty>(propertyOrder.Count);
+        var propertyIndexes = new Dictionary<string, int>(StringComparer.Ordinal);
         foreach (var name in propertyOrder)
         {
             var shape = propertyShapes[name];
@@ -2084,10 +2213,10 @@ internal static class TypeOperations
                 PushMappedPropertyContext(shape.Owner, shape.Property, bound);
             }
 
-            TsProperty? mappedProperty;
+            IReadOnlyList<TsProperty> mappedProperties;
             try
             {
-                mappedProperty = ResolveMappedProperty(
+                mappedProperties = ResolveMappedProperties(
                     bound,
                     StringLiteral(name),
                     isOptional: bound.RemoveOptional ? false : bound.IsOptional || shape.IsOptional,
@@ -2101,13 +2230,16 @@ internal static class TypeOperations
                 }
             }
 
-            if (mappedProperty is not null)
+            foreach (var mappedProperty in mappedProperties)
             {
-                properties.Add(ApplyMappedPropertyModifiers(
-                    mappedProperty,
-                    bound,
-                    sourceIsOptional: shape.IsOptional,
-                    sourceIsReadonly: shape.IsReadonly));
+                AddMappedProperty(
+                    properties,
+                    propertyIndexes,
+                    ApplyMappedPropertyModifiers(
+                        mappedProperty,
+                        bound,
+                        sourceIsOptional: shape.IsOptional,
+                        sourceIsReadonly: shape.IsReadonly));
             }
         }
 
@@ -2178,6 +2310,11 @@ internal static class TypeOperations
 
             foreach (var property in obj.Properties)
             {
+                if (IsNonPublicMember(property))
+                {
+                    continue;
+                }
+
                 if (propertyShapes.TryGetValue(property.Name, out var existing))
                 {
                     propertyShapes[property.Name] = (
@@ -2283,6 +2420,15 @@ internal static class TypeOperations
         };
     }
 
+    // Provenance: pinned typescript-go internal/checker/utilities.go
+    // getDeclarationModifierFlagsFromSymbolEx and checker.go getLiteralTypeFromProperty.
+    // Private accessibility wins for synthetic union/intersection members, then public,
+    // otherwise protected; non-public class members never enter keyof or mapped keys.
+    private static bool IsNonPublicMember(TsProperty property) =>
+        property.CheckFlags.HasAny(CheckFlags.ContainsPrivate) ||
+        !property.CheckFlags.HasAny(CheckFlags.ContainsPublic) &&
+        property.CheckFlags.HasAny(CheckFlags.ContainsProtected);
+
     private static bool IsDirectMappedAccess(MappedType mapped, TsType source)
     {
         TsType? accessSource = mapped.ValueType switch
@@ -2315,35 +2461,57 @@ internal static class TypeOperations
         TsType keyType,
         bool isOptional,
         bool isReadonly,
+        TsType? sourcePropertyType = null) =>
+        ResolveMappedProperties(mapped, keyType, isOptional, isReadonly, sourcePropertyType).FirstOrDefault();
+
+    private static IReadOnlyList<TsProperty> ResolveMappedProperties(
+        MappedType mapped,
+        TsType keyType,
+        bool isOptional,
+        bool isReadonly,
         TsType? sourcePropertyType = null)
     {
-        var name = UnquoteLiteralKey(keyType);
-        if (name is null)
+        var templateMapper = TypeMapper.Simple(mapped.Parameter, keyType);
+        var nameType = keyType;
+        if (mapped.NameType is not null)
         {
-            return null;
+            nameType = TypeRelations.Materialize(TypeRelations.Substitute(mapped.NameType, templateMapper));
+            if (nameType.IsNever)
+            {
+                return [];
+            }
+        }
+
+        var nameTypes = EnumerateMappedPropertyNameTypes(nameType);
+        if (nameTypes.Count == 0)
+        {
+            return [];
         }
 
         // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
-        // internal/checker/checker.go instantiateMappedTypeTemplate appends
-        // mappedParameter -> key to the enclosing mapper for name and value templates.
-        var templateMapper = TypeMapper.Simple(mapped.Parameter, keyType);
-        if (mapped.NameType is not null)
+        // internal/checker/checker.go resolveMappedTypeMembers / addMemberForKeyType.
+        // A remapped union creates one property per name constituent while every resulting
+        // property uses the original iteration key in its value template.
+        var value = ResolveMappedPropertyValue(mapped, keyType, sourcePropertyType, templateMapper);
+        var properties = new List<TsProperty>(nameTypes.Count);
+        foreach (var nameTypeCandidate in nameTypes)
         {
-            var remapped = TypeRelations.Materialize(TypeRelations.Substitute(mapped.NameType, templateMapper));
-            if (remapped is PrimitiveType { IsNever: true })
+            var name = UnquoteLiteralKey(nameTypeCandidate);
+            if (name is not null)
             {
-                return null;
+                properties.Add(new TsProperty(name, value, isOptional, isReadonly));
             }
-
-            var remappedName = UnquoteLiteralKey(remapped);
-            if (remappedName is null)
-            {
-                return null;
-            }
-
-            name = remappedName;
         }
 
+        return properties;
+    }
+
+    private static TsType ResolveMappedPropertyValue(
+        MappedType mapped,
+        TsType keyType,
+        TsType? sourcePropertyType,
+        TypeMapper? templateMapper = null)
+    {
         var value = sourcePropertyType is not null
             ? sourcePropertyType is ArrayType or TupleType
                 ? Checker.MaterializeNestedDeferredTypes(sourcePropertyType)
@@ -2351,8 +2519,131 @@ internal static class TypeOperations
             : mapped.ValueType is null
                 ? PrimitiveType.Any
                 : SubstituteMappedParameter(mapped, keyType, templateMapper);
-        return new TsProperty(name, value, isOptional, isReadonly);
+        return value;
     }
+
+    private static IReadOnlyList<TsType> EnumerateMappedPropertyNameTypes(TsType rawNameType)
+    {
+        var result = new List<TsType>();
+        var active = new HashSet<TsType>(ReferenceEqualityComparer.Instance);
+        Collect(rawNameType, result, active);
+        return result;
+
+        static void Collect(TsType rawType, List<TsType> output, HashSet<TsType> active)
+        {
+            var type = TypeRelations.Materialize(rawType);
+            if (type.IsNever || !active.Add(type))
+            {
+                return;
+            }
+
+            try
+            {
+                if (type is UnionType union)
+                {
+                    foreach (var member in union.Types)
+                    {
+                        Collect(member, output, active);
+                    }
+                }
+                else
+                {
+                    output.Add(type);
+                }
+            }
+            finally
+            {
+                active.Remove(type);
+            }
+        }
+    }
+
+    private static void AddMappedProperty(
+        List<TsProperty> properties,
+        Dictionary<string, int> propertyIndexes,
+        TsProperty property)
+    {
+        if (propertyIndexes.TryGetValue(property.Name, out var existingIndex))
+        {
+            var existing = properties[existingIndex];
+            properties[existingIndex] = existing with
+            {
+                Type = CombineMappedPropertyTypes(existing.Type, property.Type),
+            };
+            return;
+        }
+
+        propertyIndexes[property.Name] = properties.Count;
+        properties.Add(property);
+    }
+
+    private static TsType CombineMappedPropertyTypes(TsType left, TsType right)
+    {
+        var members = new List<TsType>();
+        AddMembers(left);
+        AddMembers(right);
+        members.Sort(CompareMappedUnionMembers);
+        return UnionType.CreateFromResolvedTypes(members.ToArray());
+
+        void AddMembers(TsType rawType)
+        {
+            var type = TypeRelations.Materialize(rawType);
+            if (type is UnionType union)
+            {
+                foreach (var member in union.Types)
+                {
+                    AddMembers(member);
+                }
+            }
+            else if (!type.IsNever)
+            {
+                members.Add(type);
+            }
+        }
+    }
+
+    private static int CompareMappedUnionMembers(TsType left, TsType right)
+    {
+        var leftRank = MappedUnionRank(left);
+        var rightRank = MappedUnionRank(right);
+        if (leftRank != rightRank)
+        {
+            return leftRank.CompareTo(rightRank);
+        }
+
+        if (left is LiteralType { BaseType.DisplayName: "number" } leftNumber &&
+            right is LiteralType { BaseType.DisplayName: "number" } rightNumber &&
+            double.TryParse(leftNumber.Value, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var leftValue) &&
+            double.TryParse(rightNumber.Value, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var rightValue))
+        {
+            var numericComparison = leftValue.CompareTo(rightValue);
+            if (numericComparison != 0)
+            {
+                return numericComparison;
+            }
+        }
+
+        return string.CompareOrdinal(left.DisplayName, right.DisplayName);
+    }
+
+    private static double MappedUnionRank(TsType rawType) => TypeRelations.Materialize(rawType) switch
+    {
+        PrimitiveType { DisplayName: "any" or "unknown" } => -2,
+        PrimitiveType { DisplayName: "void" } => -1,
+        PrimitiveType { DisplayName: "string" } => 0,
+        PrimitiveType { DisplayName: "number" } => 1,
+        PrimitiveType { DisplayName: "bigint" } => 2,
+        PrimitiveType { DisplayName: "boolean" } => 3,
+        PrimitiveType { DisplayName: "symbol" } => 4,
+        LiteralType { BaseType.DisplayName: "string" } => 0.1,
+        LiteralType { BaseType.DisplayName: "number" } => 1.1,
+        LiteralType { BaseType.DisplayName: "bigint" } => 2.1,
+        LiteralType { BaseType.DisplayName: "boolean" } => 3.1,
+        PrimitiveType { DisplayName: "object" } => 6,
+        PrimitiveType { DisplayName: "null" } => 30,
+        PrimitiveType { DisplayName: "undefined" } => 31,
+        _ => 14,
+    };
 
     /// <summary>
     /// Resolves one named property from a mapped type without requiring the entire mapped
@@ -2365,7 +2656,7 @@ internal static class TypeOperations
         out TsProperty property)
     {
         TsProperty? sourceProperty = null;
-        var accepted = false;
+        var matchingKeys = new List<TsType>();
         if (mapped.Constraint is KeyOfType keyOf)
         {
             var source = TypeRelations.Materialize(keyOf.Target);
@@ -2375,21 +2666,45 @@ internal static class TypeOperations
                 return false;
             }
 
-            sourceProperty = sourceObject.GetProperty(propertyName);
-            accepted = sourceProperty is not null ||
-                mapped.NameType is null && sourceObject.GetIndexValueType(PrimitiveType.String) is not null;
+            foreach (var sourceCandidate in sourceObject.Properties)
+            {
+                var keyType = StringLiteral(sourceCandidate.Name);
+                if (!MappedKeyProducesName(mapped, keyType, propertyName))
+                {
+                    continue;
+                }
+
+                matchingKeys.Add(keyType);
+                sourceProperty ??= sourceCandidate;
+            }
+
+            if (matchingKeys.Count == 0 &&
+                mapped.NameType is null &&
+                sourceObject.GetIndexValueType(PrimitiveType.String) is not null)
+            {
+                matchingKeys.Add(StringLiteral(propertyName));
+            }
         }
         else
         {
             var constraint = TypeRelations.Materialize(mapped.Constraint);
             var keyTypes = constraint is UnionType union ? union.Types : [constraint];
-            accepted = keyTypes.Any(key =>
-                key is PrimitiveType { IsAny: true } ||
-                key is PrimitiveType { DisplayName: "string" } && mapped.NameType is null ||
-                TryGetLiteralKey(key, out var keyName) && keyName == propertyName);
+            foreach (var key in keyTypes)
+            {
+                if (key is PrimitiveType { IsAny: true } && mapped.NameType is null ||
+                    key is PrimitiveType { DisplayName: "string" } && mapped.NameType is null)
+                {
+                    matchingKeys.Add(StringLiteral(propertyName));
+                }
+                else if (TryGetLiteralKey(key, out _) &&
+                         MappedKeyProducesName(mapped, key, propertyName))
+                {
+                    matchingKeys.Add(key);
+                }
+            }
         }
 
-        if (!accepted)
+        if (matchingKeys.Count == 0)
         {
             property = null!;
             return false;
@@ -2398,16 +2713,13 @@ internal static class TypeOperations
         var isOptional = mapped.IsOptional && !mapped.RemoveOptional ||
             !mapped.RemoveOptional && sourceProperty?.IsOptional == true;
         var isReadonly = mapped.RemoveReadonly ? false : mapped.IsReadonly || sourceProperty?.IsReadonly == true;
-        var resolved = ResolveMappedProperty(
-            mapped,
-            StringLiteral(propertyName),
-            isOptional,
-            isReadonly);
-        if (resolved is null || resolved.Name != propertyName)
-        {
-            property = null!;
-            return false;
-        }
+        var values = matchingKeys
+            .Select(keyType => ResolveMappedPropertyValue(mapped, keyType, sourcePropertyType: null))
+            .ToArray();
+        var resolvedType = values.Length == 1
+            ? values[0]
+            : UnionType.CreateFromResolvedTypes(values);
+        var resolved = new TsProperty(propertyName, resolvedType, isOptional, isReadonly);
 
         // Optional mapped properties already include undefined in their resolved type on
         // this bootstrap path; preserve the optional modifier as well for callers such as
@@ -2418,6 +2730,26 @@ internal static class TypeOperations
             sourceIsOptional: sourceProperty?.IsOptional == true,
             sourceIsReadonly: sourceProperty?.IsReadonly == true);
         return true;
+    }
+
+    private static bool MappedKeyProducesName(MappedType mapped, TsType keyType, string propertyName)
+    {
+        TsType nameType = keyType;
+        if (mapped.NameType is not null)
+        {
+            var mapper = TypeMapper.Simple(mapped.Parameter, keyType);
+            nameType = TypeRelations.Materialize(TypeRelations.Substitute(mapped.NameType, mapper));
+        }
+
+        foreach (var candidate in EnumerateMappedPropertyNameTypes(nameType))
+        {
+            if (string.Equals(UnquoteLiteralKey(candidate), propertyName, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>
@@ -3279,11 +3611,85 @@ internal static class TypeOperations
         return -1;
     }
 
+    private static TsType ProjectTupleRestElement(TsType rawRestType)
+    {
+        var restType = TypeRelations.Materialize(rawRestType);
+        if (restType is TypeParameterType parameter &&
+            (parameter.ActualConstraint ?? parameter.Constraint) is { } constraint)
+        {
+            var projectedConstraint = ProjectTupleRestElement(constraint);
+            if (!ReferenceEquals(projectedConstraint, constraint))
+            {
+                return projectedConstraint;
+            }
+        }
+
+        if (restType is ArrayType array)
+        {
+            return array.ElementType;
+        }
+
+        if (restType is ObjectType { ArrayElementType: { } arrayElementType })
+        {
+            return arrayElementType;
+        }
+
+        if (restType is UnionType union)
+        {
+            var members = union.Types.Select(ProjectTupleRestElement).ToArray();
+            return members.Length switch
+            {
+                0 => PrimitiveType.Never,
+                1 => members[0],
+                _ => new UnionType(members),
+            };
+        }
+
+        if (restType is IntersectionType intersection)
+        {
+            var members = intersection.Types.Select(ProjectTupleRestElement).ToArray();
+            return members.Length switch
+            {
+                0 => PrimitiveType.Unknown,
+                1 => members[0],
+                _ => new IntersectionType(members),
+            };
+        }
+
+        if (restType is TupleType tuple)
+        {
+            var elements = new List<TsType>(tuple.ElementTypes.Count + 1);
+            for (var i = 0; i < tuple.ElementTypes.Count; i++)
+            {
+                var element = tuple.ElementTypes[i];
+                elements.Add(tuple.IsRestElement(i)
+                    ? ProjectTupleRestElement(element)
+                    : element);
+                if (tuple.IsOptionalElement(i))
+                {
+                    elements.Add(PrimitiveType.Undefined);
+                }
+            }
+
+            return elements.Count switch
+            {
+                0 => PrimitiveType.Undefined,
+                1 => elements[0],
+                _ => new UnionType(elements),
+            };
+        }
+
+        return restType;
+    }
+
     [ThreadStatic]
     private static List<TsType>? t_containsUnresolvedPath;
 
     [ThreadStatic]
     private static bool t_containsUnresolvedSawProvisional;
+
+    [ThreadStatic]
+    private static bool t_containsUnresolvedHitDepthLimit;
 
     public static bool ContainsUnresolved(TsType type)
     {
@@ -3317,11 +3723,13 @@ internal static class TypeOperations
         }
 
         var outerSawProvisional = t_containsUnresolvedSawProvisional;
+        var outerHitDepthLimit = t_containsUnresolvedHitDepthLimit;
         t_containsUnresolvedSawProvisional = false;
+        t_containsUnresolvedHitDepthLimit = false;
         try
         {
             var result = ContainsUnresolved(type, path, baseIndex, boundTypeParameterIdentities: null, depth: 0);
-            if (!t_containsUnresolvedSawProvisional)
+            if (!t_containsUnresolvedSawProvisional && !t_containsUnresolvedHitDepthLimit)
             {
                 type.ContainsUnresolvedCache = result ? (sbyte)2 : (sbyte)1;
             }
@@ -3331,6 +3739,7 @@ internal static class TypeOperations
         finally
         {
             t_containsUnresolvedSawProvisional = outerSawProvisional;
+            t_containsUnresolvedHitDepthLimit = outerHitDepthLimit;
             if (path.Count > baseIndex)
             {
                 path.RemoveRange(baseIndex, path.Count - baseIndex);
@@ -3345,9 +3754,12 @@ internal static class TypeOperations
         HashSet<object>? boundTypeParameterIdentities,
         int depth)
     {
-        if (depth > 48)
+        if (depth > 512)
         {
-            return false;
+            // A capped traversal cannot prove that the remaining graph is resolved. Treat
+            // it conservatively and let the public entry skip memoization for this query.
+            t_containsUnresolvedHitDepthLimit = true;
+            return true;
         }
 
         switch (type)
@@ -3555,7 +3967,7 @@ internal static class TypeOperations
     }
 
     public static LiteralType StringLiteral(string value) =>
-        new(new ExpressionSyntaxValue($"\"{value}\""), PrimitiveType.String);
+        new(new ExpressionSyntaxValue(JsStringCodec.Quote(value)), PrimitiveType.String);
 
     public static bool TryGetLiteralKey(TsType type, out string name)
     {
@@ -3596,6 +4008,17 @@ internal static class TypeOperations
         }
     }
 
-    public static string Unquote(string value) =>
-        value.Length >= 2 && (value[0] == '\'' || value[0] == '"' || value[0] == '`') ? value[1..^1] : value;
+    public static string Unquote(string value)
+    {
+        if (value.Length < 2 || value[^1] != value[0] || value[0] is not ('\'' or '"' or '`'))
+        {
+            return value;
+        }
+
+        var bytes = JsStringCodec.FromUtf16String(value);
+        var decoded = value[0] == '`'
+            ? JsStringLiteralDecoder.DecodeTemplate(bytes)
+            : JsStringLiteralDecoder.DecodeQuoted(bytes);
+        return decoded.IsValid ? decoded.Value : value[1..^1];
+    }
 }

@@ -149,7 +149,7 @@ public sealed class ParserScannerPerformanceTests
         malformed[invalidBytes.Length + 2] = (byte)'}';
         var malformedDiagnostics = new DiagnosticBag();
         _ = Parser.ParseSourceFile(SourceText.FromUtf8(malformed), malformedDiagnostics, isJsx: false);
-        Assert.Contains(malformedDiagnostics.Diagnostics, static diagnostic => diagnostic.Code == 1127);
+        Assert.Contains(malformedDiagnostics.Diagnostics, static diagnostic => diagnostic.Code == 1490);
         Assert.Contains(malformedDiagnostics.Diagnostics, static diagnostic => diagnostic.Code == 1131);
     }
 

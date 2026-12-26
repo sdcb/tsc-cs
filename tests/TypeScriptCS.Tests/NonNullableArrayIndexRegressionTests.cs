@@ -24,7 +24,7 @@ public sealed class NonNullableArrayIndexRegressionTests
     public void DirectArrayIndexPreservesFunctionsReturningRequestResponseAndBody()
     {
         const string source = """
-            type ArrayElement<T> = T[number];
+            type ArrayElement<T extends readonly unknown[]> = T[number];
             declare const requests: readonly (() => Request)[];
             declare const responses: readonly (() => Response)[];
             declare const bodies: readonly (() => Body)[];

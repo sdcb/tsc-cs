@@ -338,6 +338,7 @@ public sealed partial class JavaScriptEmitter
             _requestedHelpersStorage?.Clear();
             _emittedLeadingCommentsStorage?.Clear();
             _emittedNamespaceDeclarationsStorage?.Clear();
+            _enumDeclarationPlansStorage?.Clear();
         }
 
         _requestedHelperMask = 0;
@@ -349,8 +350,17 @@ public sealed partial class JavaScriptEmitter
         _sourceFile = sourceFile;
 
         var features = ScanPreAnalyzeFeatures(sourceFile);
-        _sourceMayHaveComments = features.HasCommentSyntax;
+        _sourceMayHaveComments = features.HasCommentSyntax && !_options.RemoveComments;
         _hasEnumSyntax = features.HasEnumSyntax;
+        _hasNamespaceOrEnumSyntax = features.HasNamespaceDeclaration || features.HasEnumSyntax;
+        if (_hasEnumSyntax)
+        {
+            PrepareEnumConstInitializers(sourceFile.Statements);
+        }
+        else
+        {
+            _enumConstInitializersStorage?.Clear();
+        }
         features = PrepareObjectRestFeatures(sourceFile, features);
         if (features.HasNamespaceDeclaration)
         {

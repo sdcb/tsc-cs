@@ -1,5 +1,8 @@
+using System.Buffers;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using TypeScriptCS.Diagnostics;
 
 namespace TypeScriptCS.Project;
 
@@ -11,7 +14,9 @@ public static partial class ProjectLoader
         CommentHandling = JsonCommentHandling.Skip,
     };
 
-    public static CompilerProject Load(string path)
+    public static CompilerProject Load(string path) => Load(path, applyCommandLine: null);
+
+    public static CompilerProject Load(string path, Action<CompilerOptions>? applyCommandLine)
     {
         var fullPath = Path.GetFullPath(path);
         var configPath = Directory.Exists(fullPath) ? Path.Combine(fullPath, "tsconfig.json") : fullPath;
@@ -24,27 +29,68 @@ public static partial class ProjectLoader
         var effective = LoadEffectiveConfig(configPath, projectDirectory, []);
         var options = effective.Options;
         options.ConfigDirectory = projectDirectory;
+        // Provenance: pinned typescript-go internal/execute/tsc.go and
+        // tsoptions/tsconfigparsing.go merge command-line options before file-spec discovery
+        // so outDir/declarationDir/allowJs/resolveJsonModule affect the selected root set.
+        applyCommandLine?.Invoke(options);
 
-        var literalFiles = effective.Files is null
-            ? []
-            : effective.Files
-                .Select(file => ReplaceConfigDirTemplate(file, projectDirectory))
-                .Select(file => Path.GetFullPath(Path.Combine(projectDirectory, file.Replace('/', Path.DirectorySeparatorChar))))
-                .Where(File.Exists)
-                .ToList();
+        var configDiagnostics = effective.Diagnostics
+            .Distinct()
+            .ToList();
+        var missingFileDiagnostics = new List<Diagnostic>();
+        var literalFiles = new List<string>();
+        var inclusionReasons = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (effective.Files is not null)
+        {
+            foreach (var file in effective.Files)
+            {
+                var substituted = ReplaceConfigDirTemplate(file, projectDirectory);
+                var fullFilePath = Path.GetFullPath(
+                    Path.Combine(projectDirectory, substituted.Replace('/', Path.DirectorySeparatorChar)));
+                if (File.Exists(fullFilePath))
+                {
+                    fullFilePath = NormalizeExistingPathCasing(fullFilePath);
+                    literalFiles.Add(fullFilePath);
+                    inclusionReasons.TryAdd(fullFilePath, "Part of 'files' list in tsconfig.json");
+                }
+                else
+                {
+                    var message = DiagnosticMessages.Format(6053, fullFilePath.Replace('\\', '/'));
+                    message += "\n  The file is in the program because:\n    Part of 'files' list in tsconfig.json";
+                    missingFileDiagnostics.Add(new Diagnostic(
+                        string.Empty,
+                        default,
+                        DiagnosticSeverity.Error,
+                        6053,
+                        message));
+                }
+            }
+        }
 
-        var discover = effective.Include is not null || effective.Files is null;
+        if (missingFileDiagnostics.Count > 0)
+        {
+            foreach (var diagnostic in missingFileDiagnostics
+                         .GroupBy(static diagnostic => diagnostic.Message, StringComparer.Ordinal)
+                         .Select(static group => group.First())
+                         .OrderBy(static diagnostic => diagnostic.Message, StringComparer.Ordinal))
+            {
+                configDiagnostics.Add(diagnostic);
+            }
+        }
+
+        var discover = !effective.ConfigParseFailed &&
+            (effective.DiscoveryInclude is not null || effective.Files is null);
         var wildcardFiles = discover
             ? DiscoverSourceFiles(
                 projectDirectory,
-                effective.Include ?? (effective.Files is null ? null : []),
-                effective.Exclude,
-                options)
+                effective.DiscoveryInclude ?? (effective.Files is null ? null : []),
+                effective.DiscoveryExclude,
+                options,
+                literalFiles)
             : [];
 
-        var hasRootFiles = literalFiles.Count > 0 || wildcardFiles.Count > 0;
-        IReadOnlyList<string> typeDirectiveFiles = options.HasExplicitTypes && hasRootFiles
-            ? ResolveTypeDirectiveFiles(options, projectDirectory)
+        IReadOnlyList<string> typeDirectiveFiles = options.HasExplicitTypes
+            ? ResolveTypeDirectiveFiles(options, projectDirectory, configDiagnostics)
             : [];
 
         var sourceFiles = literalFiles
@@ -54,12 +100,44 @@ public static partial class ProjectLoader
             .Order(StringComparer.Ordinal)
             .ToArray();
 
+        if (sourceFiles.Length == 0 && !effective.HasFiles && !effective.HasReferences)
+        {
+            // Provenance: pinned typescript-go internal/tsoptions/tsconfigparsing.go
+            // shouldReportNoInputFiles/canJsonReportNoInputFiles.
+            var includeSpecs = FormatJsonStringArray(
+                effective.Include ?? (effective.ConfigParseFailed || effective.Files is null ? ["**/*"] : []));
+            var reportedExclude = effective.Exclude;
+            if (reportedExclude is null &&
+                (options.OutDir is not null || options.DeclarationDir is not null))
+            {
+                reportedExclude = new[] { options.OutDir, options.DeclarationDir }
+                    .Where(static value => value is not null)
+                    .Select(static value => value!.Replace('\\', '/'))
+                    .ToArray();
+            }
+
+            var excludeSpecs = FormatJsonStringArray(reportedExclude ?? []);
+            configDiagnostics.Add(new Diagnostic(
+                string.Empty,
+                default,
+                DiagnosticSeverity.Error,
+                18003,
+                DiagnosticMessages.Format(
+                    18003,
+                    configPath.Replace('\\', '/'),
+                    includeSpecs,
+                    excludeSpecs)));
+        }
+
         return new CompilerProject
         {
             ConfigPath = configPath,
             Directory = projectDirectory,
             Options = options,
             SourceFiles = sourceFiles,
+            FileInclusionReasons = inclusionReasons,
+            TypeDirectiveFiles = typeDirectiveFiles.ToHashSet(StringComparer.OrdinalIgnoreCase),
+            ConfigDiagnostics = configDiagnostics,
         };
     }
 
@@ -67,7 +145,8 @@ public static partial class ProjectLoader
     // internal/core/compileroptions.go GetEffectiveTypeRoots in the pinned oracle.
     private static IReadOnlyList<string> ResolveTypeDirectiveFiles(
         CompilerOptions options,
-        string projectDirectory)
+        string projectDirectory,
+        List<Diagnostic> diagnostics)
     {
         var typeRoots = GetEffectiveTypeRoots(options, projectDirectory);
         var requestedNames = ExpandTypeDirectiveNames(options, typeRoots);
@@ -85,6 +164,19 @@ public static partial class ProjectLoader
             if (resolved is not null && seenFiles.Add(resolved))
             {
                 resolvedFiles.Add(resolved);
+            }
+            else if (resolved is null &&
+                     options.Types is { } explicitTypes &&
+                     explicitTypes.Contains(name, StringComparer.Ordinal) &&
+                     name != "*")
+            {
+                diagnostics.Add(new Diagnostic(
+                    string.Empty,
+                    default,
+                    DiagnosticSeverity.Error,
+                    2688,
+                    DiagnosticMessages.Format(2688, name) +
+                    $"\n  The file is in the program because:\n    Entry point of type library '{name}' specified in compilerOptions"));
             }
         }
 
@@ -381,6 +473,11 @@ public static partial class ProjectLoader
                 }
             }
 
+            if (ResolveTypesVersionsTarget(fullDirectory, info) is { } versionedTarget)
+            {
+                return versionedTarget;
+            }
+
             foreach (var field in new[] { info.Typings, info.Types, info.Main })
             {
                 var resolved = ResolvePackageJsonDeclarationTarget(fullDirectory, field);
@@ -392,6 +489,106 @@ public static partial class ProjectLoader
         }
 
         return ResolveDeclarationFile(Path.Combine(fullDirectory, "index"));
+    }
+
+    private static string? ResolveTypesVersionsTarget(string packageDirectory, PackageJsonInfo info)
+    {
+        if (info.TypesVersions is not { } typesVersions ||
+            typesVersions.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+
+        JsonElement? selected = null;
+        foreach (var versionProperty in typesVersions.EnumerateObject())
+        {
+            if (versionProperty.Name == "*" ||
+                ModuleResolver.IsApplicableTypesVersionRange(versionProperty.Name))
+            {
+                selected = versionProperty.Value;
+                break;
+            }
+        }
+
+        if (selected is not { } paths || paths.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+
+        var packageFile = info.Typings ?? info.Types ?? info.Main ?? "index";
+        var rest = NormalizeTypeVersionsRest(packageFile);
+        JsonElement? matched = null;
+        var matchedStar = string.Empty;
+        var bestPrefix = -1;
+        foreach (var pathProperty in paths.EnumerateObject())
+        {
+            if (string.Equals(pathProperty.Name, rest, StringComparison.Ordinal))
+            {
+                matched = pathProperty.Value;
+                matchedStar = string.Empty;
+                break;
+            }
+
+            var starIndex = pathProperty.Name.IndexOf('*');
+            if (starIndex < 0 || pathProperty.Name.IndexOf('*', starIndex + 1) >= 0)
+            {
+                continue;
+            }
+
+            var prefix = pathProperty.Name[..starIndex];
+            var suffix = pathProperty.Name[(starIndex + 1)..];
+            if (rest.StartsWith(prefix, StringComparison.Ordinal) &&
+                rest.EndsWith(suffix, StringComparison.Ordinal) &&
+                rest.Length >= prefix.Length + suffix.Length &&
+                prefix.Length > bestPrefix)
+            {
+                bestPrefix = prefix.Length;
+                matched = pathProperty.Value;
+                matchedStar = rest[prefix.Length..(rest.Length - suffix.Length)];
+            }
+        }
+
+        if (matched is not { } substitutions || substitutions.ValueKind != JsonValueKind.Array)
+        {
+            return null;
+        }
+
+        foreach (var substitution in substitutions.EnumerateArray())
+        {
+            if (substitution.ValueKind != JsonValueKind.String)
+            {
+                continue;
+            }
+
+            var target = substitution.GetString() ?? string.Empty;
+            target = ReplaceFirstStar(target, matchedStar);
+            var resolved = ResolvePackageJsonDeclarationTarget(packageDirectory, target);
+            if (resolved is not null)
+            {
+                return resolved;
+            }
+        }
+
+        return null;
+    }
+
+    private static string NormalizeTypeVersionsRest(string packageFile)
+    {
+        var normalized = packageFile.Replace('\\', '/');
+        while (normalized.StartsWith("./", StringComparison.Ordinal))
+        {
+            normalized = normalized[2..];
+        }
+
+        return normalized.Length == 0 ? "index" : normalized.TrimStart('/');
+    }
+
+    private static string ReplaceFirstStar(string value, string replacement)
+    {
+        var index = value.IndexOf('*');
+        return index < 0
+            ? value
+            : string.Concat(value.AsSpan(0, index), replacement, value.AsSpan(index + 1));
     }
 
     private static IReadOnlySet<string> CreateTypeDirectiveExportConditions(CompilerOptions options)
@@ -451,6 +648,7 @@ public static partial class ProjectLoader
             return ResolveExportsValue(packageDirectory, mapped, conditions);
         }
 
+        var patterns = new List<JsonProperty>();
         foreach (var property in exports.EnumerateObject())
         {
             var star = property.Name.IndexOf('*');
@@ -459,6 +657,14 @@ public static partial class ProjectLoader
                 continue;
             }
 
+            patterns.Add(property);
+        }
+
+        patterns.Sort(static (left, right) =>
+            ModuleResolver.CompareExportPatternKeys(left.Name, right.Name));
+        foreach (var property in patterns)
+        {
+            var star = property.Name.IndexOf('*');
             var prefix = property.Name[..star];
             var suffix = property.Name[(star + 1)..];
             if (subpath.StartsWith(prefix, StringComparison.Ordinal) &&
@@ -566,8 +772,58 @@ public static partial class ProjectLoader
             return null;
         }
 
-        return ResolveDeclarationFile(candidate);
+        var extension = Path.GetExtension(candidate);
+        if (string.IsNullOrEmpty(extension))
+        {
+            foreach (var implementationExtension in new[] { ".ts", ".tsx", ".mts", ".cts" })
+            {
+                var implementation = candidate + implementationExtension;
+                if (File.Exists(implementation))
+                {
+                    return Path.GetFullPath(implementation);
+                }
+            }
+
+            return ResolveDeclarationFile(candidate);
+        }
+
+        var declaration = ResolveDeclarationFile(candidate);
+        if (declaration is not null)
+        {
+            return declaration;
+        }
+
+        if (File.Exists(candidate) && IsImplementationTypeScriptFile(candidate))
+        {
+            return Path.GetFullPath(candidate);
+        }
+
+        if (!IsDeclarationFilePath(candidate))
+        {
+            var extensionless = candidate[..^extension.Length];
+            foreach (var implementationExtension in extension.Equals(".mjs", StringComparison.OrdinalIgnoreCase)
+                         ? new[] { ".mts" }
+                         : extension.Equals(".cjs", StringComparison.OrdinalIgnoreCase)
+                             ? new[] { ".cts" }
+                             : new[] { ".ts", ".tsx" })
+            {
+                var implementation = extensionless + implementationExtension;
+                if (File.Exists(implementation))
+                {
+                    return Path.GetFullPath(implementation);
+                }
+            }
+        }
+
+        return null;
     }
+
+    private static bool IsImplementationTypeScriptFile(string path) =>
+        !IsDeclarationFilePath(path) &&
+        (path.EndsWith(".ts", StringComparison.OrdinalIgnoreCase) ||
+         path.EndsWith(".tsx", StringComparison.OrdinalIgnoreCase) ||
+         path.EndsWith(".mts", StringComparison.OrdinalIgnoreCase) ||
+         path.EndsWith(".cts", StringComparison.OrdinalIgnoreCase));
 
     private static string? ResolveDeclarationFile(string candidate)
     {
@@ -706,6 +962,49 @@ public static partial class ProjectLoader
     private static string NormalizeSeparators(string path) =>
         path.Replace('/', Path.DirectorySeparatorChar).Replace('\\', Path.DirectorySeparatorChar);
 
+    private static string NormalizeExistingPathCasing(string path)
+    {
+        var fullPath = Path.GetFullPath(path);
+        if (!OperatingSystem.IsWindows())
+        {
+            return fullPath;
+        }
+
+        var root = Path.GetPathRoot(fullPath);
+        if (string.IsNullOrEmpty(root))
+        {
+            return fullPath;
+        }
+
+        var current = root;
+        foreach (var segment in fullPath[root.Length..]
+                     .Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries))
+        {
+            var candidate = Path.Combine(current, segment);
+            string? actual = null;
+            if (Directory.Exists(candidate))
+            {
+                actual = Directory.EnumerateDirectories(current)
+                    .FirstOrDefault(directory => string.Equals(
+                        Path.GetFileName(directory),
+                        segment,
+                        StringComparison.OrdinalIgnoreCase));
+            }
+            else if (File.Exists(candidate))
+            {
+                actual = Directory.EnumerateFiles(current)
+                    .FirstOrDefault(file => string.Equals(
+                        Path.GetFileName(file),
+                        segment,
+                        StringComparison.OrdinalIgnoreCase));
+            }
+
+            current = actual ?? candidate;
+        }
+
+        return current;
+    }
+
     private static IEnumerable<string> EnumerateAncestorDirectories(string projectDirectory)
     {
         var current = Path.GetFullPath(projectDirectory);
@@ -729,7 +1028,8 @@ public static partial class ProjectLoader
         string projectDirectory,
         IReadOnlyList<string>? include,
         IReadOnlyList<string>? exclude,
-        CompilerOptions options)
+        CompilerOptions options,
+        IReadOnlyList<string> literalFiles)
     {
         if (include is { Count: 0 })
         {
@@ -740,17 +1040,19 @@ public static partial class ProjectLoader
             .Select(pattern => NormalizeIncludePattern(pattern, projectDirectory))
             .Select(pattern => ToAbsolutePattern(projectDirectory, pattern))
             .ToArray();
-        var includeDeclarations = includePatterns.Any(static pattern =>
-            pattern.EndsWith(".ts", StringComparison.OrdinalIgnoreCase) ||
-            pattern.EndsWith(".mts", StringComparison.OrdinalIgnoreCase) ||
-            pattern.EndsWith(".cts", StringComparison.OrdinalIgnoreCase) ||
-            pattern.EndsWith(".tsx", StringComparison.OrdinalIgnoreCase));
         var excludePatterns = BuildExcludePatterns(projectDirectory, exclude, options);
         var includeRegexes = includePatterns.Select(static pattern => GlobToRegex(pattern, isExclude: false)).ToArray();
+        var jsonIncludeRegexes = options.EffectiveResolveJsonModule
+            ? includePatterns
+                .Where(static pattern => pattern.EndsWith(".json", StringComparison.Ordinal))
+                .Select(static pattern => GlobToRegex(pattern, isExclude: false))
+                .ToArray()
+            : [];
         var excludeRegexes = excludePatterns.Select(static pattern => GlobToRegex(pattern, isExclude: true)).ToArray();
 
         var searchRoots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var files = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var jsonFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var pattern in includePatterns)
         {
             var firstWildcard = pattern.IndexOfAny('*', '?');
@@ -761,7 +1063,18 @@ public static partial class ProjectLoader
                     includeRegexes.Any(regex => regex.IsMatch(NormalizeAbsolutePattern(exactPath))) &&
                     !excludeRegexes.Any(regex => regex.IsMatch(NormalizeAbsolutePattern(exactPath))))
                 {
-                    files.Add(exactPath);
+                    exactPath = NormalizeExistingPathCasing(exactPath);
+                    if (exactPath.EndsWith(".json", StringComparison.Ordinal))
+                    {
+                        if (jsonIncludeRegexes.Any(regex => regex.IsMatch(NormalizeAbsolutePattern(exactPath))))
+                        {
+                            jsonFiles.Add(exactPath);
+                        }
+                    }
+                    else
+                    {
+                        files.Add(exactPath);
+                    }
                 }
 
                 continue;
@@ -776,7 +1089,7 @@ public static partial class ProjectLoader
                     : Directory.GetCurrentDirectory();
             if (Directory.Exists(root))
             {
-                searchRoots.Add(Path.GetFullPath(root));
+                searchRoots.Add(NormalizeExistingPathCasing(Path.GetFullPath(root)));
             }
         }
 
@@ -784,15 +1097,27 @@ public static partial class ProjectLoader
         {
             foreach (var file in EnumerateFilesPruned(root, includePatterns, excludeRegexes))
             {
-                if ((!file.EndsWith(".ts", StringComparison.OrdinalIgnoreCase) &&
-                     !file.EndsWith(".tsx", StringComparison.OrdinalIgnoreCase) &&
-                     !file.EndsWith(".mts", StringComparison.OrdinalIgnoreCase) &&
-                     !file.EndsWith(".cts", StringComparison.OrdinalIgnoreCase)))
+                if (file.EndsWith(".json", StringComparison.Ordinal))
                 {
+                    var jsonAbsolute = NormalizeAbsolutePattern(Path.GetFullPath(file));
+                    if (jsonIncludeRegexes.Any(regex => regex.IsMatch(jsonAbsolute)) &&
+                        !excludeRegexes.Any(regex => regex.IsMatch(jsonAbsolute)))
+                    {
+                        jsonFiles.Add(Path.GetFullPath(file));
+                    }
+
                     continue;
                 }
 
-                if (!includeDeclarations && IsDeclarationFilePath(file))
+                if ((!file.EndsWith(".ts", StringComparison.Ordinal) &&
+                     !file.EndsWith(".tsx", StringComparison.Ordinal) &&
+                     !file.EndsWith(".mts", StringComparison.Ordinal) &&
+                     !file.EndsWith(".cts", StringComparison.Ordinal) &&
+                     !(options.AllowJs &&
+                       (file.EndsWith(".js", StringComparison.Ordinal) ||
+                        file.EndsWith(".jsx", StringComparison.Ordinal) ||
+                        file.EndsWith(".mjs", StringComparison.Ordinal) ||
+                        file.EndsWith(".cjs", StringComparison.Ordinal)))))
                 {
                     continue;
                 }
@@ -806,7 +1131,154 @@ public static partial class ProjectLoader
             }
         }
 
-        return files.Order(StringComparer.Ordinal).ToArray();
+        var prioritized = ApplyExtensionPriority(files, literalFiles, options);
+        return jsonFiles.Count == 0
+            ? prioritized
+            : prioritized
+                .Concat(jsonFiles)
+                .Distinct(StringComparer.FromComparison(PathComparison))
+                .Order(StringComparer.Ordinal)
+                .ToArray();
+    }
+
+    // Provenance: pinned typescript-go internal/tsoptions/tsconfigparsing.go
+    // getFileNamesFromConfigSpecs, hasFileWithHigherPriorityExtension, and
+    // removeWildcardFilesWithLowerPriorityExtension.
+    private static readonly string[] RemovableSourceExtensions =
+    [
+        ".d.ts", ".d.mts", ".d.cts", ".mjs", ".mts", ".cjs", ".cts",
+        ".ts", ".js", ".tsx", ".jsx", ".json",
+    ];
+
+    private static IReadOnlyList<string> ApplyExtensionPriority(
+        IEnumerable<string> discoveredFiles,
+        IReadOnlyList<string> literalFiles,
+        CompilerOptions options)
+    {
+        var extensionGroups = GetDiscoveryExtensionGroups(options);
+        var pathComparer = StringComparer.FromComparison(PathComparison);
+        var literalMap = new Dictionary<string, string>(pathComparer);
+        foreach (var literalFile in literalFiles)
+        {
+            literalMap[literalFile] = literalFile;
+        }
+
+        var wildcardFiles = new Dictionary<string, string>(pathComparer);
+
+        // ReadDirectory returns ordinal-sorted paths on the file systems used by the
+        // oracle. Preserve that order because extension-priority removal is order-sensitive.
+        foreach (var file in discoveredFiles.Order(StringComparer.Ordinal))
+        {
+            if (HasFileWithHigherPriorityExtension(
+                    file,
+                    extensionGroups,
+                    candidate => literalMap.ContainsKey(candidate) || wildcardFiles.ContainsKey(candidate)))
+            {
+                continue;
+            }
+
+            RemoveWildcardFilesWithLowerPriorityExtension(file, wildcardFiles, extensionGroups);
+            if (!literalMap.ContainsKey(file) && !wildcardFiles.ContainsKey(file))
+            {
+                wildcardFiles[file] = file;
+            }
+        }
+
+        return wildcardFiles.Values.Order(StringComparer.Ordinal).ToArray();
+    }
+
+    private static string[][] GetDiscoveryExtensionGroups(CompilerOptions options)
+    {
+        // Provenance: pinned typescript-go internal/tsoptions/tsconfigparsing.go
+        // GetSupportedExtensions / GetSupportedExtensionsWithJsonIfResolveJsonModule.
+        var groups = new List<string[]>(4);
+        if (options.AllowJs)
+        {
+            groups.Add([".ts", ".tsx", ".d.ts", ".js", ".jsx"]);
+            groups.Add([".cts", ".d.cts", ".cjs"]);
+            groups.Add([".mts", ".d.mts", ".mjs"]);
+        }
+        else
+        {
+            groups.Add([".ts", ".tsx", ".d.ts"]);
+            groups.Add([".cts", ".d.cts"]);
+            groups.Add([".mts", ".d.mts"]);
+        }
+
+        return groups.ToArray();
+    }
+
+    private static bool HasFileWithHigherPriorityExtension(
+        string file,
+        IReadOnlyList<string[]> extensionGroups,
+        Func<string, bool> hasFile)
+    {
+        var extensionGroup = new List<string>();
+        foreach (var group in extensionGroups)
+        {
+            if (group.Any(extension => FileExtensionIs(file, extension)))
+            {
+                extensionGroup.AddRange(group);
+            }
+        }
+
+        foreach (var extension in extensionGroup)
+        {
+            if (FileExtensionIs(file, extension) &&
+                !(extension == ".ts" && file.EndsWith(".d.ts", StringComparison.Ordinal)))
+            {
+                return false;
+            }
+
+            if (hasFile(ChangeExtension(file, extension)))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static void RemoveWildcardFilesWithLowerPriorityExtension(
+        string file,
+        Dictionary<string, string> wildcardFiles,
+        IReadOnlyList<string[]> extensionGroups)
+    {
+        var extensionGroup = new List<string>();
+        foreach (var group in extensionGroups)
+        {
+            if (group.Any(extension => FileExtensionIs(file, extension)))
+            {
+                extensionGroup.AddRange(group);
+            }
+        }
+
+        for (var index = extensionGroup.Count - 1; index >= 0; index--)
+        {
+            var extension = extensionGroup[index];
+            if (FileExtensionIs(file, extension))
+            {
+                return;
+            }
+
+            wildcardFiles.Remove(ChangeExtension(file, extension));
+        }
+    }
+
+    private static bool FileExtensionIs(string path, string extension) =>
+        path.Length > extension.Length && path.EndsWith(extension, StringComparison.Ordinal);
+
+    private static string ChangeExtension(string path, string newExtension)
+    {
+        foreach (var extension in RemovableSourceExtensions)
+        {
+            if (FileExtensionIs(path, extension))
+            {
+                return path[..^extension.Length] + newExtension;
+            }
+        }
+
+        return path + newExtension;
     }
 
     private static IEnumerable<string> EnumerateFilesPruned(
@@ -888,6 +1360,11 @@ public static partial class ProjectLoader
             normalized = normalized[2..];
         }
 
+        if (normalized.Length == 0 || normalized is "." or "./")
+        {
+            return "**/*";
+        }
+
         if (!normalized.Contains('*') && !normalized.Contains('?'))
         {
             var trimmed = normalized.TrimEnd('/');
@@ -908,10 +1385,22 @@ public static partial class ProjectLoader
         return normalized;
     }
 
-    private static string ReplaceConfigDirTemplate(string value, string projectDirectory) =>
-        value.StartsWith("${configDir}", StringComparison.OrdinalIgnoreCase)
-            ? projectDirectory.Replace('\\', '/') + value[12..]
+    private static string ReplaceConfigDirTemplate(string value, string projectDirectory)
+    {
+        if (!value.StartsWith("${configDir}", StringComparison.OrdinalIgnoreCase))
+        {
+            return value;
+        }
+
+        // Provenance: pinned typescript-go internal/tsoptions/tsconfigparsing.go
+        // startsWithConfigDirTemplate gates case-insensitively, while the replacement of
+        // '${configDir}' with './' is case-sensitive and preserves adjacent suffix text.
+        var substituted = value.StartsWith("${configDir}", StringComparison.Ordinal)
+            ? "./" + value[12..]
             : value;
+        return Path.Combine(projectDirectory, substituted.Replace('/', Path.DirectorySeparatorChar))
+            .Replace('\\', '/');
+    }
 
     private static string ToAbsolutePattern(string projectDirectory, string pattern)
     {
@@ -976,6 +1465,11 @@ public static partial class ProjectLoader
 
     private static Regex GlobToRegex(string pattern, bool isExclude)
     {
+        // Provenance: pinned typescript-go internal/vfs/vfsmatch/vfsmatch.go. A `?`
+        // consumes one Unicode scalar rather than one UTF-16 code unit, include wildcards
+        // do not take a leading dot in a path segment, exclude matching may traverse hidden
+        // and package directories, and matching follows the host case sensitivity.
+        const string RuneAtom = "(?:[\\uD800-\\uDBFF][\\uDC00-\\uDFFF]|[^/\\uD800-\\uDFFF])";
         var builder = new System.Text.StringBuilder("^");
         for (var i = 0; i < pattern.Length; i++)
         {
@@ -986,7 +1480,9 @@ public static partial class ProjectLoader
                 if (i + 1 < pattern.Length && pattern[i + 1] == '/')
                 {
                     i++;
-                    builder.Append("(?:(?!(?:node_modules|bower_components|jspm_packages)(?:/|$)|\\.)[^/]+/)*");
+                    builder.Append(isExclude
+                        ? "(?:[^/]+/)*"
+                        : "(?:(?!(?:node_modules|bower_components|jspm_packages)(?:/|$)|\\.)" + RuneAtom + "+/)*");
                 }
                 else
                 {
@@ -996,10 +1492,15 @@ public static partial class ProjectLoader
                 continue;
             }
 
+            if (!isExclude && current is '*' or '?' && (i == 0 || pattern[i - 1] == '/'))
+            {
+                builder.Append("(?!\\.)");
+            }
+
             builder.Append(current switch
             {
-                '*' => "[^/]*",
-                '?' => "[^/]",
+                '*' => RuneAtom + "*",
+                '?' => RuneAtom,
                 _ => Regex.Escape(current.ToString()),
             });
         }
@@ -1010,7 +1511,9 @@ public static partial class ProjectLoader
         }
 
         builder.Append('$');
-        return new Regex(builder.ToString(), RegexOptions.CultureInvariant);
+        var options = RegexOptions.CultureInvariant |
+            (OperatingSystem.IsWindows() ? RegexOptions.IgnoreCase : RegexOptions.None);
+        return new Regex(builder.ToString(), options);
     }
 
     private static string? ReadOptionalString(JsonElement element, string property) =>
@@ -1032,5 +1535,22 @@ public static partial class ProjectLoader
             .Where(static item => item.ValueKind == JsonValueKind.String)
             .Select(static item => item.GetString()!)
             .ToArray();
+    }
+
+    private static string FormatJsonStringArray(IReadOnlyList<string> values)
+    {
+        var buffer = new ArrayBufferWriter<byte>();
+        using (var writer = new Utf8JsonWriter(buffer))
+        {
+            writer.WriteStartArray();
+            foreach (var value in values)
+            {
+                writer.WriteStringValue(value);
+            }
+
+            writer.WriteEndArray();
+        }
+
+        return Encoding.UTF8.GetString(buffer.WrittenSpan);
     }
 }

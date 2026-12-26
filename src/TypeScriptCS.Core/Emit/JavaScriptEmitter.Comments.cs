@@ -279,7 +279,7 @@ public sealed partial class JavaScriptEmitter
         bool spaceBeforeInlineComment = true,
         bool preserveTrailingBlockCommentLineBreak = true)
     {
-        if (!_sourceMayHaveComments)
+        if (_options.RemoveComments || !_sourceMayHaveComments)
         {
             return false;
         }

@@ -189,6 +189,7 @@ public sealed partial class DeclarationEmitter
                 case ConstructorDeclarationSyntax constructor:
                     foreach (var parameter in constructor.Parameters)
                     {
+                        CollectParameterNameReferences(parameter.Name, references, bound, EmptyNameSet);
                         if (parameter.Type is not null)
                         {
                             CollectTypeReferences(parameter.Type, references, bound, EmptyNameSet);
@@ -220,6 +221,7 @@ public sealed partial class DeclarationEmitter
                         .ToHashSet(StringComparer.Ordinal);
                     foreach (var parameter in method.Parameters)
                     {
+                        CollectParameterNameReferences(parameter.Name, references, methodBound, localValues);
                         if (parameter.Type is not null) CollectTypeReferences(parameter.Type, references, methodBound, EmptyNameSet);
                     }
 
@@ -254,6 +256,7 @@ public sealed partial class DeclarationEmitter
 
                     foreach (var parameter in setter.Parameters)
                     {
+                        CollectParameterNameReferences(parameter.Name, references, bound, EmptyNameSet);
                         if (parameter.Type is not null) CollectTypeReferences(parameter.Type, references, bound, EmptyNameSet);
                     }
 
@@ -281,6 +284,7 @@ public sealed partial class DeclarationEmitter
         };
         foreach (var parameter in declaration.Parameters)
         {
+            CollectParameterNameReferences(parameter.Name, references, bound, localValues);
             if (parameter.Name is IdentifierNameSyntax identifier)
             {
                 localValues.Add(identifier.Value);
@@ -311,7 +315,7 @@ public sealed partial class DeclarationEmitter
 
         var returnType = declaration.ReturnType is not null
             ? new SyntaxDeclaredType(declaration.ReturnType)
-            : InferFunctionReturnType(declaration);
+            : InferFunctionReturnTypeWithBindingPatterns(declaration);
         CollectDeclaredTypeReferences(returnType, references, bound, localValues);
     }
 
@@ -367,12 +371,54 @@ public sealed partial class DeclarationEmitter
 
         foreach (var parameter in parameters)
         {
+            CollectParameterNameReferences(parameter.Name, references, bound, EmptyNameSet);
             if (parameter.Type is not null) CollectTypeReferences(parameter.Type, references, bound, EmptyNameSet);
         }
 
         if (returnType is not null)
         {
             CollectTypeReferences(returnType, references, bound, EmptyNameSet);
+        }
+    }
+
+    private void CollectParameterNameReferences(
+        NameSyntax name,
+        HashSet<string> references,
+        HashSet<string> bound,
+        HashSet<string> localValues)
+    {
+        switch (name)
+        {
+            case ComputedPropertyNameSyntax computed:
+                CollectExpressionReferences(computed.Expression, references, EmptyNameSet, bound);
+                break;
+            case ObjectBindingPatternSyntax objectPattern:
+                foreach (var element in objectPattern.Elements)
+                {
+                    if (element.PropertyName is ComputedPropertyNameSyntax computedProperty)
+                    {
+                        CollectExpressionReferences(computedProperty.Expression, references, EmptyNameSet, bound);
+                    }
+
+                    CollectParameterNameReferences(element.Name, references, bound, localValues);
+                    if (element.Initializer is not null)
+                    {
+                        CollectExpressionReferences(element.Initializer, references, localValues, bound);
+                    }
+                }
+
+                break;
+            case ArrayBindingPatternSyntax arrayPattern:
+                foreach (var element in arrayPattern.Elements)
+                {
+                    CollectParameterNameReferences(element.Name, references, bound, localValues);
+                    if (element.Initializer is not null)
+                    {
+                        CollectExpressionReferences(element.Initializer, references, localValues, bound);
+                    }
+                }
+
+                break;
         }
     }
 
@@ -405,11 +451,27 @@ public sealed partial class DeclarationEmitter
                 else
                 {
                     references.Add(named.Name);
+                    var qualifierEnd = named.Name.IndexOf('.');
+                    if (qualifierEnd > 0)
+                    {
+                        references.Add(named.Name[..qualifierEnd]);
+                    }
+                }
+
+                break;
+            case ModuleNamespaceDeclaredType moduleNamespace:
+                if (_sourceFile is not null &&
+                    TryResolveModuleNamespaceAlias(_sourceFile, moduleNamespace.File, out var namespaceAlias))
+                {
+                    references.Add(namespaceAlias);
                 }
 
                 break;
             case ArrayDeclaredType array:
                 CollectDeclaredTypeReferences(array.ElementType, references, bound, localValues);
+                break;
+            case PromiseDeclaredType promise:
+                CollectDeclaredTypeReferences(promise.ElementType, references, bound, localValues);
                 break;
             case ObjectDeclaredType objectType:
                 foreach (var property in objectType.Properties)

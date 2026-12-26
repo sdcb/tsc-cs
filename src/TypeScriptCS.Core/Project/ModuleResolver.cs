@@ -5,6 +5,8 @@ namespace TypeScriptCS.Project;
 public sealed record ResolvedModule(string FilePath, bool IsDeclarationFile, bool MappedFromJavaScript)
 {
     public bool IsJsonFile { get; init; }
+
+    public bool ResolvedUsingTsExtension { get; init; }
 }
 
 /// <summary>
@@ -40,7 +42,16 @@ public sealed class ModuleResolver
         _options = options ?? new CompilerOptions();
     }
 
-    public ResolvedModule? Resolve(string containingFile, string specifier)
+    internal static int CompareExportPatternKeys(string left, string right) =>
+        ResolutionState.ComparePatternKeys(left, right);
+
+    internal static bool IsApplicableTypesVersionRange(string range) =>
+        ResolutionState.IsApplicableVersionRange(range);
+
+    public ResolvedModule? Resolve(
+        string containingFile,
+        string specifier,
+        ModuleFormat resolutionMode = ModuleFormat.None)
     {
         if (string.IsNullOrWhiteSpace(specifier))
         {
@@ -63,7 +74,9 @@ public sealed class ModuleResolver
             return null;
         }
 
-        var state = CreateState(fullContainingFile, containingDirectory);
+        var state = resolutionMode == ModuleFormat.None
+            ? CreateState(fullContainingFile, containingDirectory)
+            : CreateState(fullContainingFile, explicitResolutionMode: true, resolutionMode);
         var result = state.ResolveNodeLike(specifier, containingDirectory, 0);
         return result.Status == ResolutionStatus.Found ? result.Module : null;
     }
@@ -284,27 +297,32 @@ public sealed class ModuleResolver
     {
         packageName = string.Empty;
         rest = string.Empty;
-        var normalized = moduleName.TrimEnd('/');
-        if (string.IsNullOrEmpty(normalized))
+        if (string.IsNullOrEmpty(moduleName))
         {
             return false;
         }
 
-        var segments = normalized.Split('/', StringSplitOptions.None);
-        if (segments.Length == 0 || segments.Any(static segment => segment is "." or ".." or ""))
+        // Provenance: pinned typescript-go internal/module/util.go ParsePackageName.
+        // Package names preserve the subpath verbatim; filesystem candidates perform
+        // dot/empty-segment normalization later, while exports keys retain trailing slashes.
+        var separator = moduleName.IndexOf('/');
+        if (moduleName[0] == '@')
         {
-            return false;
+            var offset = separator + 1;
+            separator = offset < moduleName.Length
+                ? moduleName.IndexOf('/', offset)
+                : -1;
         }
 
-        var packageSegmentCount = segments[0].StartsWith('@') ? 2 : 1;
-        if (segments.Length < packageSegmentCount || segments[0] == "@" || segments[0].Length <= 1 && segments[0].StartsWith('@'))
+        if (separator == -1)
         {
-            return false;
+            packageName = moduleName;
+            return packageName.Length > 0;
         }
 
-        packageName = string.Join('/', segments.Take(packageSegmentCount));
-        rest = string.Join('/', segments.Skip(packageSegmentCount));
-        return true;
+        packageName = moduleName[..separator];
+        rest = moduleName[(separator + 1)..];
+        return packageName.Length > 0;
     }
 
     private enum ResolutionStatus
@@ -336,6 +354,7 @@ public sealed class ModuleResolver
         private readonly bool _exportsPatternTrailers;
         private readonly bool _importsPatternRoot;
         private readonly bool _includeJson;
+        private readonly HashSet<string> _activeImportLookups = new(StringComparer.Ordinal);
 
         public ResolutionState(
             ModuleResolver resolver,
@@ -365,7 +384,7 @@ public sealed class ModuleResolver
 
         public ResolveResult ResolveNodeLike(string name, string containingDirectory, int depth)
         {
-            if (depth > 64 || name.Length == 0)
+            if (depth > 4096 || name.Length == 0)
             {
                 return ResolveResult.Continue;
             }
@@ -383,7 +402,22 @@ public sealed class ModuleResolver
 
                 if (_resolveImports && name.StartsWith('#'))
                 {
-                    var imported = LoadModuleFromImports(name, containingDirectory, depth);
+                    var lookupKey = containingDirectory + "\0" + name;
+                    if (!_activeImportLookups.Add(lookupKey))
+                    {
+                        return ResolveResult.Continue;
+                    }
+
+                    ResolveResult imported;
+                    try
+                    {
+                        imported = LoadModuleFromImports(name, containingDirectory, depth);
+                    }
+                    finally
+                    {
+                        _activeImportLookups.Remove(lookupKey);
+                    }
+
                     if (!imported.ContinueSearching)
                     {
                         return imported;
@@ -405,11 +439,112 @@ public sealed class ModuleResolver
                 }
 
                 var packageResult = LoadModuleFromNearestNodeModulesDirectory(name, containingDirectory, depth);
-                return packageResult;
+                if (!packageResult.ContinueSearching || !Options.HasExplicitTypeRoots)
+                {
+                    return packageResult;
+                }
+
+                return LoadModuleFromTypeRoots(name);
             }
 
+            return LoadRelativeModuleWithRootDirs(name, containingDirectory);
+        }
+
+        private ResolveResult LoadRelativeModuleWithRootDirs(string name, string containingDirectory)
+        {
             var candidate = NormalizePathForCjsResolution(containingDirectory, name);
-            return LoadModuleByRelativeName(candidate, considerPackageJson: true, esmMode: _esmMode);
+            if (Options.RootDirs.Count == 0)
+            {
+                return LoadModuleByRelativeName(candidate, considerPackageJson: true, esmMode: _esmMode);
+            }
+
+            var pathComparison = OperatingSystem.IsWindows()
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal;
+            var containingPath = Path.GetFullPath(containingDirectory);
+            var fullCandidate = Path.GetFullPath(candidate);
+            string? matchedRoot = null;
+            foreach (var configuredRoot in Options.RootDirs)
+            {
+                var root = ResolveRootDirPath(configuredRoot, containingDirectory);
+                if (root is null)
+                {
+                    continue;
+                }
+
+                var rootPrefix = root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) +
+                    Path.DirectorySeparatorChar;
+                if ((containingPath.StartsWith(rootPrefix, pathComparison) ||
+                     string.Equals(containingPath, root, pathComparison)) &&
+                    (matchedRoot is null || root.Length > matchedRoot.Length))
+                {
+                    matchedRoot = root;
+                }
+            }
+
+            if (matchedRoot is null)
+            {
+                return LoadModuleByRelativeName(candidate, considerPackageJson: true, esmMode: _esmMode);
+            }
+
+            var relativePath = Path.GetRelativePath(matchedRoot, fullCandidate);
+            var primary = LoadModuleByRelativeName(fullCandidate, considerPackageJson: true, esmMode: _esmMode);
+            if (!primary.ContinueSearching)
+            {
+                return primary;
+            }
+
+            foreach (var configuredRoot in Options.RootDirs)
+            {
+                var root = ResolveRootDirPath(configuredRoot, containingDirectory);
+                if (root is null || string.Equals(root, matchedRoot, pathComparison))
+                {
+                    continue;
+                }
+
+                string alternateCandidate;
+                try
+                {
+                    alternateCandidate = Path.GetFullPath(Path.Combine(root, relativePath));
+                }
+                catch (Exception exception) when (
+                    exception is ArgumentException or NotSupportedException or PathTooLongException)
+                {
+                    continue;
+                }
+
+                var alternate = LoadModuleByRelativeName(
+                    alternateCandidate,
+                    considerPackageJson: true,
+                    esmMode: _esmMode);
+                if (!alternate.ContinueSearching)
+                {
+                    return alternate;
+                }
+            }
+
+            return ResolveResult.Continue;
+        }
+
+        private string? ResolveRootDirPath(string configuredRoot, string containingDirectory)
+        {
+            try
+            {
+                if (Path.IsPathRooted(configuredRoot))
+                {
+                    return Path.GetFullPath(configuredRoot);
+                }
+
+                var baseDirectory = !string.IsNullOrEmpty(Options.ConfigDirectory)
+                    ? Options.ConfigDirectory
+                    : containingDirectory;
+                return Path.GetFullPath(Path.Combine(baseDirectory, configuredRoot));
+            }
+            catch (Exception exception) when (
+                exception is ArgumentException or NotSupportedException or PathTooLongException)
+            {
+                return null;
+            }
         }
 
         public ResolveResult ResolveTypeReferenceDirective(string typeName, string containingDirectory)
@@ -437,7 +572,7 @@ public sealed class ModuleResolver
 
                 if (Options.HasExplicitTypeRoots)
                 {
-                    var fromFile = LoadModuleFromFile(candidate, _esmMode);
+                    var fromFile = LoadModuleFromFile(candidate, _esmMode, declarationOnly: true);
                     if (!fromFile.ContinueSearching)
                     {
                         return fromFile;
@@ -497,6 +632,50 @@ public sealed class ModuleResolver
             }
 
             return result;
+        }
+
+        private ResolveResult LoadModuleFromTypeRoots(string moduleName)
+        {
+            foreach (var typeRoot in Options.TypeRoots)
+            {
+                if (string.IsNullOrEmpty(typeRoot) || !Directory.Exists(typeRoot))
+                {
+                    continue;
+                }
+
+                var lookupName = typeRoot.Replace('\\', '/').TrimEnd('/')
+                    .EndsWith("/node_modules/@types", StringComparison.OrdinalIgnoreCase)
+                    ? MangleScopedPackageName(moduleName)
+                    : moduleName;
+                string candidate;
+                try
+                {
+                    candidate = Path.GetFullPath(Path.Combine(typeRoot, NormalizeSeparators(lookupName)));
+                }
+                catch (Exception exception) when (
+                    exception is ArgumentException or NotSupportedException or PathTooLongException)
+                {
+                    continue;
+                }
+
+                var fromFile = LoadModuleFromFile(candidate, esmMode: false, declarationOnly: true);
+                if (!fromFile.ContinueSearching)
+                {
+                    return fromFile;
+                }
+
+                var packageInfo = Packages.Get(candidate);
+                var fromDirectory = LoadNodeModuleFromDirectory(
+                    candidate,
+                    packageInfo.Exists ? packageInfo : null,
+                    esmMode: false);
+                if (!fromDirectory.ContinueSearching)
+                {
+                    return fromDirectory;
+                }
+            }
+
+            return ResolveResult.Continue;
         }
 
         private ResolveResult TryResolveConfiguredPath(string name, string containingDirectory)
@@ -596,14 +775,18 @@ public sealed class ModuleResolver
                 return ResolveResult.Continue;
             }
 
+            // Provenance: pinned typescript-go internal/module/resolver.go
+            // loadModuleFromSelfNameReference normalizes package path components, so a
+            // trailing slash on a self-name never becomes an exports subpath trailing slash.
+            var normalizedName = name.TrimEnd('/');
             string subpath;
-            if (string.Equals(name, scope.Name, StringComparison.Ordinal))
+            if (string.Equals(normalizedName, scope.Name, StringComparison.Ordinal))
             {
                 subpath = ".";
             }
-            else if (name.StartsWith(scope.Name + "/", StringComparison.Ordinal))
+            else if (normalizedName.StartsWith(scope.Name + "/", StringComparison.Ordinal))
             {
-                subpath = "./" + name[(scope.Name.Length + 1)..];
+                subpath = "./" + normalizedName[(scope.Name.Length + 1)..];
             }
             else
             {
@@ -653,7 +836,8 @@ public sealed class ModuleResolver
                                     atTypesDirectory,
                                     mangledPackageName,
                                     mangledRest,
-                                    depth);
+                                    depth,
+                                    declarationOnlyExports: true);
                                 if (!typesResult.ContinueSearching)
                                 {
                                     return typesResult;
@@ -679,7 +863,8 @@ public sealed class ModuleResolver
             string nodeModulesDirectory,
             string packageName,
             string rest,
-            int depth)
+            int depth,
+            bool declarationOnlyExports = false)
         {
             string packageDirectory;
             string candidate;
@@ -688,7 +873,10 @@ public sealed class ModuleResolver
                 packageDirectory = Path.GetFullPath(Path.Combine(nodeModulesDirectory, NormalizeSeparators(packageName)));
                 candidate = rest.Length == 0
                     ? packageDirectory
-                    : Path.GetFullPath(Path.Combine(nodeModulesDirectory, NormalizeSeparators(packageName + "/" + rest)));
+                    : Path.TrimEndingDirectorySeparator(
+                        Path.GetFullPath(Path.Combine(
+                            nodeModulesDirectory,
+                            NormalizeSeparators(packageName + "/" + rest))));
             }
             catch (Exception exception) when (exception is ArgumentException or NotSupportedException or PathTooLongException)
             {
@@ -719,7 +907,7 @@ public sealed class ModuleResolver
                 // Exports are higher priority than direct file/subpath lookups and block them
                 // when present (a top-level null exports value still allows fallback).
                 var subpath = rest.Length == 0 ? "." : "./" + rest;
-                return LoadModuleFromExports(rootInfo, subpath, depth);
+                return LoadModuleFromExports(rootInfo, subpath, depth, declarationOnlyExports);
             }
 
             if (rest.Length > 0)
@@ -852,7 +1040,11 @@ public sealed class ModuleResolver
                     continue;
                 }
 
-                var resolved = LoadModuleByRelativeName(candidate, considerPackageJson: true, esmMode: false);
+                var resolved = LoadModuleByRelativeName(
+                    candidate,
+                    considerPackageJson: false,
+                    esmMode: _esmMode &&
+                              string.Equals(packageInfo.Type, "module", StringComparison.Ordinal));
                 if (!resolved.ContinueSearching)
                 {
                     return resolved;
@@ -862,7 +1054,11 @@ public sealed class ModuleResolver
             return ResolveResult.Continue;
         }
 
-        private ResolveResult LoadModuleFromExports(PackageJsonInfo packageInfo, string subpath, int depth)
+        private ResolveResult LoadModuleFromExports(
+            PackageJsonInfo packageInfo,
+            string subpath,
+            int depth,
+            bool declarationOnlyExports = false)
         {
             if (!packageInfo.Exists || !packageInfo.HasActiveExports || packageInfo.Exports is not { } exports)
             {
@@ -890,12 +1086,27 @@ public sealed class ModuleResolver
 
                 if (mainExport is { } target)
                 {
-                    return LoadModuleFromTargetOrImport(target, ".", packageInfo, isImports: false, string.Empty, isPattern: false, ".", depth);
+                    return LoadModuleFromTargetOrImport(
+                        target,
+                        ".",
+                        packageInfo,
+                        isImports: false,
+                        string.Empty,
+                        isPattern: false,
+                        ".",
+                        depth,
+                        declarationOnlyExports);
                 }
             }
             else if (exports.ValueKind == JsonValueKind.Object && IsSubpathObject(exports))
             {
-                return LoadModuleFromExportsOrImports(exports, subpath, isImports: false, packageInfo, depth);
+                return LoadModuleFromExportsOrImports(
+                    exports,
+                    subpath,
+                    isImports: false,
+                    packageInfo,
+                    depth,
+                    declarationOnlyExports);
             }
 
             return ResolveResult.Continue;
@@ -906,12 +1117,22 @@ public sealed class ModuleResolver
             string moduleName,
             bool isImports,
             PackageJsonInfo scope,
-            int depth)
+            int depth,
+            bool declarationOnlyExports = false)
         {
             if (!moduleName.EndsWith('/') && !moduleName.Contains('*') &&
                 lookupTable.TryGetProperty(moduleName, out var exact))
             {
-                return LoadModuleFromTargetOrImport(exact, moduleName, scope, isImports, string.Empty, isPattern: false, moduleName, depth);
+                return LoadModuleFromTargetOrImport(
+                    exact,
+                    moduleName,
+                    scope,
+                    isImports,
+                    string.Empty,
+                    isPattern: false,
+                    moduleName,
+                    depth,
+                    declarationOnlyExports);
             }
 
             var patterns = new List<JsonProperty>();
@@ -933,19 +1154,46 @@ public sealed class ModuleResolver
                     var subpath = moduleName[
                         potentialTarget[..starPosition].Length..
                         (moduleName.Length - (potentialTarget.Length - 1 - starPosition))];
-                    return LoadModuleFromTargetOrImport(pattern.Value, moduleName, scope, isImports, subpath, isPattern: true, potentialTarget, depth);
+                    return LoadModuleFromTargetOrImport(
+                        pattern.Value,
+                        moduleName,
+                        scope,
+                        isImports,
+                        subpath,
+                        isPattern: true,
+                        potentialTarget,
+                        depth,
+                        declarationOnlyExports);
                 }
 
                 if (potentialTarget.EndsWith('*') && moduleName.StartsWith(potentialTarget[..^1], StringComparison.Ordinal))
                 {
                     var subpath = moduleName[(potentialTarget.Length - 1)..];
-                    return LoadModuleFromTargetOrImport(pattern.Value, moduleName, scope, isImports, subpath, isPattern: true, potentialTarget, depth);
+                    return LoadModuleFromTargetOrImport(
+                        pattern.Value,
+                        moduleName,
+                        scope,
+                        isImports,
+                        subpath,
+                        isPattern: true,
+                        potentialTarget,
+                        depth,
+                        declarationOnlyExports);
                 }
 
                 if (moduleName.StartsWith(potentialTarget, StringComparison.Ordinal))
                 {
                     var subpath = moduleName[potentialTarget.Length..];
-                    return LoadModuleFromTargetOrImport(pattern.Value, moduleName, scope, isImports, subpath, isPattern: false, potentialTarget, depth);
+                    return LoadModuleFromTargetOrImport(
+                        pattern.Value,
+                        moduleName,
+                        scope,
+                        isImports,
+                        subpath,
+                        isPattern: false,
+                        potentialTarget,
+                        depth,
+                        declarationOnlyExports);
                 }
             }
 
@@ -960,7 +1208,8 @@ public sealed class ModuleResolver
             string subpath,
             bool isPattern,
             string key,
-            int depth)
+            int depth,
+            bool declarationOnlyExports = false)
         {
             switch (target.ValueKind)
             {
@@ -1005,7 +1254,19 @@ public sealed class ModuleResolver
                         return inputLink;
                     }
 
-                    return LoadFileNameFromPackageJSONField(finalPath, targetString);
+                    var fieldResult = LoadFileNameFromPackageJSONField(
+                        finalPath,
+                        targetString,
+                        declarationOnlyExports);
+                    if (!fieldResult.ContinueSearching &&
+                        targetString.EndsWith('*') &&
+                        fieldResult.Module is { IsDeclarationFile: false } resolvedModule &&
+                        IsImplementationTypeScriptExtension(resolvedModule.FilePath))
+                    {
+                        return ResolveResult.Found(resolvedModule with { ResolvedUsingTsExtension = true });
+                    }
+
+                    return fieldResult;
                 }
 
                 case JsonValueKind.Object:
@@ -1025,7 +1286,8 @@ public sealed class ModuleResolver
                             subpath,
                             isPattern,
                             key,
-                            depth);
+                            depth,
+                            declarationOnlyExports);
                         if (!result.ContinueSearching)
                         {
                             return result;
@@ -1052,7 +1314,8 @@ public sealed class ModuleResolver
                             subpath,
                             isPattern,
                             key,
-                            depth);
+                            depth,
+                            declarationOnlyExports);
                         if (!result.ContinueSearching)
                         {
                             return result;
@@ -1158,9 +1421,15 @@ public sealed class ModuleResolver
                 : null;
             if (packageInfo is not null && packageInfo.Exists && packageInfo.TypesVersions is not null)
             {
+                var typesVersionsRest = NormalizeTypesVersionsRest(packageFile);
+                if (typesVersionsRest.Length == 0)
+                {
+                    typesVersionsRest = "index";
+                }
+
                 var versionsResult = TryLoadTypesVersions(
                     packageInfo,
-                    string.IsNullOrEmpty(packageFile) ? "index" : packageFile);
+                    typesVersionsRest);
                 if (!versionsResult.ContinueSearching)
                 {
                     return versionsResult;
@@ -1209,6 +1478,17 @@ public sealed class ModuleResolver
             return LoadModuleFromFile(Path.Combine(candidateDirectory, "index"), esmMode: false);
         }
 
+        private static string NormalizeTypesVersionsRest(string? packageFile)
+        {
+            var normalized = (packageFile ?? string.Empty).Replace('\\', '/');
+            while (normalized.StartsWith("./", StringComparison.Ordinal))
+            {
+                normalized = normalized[2..];
+            }
+
+            return normalized.TrimStart('/');
+        }
+
         private static string? GetPackageFile(PackageJsonInfo packageInfo)
         {
             if (!string.IsNullOrEmpty(packageInfo.Typings)) return packageInfo.Typings;
@@ -1217,11 +1497,14 @@ public sealed class ModuleResolver
             return null;
         }
 
-        private ResolveResult LoadFileNameFromPackageJSONField(string candidate, string packageJsonValue)
+        private ResolveResult LoadFileNameFromPackageJSONField(
+            string candidate,
+            string packageJsonValue,
+            bool declarationOnly = false)
         {
-            if (IsImplementationTypeScriptExtension(candidate) || IsDeclarationFileName(candidate))
+            if (IsImplementationTypeScriptExtension(candidate))
             {
-                if (File.Exists(candidate))
+                if (!declarationOnly && File.Exists(candidate))
                 {
                     return ResolveResult.Found(CreateResolvedModule(candidate, mappedFromJavaScript: false, isJson: false));
                 }
@@ -1229,12 +1512,22 @@ public sealed class ModuleResolver
                 return ResolveResult.Continue;
             }
 
-            return LoadModuleFromFileNoImplicitExtensions(candidate);
+            if (IsDeclarationFileName(candidate))
+            {
+                return File.Exists(candidate)
+                    ? ResolveResult.Found(CreateResolvedModule(candidate, mappedFromJavaScript: false, isJson: false))
+                    : ResolveResult.Continue;
+            }
+
+            return LoadModuleFromFileNoImplicitExtensions(candidate, declarationOnly);
         }
 
-        private ResolveResult LoadModuleFromFile(string candidate, bool esmMode)
+        private ResolveResult LoadModuleFromFile(
+            string candidate,
+            bool esmMode,
+            bool declarationOnly = false)
         {
-            var replaced = LoadModuleFromFileNoImplicitExtensions(candidate);
+            var replaced = LoadModuleFromFileNoImplicitExtensions(candidate, declarationOnly);
             if (!replaced.ContinueSearching)
             {
                 return replaced;
@@ -1242,13 +1535,15 @@ public sealed class ModuleResolver
 
             if (!esmMode)
             {
-                return TryAddingExtensions(candidate, string.Empty);
+                return TryAddingExtensions(candidate, string.Empty, declarationOnly);
             }
 
             return ResolveResult.Continue;
         }
 
-        private ResolveResult LoadModuleFromFileNoImplicitExtensions(string candidate)
+        private ResolveResult LoadModuleFromFileNoImplicitExtensions(
+            string candidate,
+            bool declarationOnly = false)
         {
             var baseName = Path.GetFileName(candidate);
             if (!baseName.Contains('.'))
@@ -1281,10 +1576,13 @@ public sealed class ModuleResolver
                 extensionless = candidate[..lastDot];
             }
 
-            return TryAddingExtensions(extensionless, originalExtension);
+            return TryAddingExtensions(extensionless, originalExtension, declarationOnly);
         }
 
-        private ResolveResult TryAddingExtensions(string extensionless, string originalExtension)
+        private ResolveResult TryAddingExtensions(
+            string extensionless,
+            string originalExtension,
+            bool declarationOnly = false)
         {
             var directory = Path.GetDirectoryName(extensionless);
             if (!string.IsNullOrEmpty(directory) && !Directory.Exists(directory))
@@ -1298,25 +1596,30 @@ public sealed class ModuleResolver
             switch (normalizedExtension)
             {
                 case ".mjs" or ".mts" or ".d.mts":
-                    candidates = [".mts", ".d.mts"];
+                    candidates = declarationOnly ? [".d.mts"] : [".mts", ".d.mts"];
                     break;
                 case ".cjs" or ".cts" or ".d.cts":
-                    candidates = [".cts", ".d.cts"];
+                    candidates = declarationOnly ? [".d.cts"] : [".cts", ".d.cts"];
                     break;
                 case ".json":
-                    candidates = [".d.json.ts", ".json"];
+                    candidates = declarationOnly ? [".d.json.ts"] : [".d.json.ts", ".json"];
                     break;
                 case ".tsx" or ".jsx":
-                    candidates = [".tsx", ".ts", ".d.ts"];
+                    candidates = declarationOnly ? [".d.ts"] : [".tsx", ".ts", ".d.ts"];
                     break;
                 case ".ts" or ".d.ts" or ".js" or "":
-                    candidates = [".ts", ".tsx", ".d.ts"];
+                    candidates = declarationOnly
+                        ? [".d.ts", ".d.mts", ".d.cts"]
+                        : [".ts", ".tsx", ".d.ts"];
                     break;
                 default:
                     candidates = [$".d{normalizedExtension}.ts"];
                     break;
             }
 
+            var moduleSuffixes = Options.ModuleSuffixes.Count > 0
+                ? Options.ModuleSuffixes
+                : [string.Empty];
             foreach (var candidateExtension in candidates)
             {
                 if (candidateExtension == ".json" && !_includeJson)
@@ -1324,16 +1627,19 @@ public sealed class ModuleResolver
                     continue;
                 }
 
-                var path = extensionless + candidateExtension;
-                if (!File.Exists(path))
+                foreach (var suffix in moduleSuffixes)
                 {
-                    continue;
-                }
+                    var path = extensionless + suffix + candidateExtension;
+                    if (!File.Exists(path))
+                    {
+                        continue;
+                    }
 
-                var resolved = TryResolveFile(path, mappedFromJavaScript, isJson: candidateExtension == ".json");
-                if (resolved is not null)
-                {
-                    return ResolveResult.Found(resolved);
+                    var resolved = TryResolveFile(path, mappedFromJavaScript, isJson: candidateExtension == ".json");
+                    if (resolved is not null)
+                    {
+                        return ResolveResult.Found(resolved);
+                    }
                 }
             }
 
@@ -1384,7 +1690,7 @@ public sealed class ModuleResolver
             return condition.StartsWith("types@", StringComparison.Ordinal) && IsApplicableVersionRange(condition["types@".Length..]);
         }
 
-        private static bool IsApplicableVersionRange(string range)
+        public static bool IsApplicableVersionRange(string range)
         {
             // The pinned oracle uses TypeScript 7.1.0-dev. Supporting wildcard and simple
             // comparison ranges covers the package.json types@ convention without a full semver parser.
@@ -1512,7 +1818,7 @@ public sealed class ModuleResolver
             return count;
         }
 
-        private static int ComparePatternKeys(string left, string right)
+        public static int ComparePatternKeys(string left, string right)
         {
             var leftStar = left.IndexOf('*');
             var rightStar = right.IndexOf('*');
@@ -1573,10 +1879,11 @@ public sealed class ModuleResolver
             path.Length > 0 && (path[^1] == Path.DirectorySeparatorChar || path[^1] == Path.AltDirectorySeparatorChar);
 
         private static bool IsImplementationTypeScriptExtension(string path) =>
-            path.EndsWith(".ts", StringComparison.OrdinalIgnoreCase) ||
-            path.EndsWith(".tsx", StringComparison.OrdinalIgnoreCase) ||
-            path.EndsWith(".mts", StringComparison.OrdinalIgnoreCase) ||
-            path.EndsWith(".cts", StringComparison.OrdinalIgnoreCase);
+            !IsDeclarationFileName(path) &&
+            (path.EndsWith(".ts", StringComparison.OrdinalIgnoreCase) ||
+             path.EndsWith(".tsx", StringComparison.OrdinalIgnoreCase) ||
+             path.EndsWith(".mts", StringComparison.OrdinalIgnoreCase) ||
+             path.EndsWith(".cts", StringComparison.OrdinalIgnoreCase));
 
         private static bool IsDeclarationFileName(string path) =>
             path.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase) ||

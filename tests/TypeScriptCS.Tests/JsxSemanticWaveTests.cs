@@ -8,14 +8,17 @@ namespace TypeScriptCS.Tests;
 public sealed class JsxSemanticWaveTests
 {
     [Fact]
-    public void DynamicImportCallReturnsAnyWithout2304()
+    public void DynamicImportCallReturnsAnyAndReportsMissingModuleWithout2304()
     {
         const string source = "async function f() { return await import(\"inner\"); }\n";
         var (result, diagnostics) = CompileCheck(
             new Dictionary<string, string> { ["index.ts"] = source },
             new Dictionary<string, object?> { ["module"] = "esnext" });
 
-        Assert.Empty(Describe(result, diagnostics));
+        var diagnostic = Assert.Single(Describe(result, diagnostics));
+        Assert.Equal(
+            ("index.ts", 1, 42, 2307, "Cannot find module 'inner' or its corresponding type declarations."),
+            diagnostic);
     }
 
     [Fact]
@@ -243,9 +246,11 @@ public sealed class JsxSemanticWaveTests
     public void ReportsTs17004WhenJsxOptionIsOmitted()
     {
         const string source = """
-            declare namespace JSX {
-                interface Element { }
-                interface IntrinsicElements { div: any; }
+            declare global {
+                namespace JSX {
+                    interface Element { }
+                    interface IntrinsicElements { div: any; }
+                }
             }
             export const el = <div />;
             """;
@@ -253,7 +258,7 @@ public sealed class JsxSemanticWaveTests
             new Dictionary<string, string> { ["index.tsx"] = source });
 
         var diagnostic = Assert.Single(Describe(result, diagnostics));
-        Assert.Equal((5, 19, 17004), (diagnostic.Line, diagnostic.Column, diagnostic.Code));
+        Assert.Equal((7, 19, 17004), (diagnostic.Line, diagnostic.Column, diagnostic.Code));
         Assert.Equal("Cannot use JSX unless the '--jsx' flag is provided.", diagnostic.Message);
     }
 

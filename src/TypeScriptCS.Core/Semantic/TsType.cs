@@ -66,7 +66,13 @@ public abstract class TsType
 
     public override string ToString() => DisplayName;
 
-    protected static object DistinctKey(TsType type) => type is TupleType ? type : type.DisplayName;
+    protected static object DistinctKey(TsType type) => type switch
+    {
+        TupleType => type,
+        ObjectType { GenericSymbol: not null } => type,
+        ObjectType { InstantiationIdentity: not null } => type,
+        _ => type.DisplayName,
+    };
 }
 
 /// <summary>
@@ -126,11 +132,14 @@ public sealed class ErrorType : TsType
 public sealed class LiteralType(
     ExpressionSyntaxValue value,
     PrimitiveType baseType,
-    bool isFresh = false) : TsType
+    bool isFresh = false,
+    string? underlyingValue = null) : TsType
 {
     public string Value { get; } = value.Value;
 
     public PrimitiveType BaseType { get; } = baseType;
+
+    internal string? UnderlyingValue { get; } = underlyingValue;
 
     /// <summary>
     /// Provenance: pinned typescript-go internal/checker/checker.go getWidenedType /
@@ -217,7 +226,8 @@ public sealed class TupleType(
     private string? _displayName;
 
     public override string DisplayName => AliasDisplayName ?? (_displayName ??=
-        $"{(IsReadonly ? "readonly " : string.Empty)}[{string.Join(", ", ElementTypes.Select(static type => type.DisplayName))}]");
+        $"{(IsReadonly ? "readonly " : string.Empty)}[{string.Join(", ", ElementTypes.Select((type, index) =>
+            (IsRestElement(index) ? "..." : string.Empty) + type.DisplayName))}]");
 }
 
 public sealed class UnionType : TsType
@@ -812,14 +822,13 @@ public sealed class UnionType : TsType
             {
                 var current = types[i];
                 var currentRank = ranks[i];
-                var currentSortName = GetUnionSortName(current);
                 var j = i - 1;
                 while (j >= 0)
                 {
                     var comparison = currentRank.CompareTo(ranks[j]);
                     if (comparison == 0)
                     {
-                        comparison = string.CompareOrdinal(currentSortName, GetUnionSortName(types[j]));
+                        comparison = CompareUnionTypesForSort(current, types[j]);
                     }
 
                     if (comparison >= 0)
@@ -875,7 +884,7 @@ public sealed class UnionType : TsType
                 return comparison;
             }
 
-            comparison = string.CompareOrdinal(SortName, other.SortName);
+            comparison = CompareUnionTypesForSort(Type, other.Type);
             return comparison != 0 ? comparison : Order.CompareTo(other.Order);
         }
     }
@@ -952,6 +961,41 @@ public sealed class UnionType : TsType
         EnumType enumType => enumType.Name,
         _ => string.Empty,
     };
+
+    private static int CompareUnionTypesForSort(TsType left, TsType right)
+    {
+        if (left is LiteralType leftLiteral && right is LiteralType rightLiteral &&
+            leftLiteral.BaseType.DisplayName == rightLiteral.BaseType.DisplayName)
+        {
+            if (leftLiteral.BaseType.DisplayName == "string" &&
+                IsPlainStringLiteralValue(leftLiteral.Value) &&
+                IsPlainStringLiteralValue(rightLiteral.Value))
+            {
+                var stringComparison = string.CompareOrdinal(
+                    TypeOperations.Unquote(leftLiteral.Value),
+                    TypeOperations.Unquote(rightLiteral.Value));
+                if (stringComparison != 0)
+                {
+                    return stringComparison;
+                }
+            }
+            else if (leftLiteral.BaseType.DisplayName == "number" &&
+                     TemplateLiteralFormatting.TryParseNumberLiteral(leftLiteral.Value, out var leftNumber) &&
+                     TemplateLiteralFormatting.TryParseNumberLiteral(rightLiteral.Value, out var rightNumber))
+            {
+                var numberComparison = leftNumber.CompareTo(rightNumber);
+                if (numberComparison != 0)
+                {
+                    return numberComparison;
+                }
+            }
+        }
+
+        return string.CompareOrdinal(GetUnionSortName(left), GetUnionSortName(right));
+    }
+
+    private static bool IsPlainStringLiteralValue(string value) =>
+        value.Length > 0 && value[0] is '\'' or '"' or '`';
 }
 
 public sealed class IntersectionType : TsType
@@ -1331,6 +1375,18 @@ public sealed class ObjectType : TsType
 
     /// <summary>True for an object type produced directly from an object literal expression.</summary>
     internal bool IsFreshLiteral { get; init; }
+
+    /// <summary>
+    /// Mirrors pinned typescript-go <c>ObjectFlagsObjectLiteral</c>: true only while the type still
+    /// denotes the object-literal result itself. Widening produces a new anonymous type and clears it.
+    /// </summary>
+    internal bool OriginatesFromObjectLiteral { get; init; }
+
+    /// <summary>True when a fresh object literal contains a spread assignment.</summary>
+    internal bool ContainsSpread { get; init; }
+
+    /// <summary>True for the synthesized type of a JSX attributes object.</summary>
+    internal bool IsJsxAttributes { get; init; }
 
     /// <summary>
     /// True when this object is the resolved form of a mapped type. The distinction matters for
@@ -2012,9 +2068,16 @@ public sealed class FunctionType(
     IReadOnlyList<TypeParameterType>? typeParameters = null,
     TypePredicateInfo? typePredicate = null,
     string? aliasDisplayName = null,
-    bool bivariantParameters = false) : TsType
+    bool bivariantParameters = false,
+    ParameterType? thisParameter = null) : TsType
 {
     public IReadOnlyList<ParameterType> Parameters { get; } = parameters;
+
+    /// <summary>
+    /// Optional signature-level `this` type. It is separate from the ordinary positional
+    /// parameter list (upstream Signature.thisParameter) and does not participate in arity.
+    /// </summary>
+    public ParameterType? ThisParameter { get; } = thisParameter;
 
     public TsType ReturnType { get; } = returnType;
 
@@ -2047,7 +2110,13 @@ public sealed class FunctionType(
                 return AliasDisplayName;
             }
 
-            var parameters = string.Join(", ", Parameters.Select(static parameter =>
+            IEnumerable<ParameterType> displayParameters = Parameters;
+            if (ThisParameter is not null)
+            {
+                displayParameters = displayParameters.Prepend(ThisParameter);
+            }
+
+            var parameters = string.Join(", ", displayParameters.Select(static parameter =>
                 $"{(parameter.IsRest ? "..." : string.Empty)}{parameter.Name}{(parameter.IsOptional ? "?" : string.Empty)}: {FormatParameterType(parameter)}"));
             var typeParameters = TypeParameters is { Count: > 0 }
                 ? $"<{string.Join(", ", TypeParameters.Select(FormatTypeParameter))}>"
@@ -2156,7 +2225,7 @@ public sealed class ConstructorType(
 
     public override bool IsObjectLike => true;
 
-    public override string DisplayName => $"new {Name ?? "anonymous"}({string.Join(", ", Parameters.Select(static parameter => $"{parameter.Name}: {parameter.Type.DisplayName}"))}) => {InstanceType.DisplayName}";
+    public override string DisplayName => $"new {(Name is null ? string.Empty : Name + " ")}({string.Join(", ", Parameters.Select(static parameter => $"{parameter.Name}: {parameter.Type.DisplayName}"))}) => {InstanceType.DisplayName}";
 }
 
 public sealed class TypeParameterType(
@@ -2633,6 +2702,9 @@ public static class TypeRelations
     private static bool t_strictNullChecks;
 
     private static readonly ConditionalWeakTable<SemanticDiagnosticContext, StrongBox<bool>> StrictFunctionTypesByContext = new();
+
+    [ThreadStatic]
+    private static int t_targetIntersectionRelationDepth;
 
     [ThreadStatic]
     private static SemanticDiagnosticContext? t_lastStrictFunctionTypesContext;
@@ -3179,6 +3251,14 @@ public static class TypeRelations
         failure = null;
         if (t_relationDepth >= MaxRelationRecursionDepth)
         {
+            var depthLimitedSource = MaterializeIfDeferred(rawSource);
+            var depthLimitedTarget = MaterializeIfDeferred(rawTarget);
+            if (IsDepthLimitLeafRelationType(depthLimitedSource) &&
+                IsDepthLimitLeafRelationType(depthLimitedTarget))
+            {
+                return IsAssignableToCore(rawSource, rawTarget, active, out failure);
+            }
+
             return true;
         }
 
@@ -3203,6 +3283,9 @@ public static class TypeRelations
             t_relationDepth--;
         }
     }
+
+    private static bool IsDepthLimitLeafRelationType(TsType type) =>
+        type is PrimitiveType or LiteralType or EnumType or ErrorType;
 
     private static bool IsAssignableToCore(TsType rawSource, TsType rawTarget, HashSet<ComparisonPair> active, out RelationFailure? failure)
     {
@@ -3286,6 +3369,15 @@ public static class TypeRelations
 
         if (source.IsAny || target.IsAny || source.IsNever || target is PrimitiveType { DisplayName: "unknown" })
         {
+            // Provenance: pinned typescript-go internal/checker/relater.go isSimpleTypeRelatedTo
+            // rejects any-to-never (unless the source is an error type, which suppresses cascades).
+            if (target is PrimitiveType { IsNever: true } &&
+                source is not (ErrorType or PrimitiveType { IsNever: true }))
+            {
+                failure = Mismatch(source, target);
+                return false;
+            }
+
             return true;
         }
 
@@ -3310,26 +3402,9 @@ public static class TypeRelations
             IsDefinitelyNonNullable(source))
         {
             TsType? nonNullish = null;
-            var nonNullishCount = 0;
-            var nullableTypes = nullableTarget.Types;
-            for (var i = 0; i < nullableTypes.Count; i++)
+            if (CountNonNullableUnionConstituents(nullableTarget, ref nonNullish) == 1 && nonNullish is not null)
             {
-                var type = nullableTypes[i];
-                if (type is PrimitiveType { DisplayName: "null" or "undefined" })
-                {
-                    continue;
-                }
-
-                nonNullish = type;
-                if (++nonNullishCount > 1)
-                {
-                    break;
-                }
-            }
-
-            if (nonNullishCount == 1)
-            {
-                target = nonNullish!;
+                target = nonNullish;
             }
         }
 
@@ -3371,6 +3446,15 @@ public static class TypeRelations
         if (source is PrimitiveType { DisplayName: "undefined" } && target is PrimitiveType { DisplayName: "void" })
         {
             return true;
+        }
+
+        // Provenance: pinned typescript-go internal/checker/relater.go isRelatedTo /
+        // isWeakType / hasCommonProperties. A weak target has only optional properties and no
+        // index or call/construct signatures; sources with apparent properties or signatures
+        // must share a known property with it.
+        if (TryCheckWeakTypeFailure(source, target, out failure))
+        {
+            return false;
         }
 
         if (source is PrimitiveType boxablePrimitive &&
@@ -3545,15 +3629,22 @@ public static class TypeRelations
                     return true;
                 }
 
-                if (targetMemberFailure is { Chain.Count: > 0 } &&
-                    source is FunctionType &&
-                    (type is FunctionType || type is ObjectType { CallSignatures.Count: > 0 }))
+                if (targetMemberFailure is not null &&
+                    ((source is FunctionType &&
+                      (type is FunctionType || type is ObjectType { CallSignatures.Count: > 0 })) ||
+                     (source is ConstructorType &&
+                      (type is ConstructorType || type is ObjectType { ConstructSignatures.Count: > 0 }))))
                 {
-                    var score = targetMemberFailure.Chain.Count;
-                    if (score > bestNestedScore)
+                    var plainNestedFailure = Mismatch(source, type);
+                    if (targetMemberFailure.Chain.Count > 0 ||
+                        !string.Equals(targetMemberFailure.Message, plainNestedFailure.Message, StringComparison.Ordinal))
                     {
-                        bestNestedScore = score;
-                        bestNestedFailure = targetMemberFailure;
+                        var score = targetMemberFailure.Chain.Count;
+                        if (score > bestNestedScore)
+                        {
+                            bestNestedScore = score;
+                            bestNestedFailure = targetMemberFailure;
+                        }
                     }
                 }
 
@@ -3811,7 +3902,18 @@ public static class TypeRelations
         {
             if (target is LiteralType targetLiteral)
             {
-                if (literal.Value == targetLiteral.Value && literal.BaseType == targetLiteral.BaseType)
+                if (literal.BaseType == targetLiteral.BaseType &&
+                    (literal.Value == targetLiteral.Value ||
+                     literal.UnderlyingValue is { } underlying &&
+                     underlying == targetLiteral.Value ||
+                     ShareNominalStringEnumUnderlyingValue(literal, targetLiteral) ||
+                     literal.BaseType == PrimitiveType.Number &&
+                     targetLiteral.UnderlyingValue is { } targetUnderlying &&
+                     literal.Value == targetUnderlying ||
+                     literal.BaseType == PrimitiveType.Number &&
+                     TryGetNumber(literal, out var sourceNumber) &&
+                     TryGetNumber(targetLiteral, out var targetNumber) &&
+                     sourceNumber == targetNumber))
                 {
                     return true;
                 }
@@ -3865,9 +3967,12 @@ public static class TypeRelations
                 return IsAssignableTo(constrainedSource.ActualConstraint, target, active, out failure);
             }
 
-            if (source is EnumType sourceEnum && target is LiteralType { BaseType.DisplayName: "number" } numberLiteral &&
-                TryParseNumber(numberLiteral.Value, out var literalValue) && !sourceEnum.HasUnknownValues &&
-                sourceEnum.KnownNumericValues.Count > 0 && sourceEnum.KnownNumericValues.All(v => Math.Abs(v - literalValue) < double.Epsilon))
+            if (source is EnumType sourceEnum &&
+                target is LiteralType { BaseType.DisplayName: "number" } numberLiteral &&
+                !sourceEnum.HasUnknownValues &&
+                sourceEnum.KnownNumericValues.Count > 0 &&
+                TryGetEnumMemberNumericTargetValue(sourceEnum, numberLiteral, out var literalValue) &&
+                sourceEnum.KnownNumericValues.All(v => Math.Abs(v - literalValue) < double.Epsilon))
             {
                 return true;
             }
@@ -4076,13 +4181,21 @@ public static class TypeRelations
         {
             if (target is IntersectionType targetIntersection)
             {
-                foreach (var type in targetIntersection.Types)
+                t_targetIntersectionRelationDepth++;
+                try
                 {
-                    if (!IsAssignableTo(source, type, active, out var itemFailure))
+                    foreach (var type in targetIntersection.Types)
                     {
-                        failure = WrapIntersectionFailure(source, target, itemFailure ?? Mismatch(source, target));
-                        return false;
+                        if (!IsAssignableTo(source, type, active, out var itemFailure))
+                        {
+                            failure = WrapIntersectionFailure(source, target, itemFailure ?? Mismatch(source, target));
+                            return false;
+                        }
                     }
+                }
+                finally
+                {
+                    t_targetIntersectionRelationDepth--;
                 }
 
                 return true;
@@ -4156,6 +4269,15 @@ public static class TypeRelations
 
                 if (target is TupleType targetTuple)
                 {
+                    if (sourceArray.IsReadonly && !targetTuple.IsReadonly)
+                    {
+                        failure = new RelationFailure(
+                            $"Type '{source.DisplayName}' is not assignable to type '{target.DisplayName}'.",
+                            [$"  The type '{source.DisplayName}' is 'readonly' and cannot be assigned to the mutable type '{target.DisplayName}'."],
+                            4104);
+                        return false;
+                    }
+
                     if (sourceArray.ElementType is UnionType { FreshLiteralElements: { } literalElements })
                     {
                         var missingRequiredElement = false;
@@ -4203,7 +4325,9 @@ public static class TypeRelations
                         return true;
                     }
 
-                    if (targetTuple.ElementTypes.Count == 1 && targetTuple.ElementTypes[0] is ArrayType targetRest)
+                    if (targetTuple.ElementTypes.Count == 1 &&
+                        targetTuple.IsRestElement(0) &&
+                        targetTuple.ElementTypes[0] is ArrayType targetRest)
                     {
                         if (IsAssignableTo(sourceArray.ElementType, targetRest.ElementType, active, out var restFailure))
                         {
@@ -4211,6 +4335,23 @@ public static class TypeRelations
                         }
 
                         failure = ArrayFailure(source, target, restFailure);
+                        return false;
+                    }
+
+                    var requiredTargetElementCount = 0;
+                    for (var requiredIndex = 0; requiredIndex < targetTuple.ElementTypes.Count; requiredIndex++)
+                    {
+                        if (!targetTuple.IsOptionalElement(requiredIndex) && !targetTuple.IsRestElement(requiredIndex))
+                        {
+                            requiredTargetElementCount++;
+                        }
+                    }
+
+                    if (requiredTargetElementCount > 0)
+                    {
+                        failure = new RelationFailure(
+                            Mismatch(source, target).Message,
+                            [$"  Target requires {requiredTargetElementCount} element(s) but source may have fewer."]);
                         return false;
                     }
 
@@ -4244,9 +4385,18 @@ public static class TypeRelations
             {
                 if (target is ArrayType targetArray)
                 {
+                    if (sourceTuple.IsReadonly && !targetArray.IsReadonly)
+                    {
+                        failure = new RelationFailure(
+                            $"Type '{source.DisplayName}' is not assignable to type '{target.DisplayName}'.",
+                            [$"  The type '{source.DisplayName}' is 'readonly' and cannot be assigned to the mutable type '{target.DisplayName}'."],
+                            4104);
+                        return false;
+                    }
+
                     for (var i = 0; i < sourceTuple.ElementTypes.Count; i++)
                     {
-                        var element = i == sourceTuple.ElementTypes.Count - 1 && sourceTuple.ElementTypes[i] is ArrayType restElement
+                        var element = sourceTuple.IsRestElement(i) && sourceTuple.ElementTypes[i] is ArrayType restElement
                             ? restElement.ElementType
                             : sourceTuple.ElementTypes[i];
                         if (!IsAssignableTo(element, targetArray.ElementType, active, out var elementFailure))
@@ -4261,6 +4411,15 @@ public static class TypeRelations
 
                 if (target is TupleType targetTuple)
                 {
+                    if (sourceTuple.IsReadonly && !targetTuple.IsReadonly)
+                    {
+                        failure = new RelationFailure(
+                            $"Type '{source.DisplayName}' is not assignable to type '{target.DisplayName}'.",
+                            [$"  The type '{source.DisplayName}' is 'readonly' and cannot be assigned to the mutable type '{target.DisplayName}'."],
+                            4104);
+                        return false;
+                    }
+
                     var sourceTupleInfo = ExpandTupleRestElements(sourceTuple);
                     var targetTupleInfo = ExpandTupleRestElements(targetTuple);
                     if (targetTupleInfo.RestArrayIndex >= 0)
@@ -4431,7 +4590,7 @@ public static class TypeRelations
                     TsType tupleElementType = sourceTuple.ElementTypes.Count == 0
                         ? PrimitiveType.Never
                         : new UnionType(sourceTuple.ElementTypes.Select((element, index) =>
-                            index == sourceTuple.ElementTypes.Count - 1 && element is ArrayType restElement
+                            sourceTuple.IsRestElement(index) && element is ArrayType restElement
                                 ? restElement.ElementType
                                 : element));
                     if (IsArrayLikeTargetAssignableTo(sourceTuple, tupleElementType, targetTupleObject, active))
@@ -4608,13 +4767,16 @@ public static class TypeRelations
                 var targetSignature = targetConstructable.ConstructSignatures[0];
                 failure = new RelationFailure(
                     Mismatch(source, target).Message,
-                    [$"  Type '{source.DisplayName}' provides no match for the signature '{FormatNoMatchConstructSignature(targetSignature)}'."]);
+                    [$"  Type '{FormatDiagnosticTypeDisplay(source)}' provides no match for the signature '{FormatNoMatchConstructSignature(targetSignature)}'."]);
                 return false;
             }
 
             if (source is ConstructorType sourceConstructorType &&
                 target is ObjectType targetConstructableObject &&
-                targetConstructableObject.ConstructSignatures.Count > 0)
+                targetConstructableObject.ConstructSignatures.Count > 0 &&
+                targetConstructableObject.CallSignatures.Count == 0 &&
+                targetConstructableObject.Properties.Count == 0 &&
+                targetConstructableObject.IndexSignatures.Count == 0)
             {
                 return AreConstructSignaturesAssignableTo(
                     [sourceConstructorType],
@@ -4623,6 +4785,22 @@ public static class TypeRelations
                     targetConstructableObject,
                     active,
                     out failure);
+            }
+
+            if (source is ConstructorType mixedConstructorSource &&
+                target is ObjectType mixedConstructorTarget &&
+                mixedConstructorTarget.ConstructSignatures.Count > 0 &&
+                (mixedConstructorTarget.CallSignatures.Count > 0 ||
+                 mixedConstructorTarget.Properties.Count > 0 ||
+                 mixedConstructorTarget.IndexSignatures.Count > 0))
+            {
+                var sourceView = CreateFunctionLikeRelationView(null, mixedConstructorSource);
+                return IsObjectAssignableTo(
+                    sourceView,
+                    mixedConstructorTarget,
+                    active,
+                    out failure,
+                    enforceLoneConstructSignature: true);
             }
 
             // A function type is structurally related to object targets through its apparent
@@ -4665,6 +4843,17 @@ public static class TypeRelations
                 if (targetCallableObject.Name == "Function")
                 {
                     return true;
+                }
+
+                if (targetCallableObject.ConstructSignatures.Count > 0)
+                {
+                    var sourceView = CreateFunctionLikeRelationView(sourceCallableFunction, null);
+                    return IsObjectAssignableTo(
+                        sourceView,
+                        targetCallableObject,
+                        active,
+                        out failure,
+                        enforceLoneConstructSignature: true);
                 }
 
                 RelationFailure? callableFailure = null;
@@ -4960,25 +5149,106 @@ public static class TypeRelations
 
         foreach (var targetSignature in target.IndexSignatures)
         {
-            var matching = sources
-                .OfType<ObjectType>()
-                .SelectMany(static obj => obj.IndexSignatures.Select(signature => (Owner: obj, Signature: signature)))
-                .Where(item => item.Signature.KeyType.DisplayName == targetSignature.KeyType.DisplayName)
-                .ToArray();
             var targetIndexType = BindMemberThis(targetSignature.ValueType, target, bindTargetThis);
-            if (matching.Length > 0 && !matching.Any(item =>
-                    IsAssignableTo(
-                        BindMemberThis(item.Signature.ValueType, item.Owner, CanBindReceiverThis(item.Owner)),
-                        targetIndexType,
-                        active,
-                        out _)))
+
+            // Provenance: pinned typescript-go internal/checker/relater.go
+            // typeRelatedToIndexInfo/membersRelatedToIndexInfo. Intersection
+            // constituents have no single inferred index signature: every
+            // applicable constituent index signature and every applicable
+            // property in the combined intersection must relate to the target
+            // index value type.
+            foreach (var sourceObject in sources.OfType<ObjectType>())
             {
-                failure = Mismatch(source, target);
-                return false;
+                var nonInferable = sourceObject.GenericSymbol is InterfaceSymbol or ClassSymbol &&
+                    !sourceObject.IndexSignatures.Any(signature =>
+                        IsApplicableIndexKey(signature.KeyType, targetSignature.KeyType, active));
+                if (nonInferable)
+                {
+                    failure = new RelationFailure(
+                        Mismatch(source, target).Message,
+                        [$"  Index signature for type '{targetSignature.KeyType.DisplayName}' is missing in type '{source.DisplayName}'."]);
+                    return false;
+                }
+
+                foreach (var sourceSignature in sourceObject.IndexSignatures)
+                {
+                    if (!IsApplicableIndexKey(sourceSignature.KeyType, targetSignature.KeyType, active))
+                    {
+                        continue;
+                    }
+
+                    var sourceIndexType = BindMemberThis(
+                        sourceSignature.ValueType,
+                        sourceObject,
+                        CanBindReceiverThis(sourceObject));
+                    if (!IsAssignableTo(sourceIndexType, targetIndexType, active, out var indexFailure))
+                    {
+                        failure = indexFailure is null
+                            ? Mismatch(source, target)
+                            : NestFailure(Mismatch(source, target), indexFailure);
+                        return false;
+                    }
+                }
+
+                foreach (var sourceProperty in sourceObject.Properties)
+                {
+                    if (!IsApplicablePropertyName(sourceProperty.Name, targetSignature.KeyType))
+                    {
+                        continue;
+                    }
+
+                    var sourcePropertyType = GetRelationPropertyType(
+                        sourceObject,
+                        sourceProperty,
+                        CanBindReceiverThis(sourceObject));
+                    if (!IsAssignableTo(sourcePropertyType, targetIndexType, active, out var propertyFailure))
+                    {
+                        var outer = Mismatch(source, target);
+                        var lines = new List<string>
+                        {
+                            $"  Property '{sourceProperty.Name}' is incompatible with index signature.",
+                        };
+                        if (propertyFailure is not null)
+                        {
+                            lines.Add("    " + propertyFailure.Message);
+                            lines.AddRange(propertyFailure.Chain.Select(static line => "    " + line));
+                        }
+
+                        failure = new RelationFailure(outer.Message, lines, outer.PreferredCode);
+                        return false;
+                    }
+                }
             }
         }
 
         return AreIntersectionSignaturesAssignableToObject(source, sources, target, active, out failure);
+    }
+
+    private static bool IsApplicableIndexKey(
+        TsType sourceKey,
+        TsType targetKey,
+        HashSet<ComparisonPair> active)
+    {
+        var sourceName = Materialize(sourceKey).DisplayName;
+        var targetName = Materialize(targetKey).DisplayName;
+        if (targetName == "string")
+        {
+            return sourceName is "string" or "number";
+        }
+
+        if (targetName == "number")
+        {
+            return sourceName == "number";
+        }
+
+        return IsAssignableTo(sourceKey, targetKey, active, out _);
+    }
+
+    private static bool IsApplicablePropertyName(string propertyName, TsType targetKey)
+    {
+        var targetName = Materialize(targetKey).DisplayName;
+        return targetName == "string" ||
+            targetName == "number" && TryGetNumericPropertyIndex(propertyName, out _);
     }
 
     internal static TsType Materialize(TsType type)
@@ -5079,7 +5349,7 @@ public static class TypeRelations
     }
 
     private static string FormatDiagnosticTypeDisplay(TsType type) =>
-        type is ConstructorType { Name: null } anonymousConstructor
+        type is ConstructorType { Name: null or "anonymous" } anonymousConstructor
             ? FormatConstructorSignatureDisplay(anonymousConstructor)
             : type.DisplayName;
 
@@ -5237,6 +5507,30 @@ public static class TypeRelations
                 ? Mismatch(source, target)
                 : NestFailure(Mismatch(source, target), constraintFailure);
             return false;
+        }
+
+        // Provenance: pinned typescript-go internal/checker/relater.go
+        // mappedTypeRelatedTo. Key remapping expressions must align exactly after
+        // substituting the source mapped parameter with the target parameter.
+        if (source.NameType is not null || target.NameType is not null)
+        {
+            if (source.NameType is null || target.NameType is null)
+            {
+                failure = Mismatch(source, target);
+                return false;
+            }
+
+            var nameMapper = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance)
+            {
+                [source.Parameter.Identity] = target.Parameter,
+            };
+            var alignedSourceName = Substitute(source.NameType, nameMapper);
+            var alignedTargetName = Substitute(target.NameType, nameMapper);
+            if (!AreIdentical(alignedSourceName, alignedTargetName))
+            {
+                failure = Mismatch(source, target);
+                return false;
+            }
         }
 
         var sourceValue = source.ValueType ?? PrimitiveType.Any;
@@ -6765,6 +7059,41 @@ public static class TypeRelations
         };
     }
 
+    private static int CountNonNullableUnionConstituents(
+        TsType rawType,
+        ref TsType? onlyConstituent,
+        int depth = 0)
+    {
+        if (depth > 16)
+        {
+            return 2;
+        }
+
+        var type = MaterializeIfDeferred(rawType);
+        if (type is PrimitiveType { DisplayName: "null" or "undefined" })
+        {
+            return 0;
+        }
+
+        if (type is UnionType union)
+        {
+            var count = 0;
+            foreach (var member in union.Types)
+            {
+                count += CountNonNullableUnionConstituents(member, ref onlyConstituent, depth + 1);
+                if (count > 1)
+                {
+                    return 2;
+                }
+            }
+
+            return count;
+        }
+
+        onlyConstituent ??= type;
+        return 1;
+    }
+
     private static RelationFailure WrapIntersectionFailure(TsType source, TsType target, RelationFailure itemFailure)
     {
         var outer = Mismatch(source, target);
@@ -7251,7 +7580,7 @@ public static class TypeRelations
             callSignatures: function is null ? null : [function]);
         if (constructor is not null)
         {
-            view.AliasDisplayName = constructor.DisplayName;
+            view.AliasDisplayName = FormatDiagnosticTypeDisplay(constructor);
         }
 
         return view;
@@ -7395,15 +7724,37 @@ public static class TypeRelations
                     continue;
                 }
 
-                if (!IsAssignableTo(BindMemberThis(property.Type, source, bindSourceThis), targetIndexType, active, out var indexFailure))
+                var propertyType = BindMemberThis(property.Type, source, bindSourceThis);
+                if (StrictNullChecks && property.IsOptional && !ExactOptionalPropertyTypes)
                 {
-                    failure = indexFailure is null
-                        ? Mismatch(source, target)
-                        : new RelationFailure(
-                            Mismatch(source, target).Message,
-                            new[] { $"  Types of property '{property.Name}' are incompatible." }
-                                .Concat(indexFailure.Chain.Select(static line => "  " + line)).ToArray(),
-                            2322);
+                    if (targetSignature.KeyType.DisplayName == "number")
+                    {
+                        if (!ContainsUndefinedForRelation(propertyType))
+                        {
+                            propertyType = new UnionType([propertyType, PrimitiveType.Undefined]);
+                        }
+                    }
+                    else
+                    {
+                        propertyType = RemoveUndefinedForRelation(propertyType);
+                    }
+                }
+
+                if (!IsAssignableTo(propertyType, targetIndexType, active, out var indexFailure))
+                {
+                    if (indexFailure is null)
+                    {
+                        failure = Mismatch(source, target);
+                        return false;
+                    }
+
+                    var indexChain = new List<string>
+                    {
+                        $"  Property '{property.Name}' is incompatible with index signature.",
+                        $"    Type '{propertyType.DisplayName}' is not assignable to type '{targetIndexType.DisplayName}'.",
+                    };
+                    indexChain.AddRange(indexFailure.Chain.Select(static line => "    " + line));
+                    failure = new RelationFailure(Mismatch(source, target).Message, indexChain.ToArray(), 2322);
                     return false;
                 }
             }
@@ -7584,6 +7935,41 @@ public static class TypeRelations
         }
 
         return true;
+    }
+
+    private static TsType RemoveUndefinedForRelation(TsType rawType)
+    {
+        var type = Materialize(rawType);
+        if (type is PrimitiveType { DisplayName: "undefined" })
+        {
+            return PrimitiveType.Never;
+        }
+
+        if (type is not UnionType union)
+        {
+            return type;
+        }
+
+        var remaining = union.Types
+            .Where(static member => Materialize(member) is not PrimitiveType { DisplayName: "undefined" })
+            .ToArray();
+        return remaining.Length switch
+        {
+            0 => PrimitiveType.Never,
+            1 => remaining[0],
+            _ => UnionType.CreateFromResolvedTypes(remaining),
+        };
+    }
+
+    private static bool ContainsUndefinedForRelation(TsType rawType)
+    {
+        var type = Materialize(rawType);
+        return type switch
+        {
+            PrimitiveType { DisplayName: "undefined" } => true,
+            UnionType union => union.Types.Any(ContainsUndefinedForRelation),
+            _ => false,
+        };
     }
 
     private static bool ShouldReportUnmatchedPropertyError(ObjectType source, ObjectType target)
@@ -7768,6 +8154,154 @@ public static class TypeRelations
         return false;
     }
 
+    private static bool TryCheckWeakTypeFailure(
+        TsType source,
+        TsType target,
+        out RelationFailure? failure)
+    {
+        failure = null;
+        if (t_targetIntersectionRelationDepth > 0)
+        {
+            return false;
+        }
+
+        if (target is not ObjectType targetObject || !IsWeakObjectType(targetObject))
+        {
+            return false;
+        }
+
+        if (source is UnionType or IntersectionType or TypeParameterType or EnumType or ConditionalType or
+            DeferredType or KeyOfType or IndexedAccessType or
+            PrimitiveType { DisplayName: "object" or "null" or "undefined" or "void" or "never" })
+        {
+            return false;
+        }
+
+        IReadOnlyList<TsProperty>? sourceProperties = null;
+        var hasCallableSignature = false;
+        switch (source)
+        {
+            case ObjectType sourceObject:
+                sourceProperties = sourceObject.Properties;
+                hasCallableSignature =
+                    sourceObject.CallSignatures.Count > 0 ||
+                    sourceObject.ConstructSignatures.Count > 0;
+                if (sourceObject.IsJsxAttributes && sourceProperties.Any(static property => property.Name.Contains('-')))
+                {
+                    return false;
+                }
+
+                break;
+            case FunctionType or ConstructorType:
+                hasCallableSignature = true;
+                break;
+            case LiteralType literal:
+                if (TryGetPrimitiveApparentType(literal.BaseType, out var literalApparent))
+                {
+                    sourceProperties = literalApparent.Properties;
+                }
+
+                break;
+            case PrimitiveType primitive:
+                if (TryGetPrimitiveApparentType(primitive, out var primitiveApparent))
+                {
+                    sourceProperties = primitiveApparent.Properties;
+                }
+
+                break;
+            default:
+                return false;
+        }
+
+        var hasProperties = sourceProperties is { Count: > 0 };
+        if (!hasProperties && !hasCallableSignature)
+        {
+            return false;
+        }
+
+        if (hasProperties && SharesWeakProperty(sourceProperties!, targetObject.Properties))
+        {
+            return false;
+        }
+
+        if (hasCallableSignature && TargetHasCallableProperty(targetObject.Properties))
+        {
+            return false;
+        }
+
+        failure = new RelationFailure(
+            DiagnosticMessages.Format(2559, source.DisplayName, targetObject.DisplayName),
+            [],
+            2559);
+        return true;
+    }
+
+    internal static bool IsWeakType(TsType type) =>
+        Materialize(type) is ObjectType objectType && IsWeakObjectType(objectType);
+
+    private static bool IsWeakObjectType(ObjectType type)
+    {
+        var properties = type.Properties;
+        if (properties.Count == 0 ||
+            type.IndexSignatures.Count != 0 ||
+            type.CallSignatures.Count != 0 ||
+            type.ConstructSignatures.Count != 0)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < properties.Count; i++)
+        {
+            if (!properties[i].IsOptional)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool SharesWeakProperty(
+        IReadOnlyList<TsProperty> sourceProperties,
+        IReadOnlyList<TsProperty> targetProperties)
+    {
+        for (var i = 0; i < sourceProperties.Count; i++)
+        {
+            var name = sourceProperties[i].Name;
+            for (var j = 0; j < targetProperties.Count; j++)
+            {
+                if (targetProperties[j].Name == name)
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool TargetHasCallableProperty(IReadOnlyList<TsProperty> targetProperties)
+    {
+        for (var i = 0; i < targetProperties.Count; i++)
+        {
+            switch (targetProperties[i].Name)
+            {
+                case "apply":
+                case "call":
+                case "bind":
+                case "toString":
+                case "prototype":
+                case "length":
+                case "name":
+                case "arguments":
+                case "caller":
+                    return true;
+            }
+        }
+
+        return false;
+    }
+
     private static bool MappedTargetOmitsNonPublicDeclaration(ObjectType target, TsProperty sourceProperty)
     {
         // Homomorphic mapped types derive their keys from keyof, which omits non-public class
@@ -7914,7 +8448,7 @@ public static class TypeRelations
         return false;
     }
 
-    private static ClassSymbol? GetDeclaringClassSymbol(ObjectType objectType, TsProperty property)
+    internal static ClassSymbol? GetDeclaringClassSymbol(ObjectType objectType, TsProperty property)
     {
         if (property.Declaration is not null &&
             DeclaringClassByMember.TryGetValue(property.Declaration, out var declaringClass))
@@ -7948,7 +8482,7 @@ public static class TypeRelations
         return FormatDiagnosticTypeDisplay(objectType);
     }
 
-    private static bool IsClassDerivedFrom(ClassSymbol sourceClass, ClassSymbol targetClass) =>
+    internal static bool IsClassDerivedFrom(ClassSymbol sourceClass, ClassSymbol targetClass) =>
         IsClassDerivedFrom(
             sourceClass,
             targetClass,
@@ -8777,35 +9311,112 @@ public static class TypeRelations
         out RelationFailure? failure)
     {
         failure = null;
-        if (source.TypeArguments is null || target.TypeArguments is null ||
-            source.Name is null || target.Name is null || source.TypeArguments.Count != target.TypeArguments.Count)
+        if (source.GenericSymbol is not (InterfaceSymbol or ClassSymbol) ||
+            !ReferenceEquals(source.GenericSymbol, target.GenericSymbol) ||
+            !TryGetGenericTypeParameters(source.GenericSymbol, out var parameters) ||
+            parameters.Count == 0)
         {
             return false;
         }
 
-        var sourceBase = BaseGenericName(source.Name);
-        var targetBase = BaseGenericName(target.Name);
-        if (sourceBase != targetBase)
+        var sourceArguments = GetOrderedTypeArguments(source, parameters);
+        var targetArguments = GetOrderedTypeArguments(target, parameters);
+        if (sourceArguments is null || targetArguments is null)
         {
             return false;
         }
 
-        if (TryRelateExplicitVariance(source, target, active, out var varianceFailure))
+        // Provenance: pinned typescript-go internal/checker/relater.go
+        // structuredTypeRelatedTo + typeArgumentsRelatedTo. Only references to the
+        // same generic target use variance. Explicit in/out annotations win for their
+        // parameter; remaining parameters use inferred variance. If any inferred
+        // variance is unavailable, fall through to the structural object relation.
+        var variances = new InferredVariance[parameters.Count];
+        for (var index = 0; index < parameters.Count; index++)
         {
-            failure = varianceFailure;
-            return true;
-        }
+            var modifiers = parameters[index].Modifiers &
+                (SyntaxModifiers.In | SyntaxModifiers.Out);
+            if (modifiers != SyntaxModifiers.None)
+            {
+                variances[index] =
+                    (modifiers & SyntaxModifiers.In) != 0 &&
+                    (modifiers & SyntaxModifiers.Out) != 0
+                        ? InferredVariance.Invariant
+                        : (modifiers & SyntaxModifiers.In) != 0
+                            ? InferredVariance.Contravariant
+                            : InferredVariance.Covariant;
+                continue;
+            }
 
-        // Explicit variance annotations are authoritative and reject before the fast path.
-        // Unannotated instantiations keep the argument-wise covariance shortcut; when it does not
-        // prove compatibility, fall through to the full structural relation below.
-        var sourceArguments = source.TypeArguments.Values.ToArray();
-        var targetArguments = target.TypeArguments.Values.ToArray();
-        for (var i = 0; i < sourceArguments.Length; i++)
-        {
-            if (!IsAssignableTo(sourceArguments[i], targetArguments[i], active, out _))
+            // `any` is both assignable to and assignable from every type, so an any
+            // argument satisfies the relation for any variance. In particular,
+            // Option<string> is assignable to Option<any> even when variance inference
+            // cannot classify a recursive method's type parameter.
+            if (TypeRelations.Materialize(sourceArguments[index]) is PrimitiveType { IsAny: true } ||
+                TypeRelations.Materialize(targetArguments[index]) is PrimitiveType { IsAny: true })
+            {
+                variances[index] = InferredVariance.Covariant;
+                continue;
+            }
+
+            if (!TryInferArgumentVariance(
+                    source,
+                    target,
+                    index,
+                    sourceArguments[index],
+                    targetArguments[index],
+                    out variances[index]) ||
+                variances[index] == InferredVariance.Unknown)
             {
                 return false;
+            }
+        }
+
+        for (var index = 0; index < parameters.Count; index++)
+        {
+            var sourceArgument = sourceArguments[index];
+            var targetArgument = targetArguments[index];
+            RelationFailure? argumentFailure;
+            switch (variances[index])
+            {
+                case InferredVariance.Independent:
+                    break;
+                case InferredVariance.Covariant:
+                    if (!IsAssignableTo(sourceArgument, targetArgument, active, out argumentFailure))
+                    {
+                        failure = CreateVarianceFailure(source, target, argumentFailure);
+                        return true;
+                    }
+
+                    break;
+                case InferredVariance.Contravariant:
+                    if (!IsAssignableTo(targetArgument, sourceArgument, active, out argumentFailure))
+                    {
+                        failure = CreateVarianceFailure(source, target, argumentFailure);
+                        return true;
+                    }
+
+                    break;
+                case InferredVariance.Bivariant:
+                    if (!IsAssignableTo(targetArgument, sourceArgument, active, out _) &&
+                        !IsAssignableTo(sourceArgument, targetArgument, active, out argumentFailure))
+                    {
+                        failure = CreateVarianceFailure(source, target, argumentFailure);
+                        return true;
+                    }
+
+                    break;
+                case InferredVariance.Invariant:
+                    if (!IsAssignableTo(sourceArgument, targetArgument, active, out argumentFailure) ||
+                        !IsAssignableTo(targetArgument, sourceArgument, active, out argumentFailure))
+                    {
+                        failure = CreateVarianceFailure(source, target, argumentFailure);
+                        return true;
+                    }
+
+                    break;
+                default:
+                    return false;
             }
         }
 
@@ -9545,6 +10156,14 @@ public static class TypeRelations
         out RelationFailure? failure)
     {
         failure = null;
+        if (source.IsAbstract && !target.IsAbstract)
+        {
+            failure = new RelationFailure(
+                $"Type '{FormatConstructorSignatureDisplay(source)}' is not assignable to type '{FormatConstructorSignatureDisplay(target)}'.",
+                ["  Cannot assign an abstract constructor type to a non-abstract constructor type."]);
+            return false;
+        }
+
         if (IsFunctionAssignableTo(
                 new FunctionType(
                     source.Parameters,
@@ -9702,7 +10321,7 @@ public static class TypeRelations
             : $"<{string.Join(", ", signature.TypeParameters.Select(static parameter => parameter.ActualConstraint is null ? parameter.Name : $"{parameter.Name} extends {parameter.ActualConstraint.DisplayName}"))}>";
         var parameters = string.Join(", ", signature.Parameters.Select(static parameter =>
             $"{(parameter.IsRest ? "..." : string.Empty)}{parameter.Name}{(parameter.IsOptional ? "?" : string.Empty)}: {parameter.Type.DisplayName}"));
-        var name = signature.Name is { } constructorName
+        var name = signature.Name is { Length: > 0 } constructorName && constructorName != "anonymous"
             ? constructorName + typeParameters
             : typeParameters;
         var abstractPrefix = signature.IsAbstract ? "abstract " : string.Empty;
@@ -9742,6 +10361,36 @@ public static class TypeRelations
         // related bivariantly (contravariant failure falls back to the covariant direction) and
         // nested callbacks use SignatureCheckModeBivariantCallback.
         var strictVariance = !callbackParameterMode && !bivariantParameters && StrictFunctionTypes;
+        // Provenance: pinned typescript-go internal/checker/relater.go compareSignaturesRelated.
+        // A signature-level this parameter is compared only when the source has a non-void this
+        // type and the target has a this type; a missing source this is compatible.
+        if (source.ThisParameter is { } sourceThisParameter &&
+            sourceThisParameter.Type is not PrimitiveType { DisplayName: "void" } &&
+            target.ThisParameter is { } targetThisParameter)
+        {
+            var thisRelated = IsAssignableTo(
+                targetThisParameter.Type,
+                sourceThisParameter.Type,
+                active,
+                out _);
+            if (!thisRelated && !strictVariance)
+            {
+                thisRelated = IsAssignableTo(
+                    sourceThisParameter.Type,
+                    targetThisParameter.Type,
+                    active,
+                    out _);
+            }
+
+            if (!thisRelated)
+            {
+                failure = new RelationFailure(
+                    DiagnosticMessages.Format(2685),
+                    []).Nest(Top());
+                return false;
+            }
+        }
+
         var hasSourceParameters = source.TypeParameters.Count > 0;
         Dictionary<object, TsType>? mapping = null;
         var sameMethodDeclaration = hasSourceParameters &&
@@ -10357,6 +11006,7 @@ public static class TypeRelations
                 (TupleType l, TupleType r) => l.IsReadonly == r.IsReadonly &&
                     SequenceEquivalent(l.ElementTypes, r.ElementTypes, active, depth + 1, ref steps) &&
                     OptionalFlagsEquivalent(l, r) &&
+                    BooleanFlagsEquivalent(l.RestElements, r.RestElements) &&
                     SequenceEquivalent(l.DeclaredElementTypes, r.DeclaredElementTypes, active, depth + 1, ref steps),
                 (UnionType l, UnionType r) => SequenceEquivalent(l.Types, r.Types, active, depth + 1, ref steps),
                 (IntersectionType l, IntersectionType r) => SequenceEquivalent(l.Types, r.Types, active, depth + 1, ref steps),
@@ -10531,13 +11181,17 @@ public static class TypeRelations
 
     private static bool OptionalFlagsEquivalent(TupleType left, TupleType right)
     {
-        if (left.OptionalElements is null || right.OptionalElements is null)
+        return BooleanFlagsEquivalent(left.OptionalElements, right.OptionalElements);
+    }
+
+    private static bool BooleanFlagsEquivalent(IReadOnlyList<bool>? left, IReadOnlyList<bool>? right)
+    {
+        if (left is null || right is null)
         {
-            return left.OptionalElements is null && right.OptionalElements is null;
+            return left is null && right is null;
         }
 
-        return left.OptionalElements.Count == right.OptionalElements.Count &&
-            left.OptionalElements.SequenceEqual(right.OptionalElements);
+        return left.Count == right.Count && left.SequenceEqual(right);
     }
 
     private static bool ParameterSequenceEquivalent(
@@ -11881,7 +12535,7 @@ public static class TypeRelations
     // look like that first instantiation during inference and relation checking. Generic interface
     // and class instantiations already receive their own identity from TypeResolver.
     private static bool CanTransferInstantiationIdentity(TsType type) =>
-        CanAttachInstantiationIdentity(type) &&
+        (type is FunctionType || CanAttachInstantiationIdentity(type)) &&
         type is not ObjectType
         {
             Name: not null,
@@ -12133,12 +12787,14 @@ public static class TypeRelations
                         return tuple;
                     }
 
-                    return new TupleType(
+                    var substitutedTuple = new TupleType(
                         substitutedTupleElements,
                         tuple.IsReadonly,
                         tuple.OptionalElements,
                         substitutedDeclaredElements,
                         tuple.RestElements);
+                    substitutedTuple.AliasDisplayName = tuple.AliasDisplayName;
+                    return substitutedTuple;
                 case UnionType union:
                     var unionChanged = false;
                     var substitutedUnionTypes = new TsType[union.Types.Count];
@@ -12213,11 +12869,32 @@ public static class TypeRelations
                         return deferred;
                     }
 
+                    RecursiveAliasInstantiation? recursiveProvisional = null;
+                    if (deferred is RecursiveAliasInstantiation recursiveSlot)
+                    {
+                        recursiveProvisional = new RecursiveAliasInstantiation(recursiveSlot.DisplayName);
+                        _deferred[deferred] = recursiveProvisional;
+                    }
+
                     try
                     {
                         substitutedDeferred = deferred.Substitute(this);
+                        if (recursiveProvisional is not null &&
+                            !ReferenceEquals(substitutedDeferred, deferred))
+                        {
+                            recursiveProvisional.Resolve(substitutedDeferred);
+                        }
                         _deferred[deferred] = substitutedDeferred;
                         return substitutedDeferred;
+                    }
+                    catch
+                    {
+                        if (recursiveProvisional is not null)
+                        {
+                            _deferred.Remove(deferred);
+                        }
+
+                        throw;
                     }
                     finally
                     {
@@ -12328,6 +13005,12 @@ public static class TypeRelations
                     break;
                 case UnionType { AliasDisplayName: not null } union:
                     union.AliasDisplayName = displayName;
+                    break;
+                case TupleType { AliasDisplayName: not null } tuple:
+                    tuple.AliasDisplayName = displayName;
+                    break;
+                case FunctionType { AliasDisplayName: not null } function:
+                    function.AliasDisplayName = displayName;
                     break;
                 case ObjectType { Name: null, AliasDisplayName: not null } obj:
                     obj.AliasDisplayName = displayName;
@@ -13156,6 +13839,11 @@ public static class TypeRelations
             }
         }
 
+        if (!BooleanFlagsEquivalent(left.RestElements, right.RestElements))
+        {
+            return false;
+        }
+
         for (var i = 0; i < left.ElementTypes.Count; i++)
         {
             if (!AreIdenticalCore(left.ElementTypes[i], right.ElementTypes[i], context, depth + 1))
@@ -13626,6 +14314,8 @@ public static class TypeRelations
             (TupleType leftTuple, TupleType rightTuple) =>
                 leftTuple.IsReadonly == rightTuple.IsReadonly &&
                 leftTuple.ElementTypes.Count == rightTuple.ElementTypes.Count &&
+                BooleanFlagsEquivalent(leftTuple.OptionalElements, rightTuple.OptionalElements) &&
+                BooleanFlagsEquivalent(leftTuple.RestElements, rightTuple.RestElements) &&
                 leftTuple.ElementTypes.Zip(rightTuple.ElementTypes).All(pair =>
                     TypeArgumentKeyEquals(pair.First, pair.Second, depth + 1)),
             (UnionType leftUnion, UnionType rightUnion) =>
@@ -13734,9 +14424,37 @@ public static class TypeRelations
 
     public static bool AreComparable(TsType left, TsType right)
     {
+        if (IsFreshEmptyObjectLiteral(left) && CannotOverlapFreshEmptyObject(right) ||
+            IsFreshEmptyObjectLiteral(right) && CannotOverlapFreshEmptyObject(left))
+        {
+            return false;
+        }
+
         var active = new HashSet<(TsType Source, TsType Target)>();
         return AreComparableDirectional(left, right, active, 0) ||
             AreComparableDirectional(right, left, active, 0);
+    }
+
+    private static bool IsFreshEmptyObjectLiteral(TsType rawType) =>
+        Materialize(rawType) is ObjectType
+        {
+            IsFreshLiteral: true,
+            OriginatesFromObjectLiteral: true,
+            Properties.Count: 0,
+            CallSignatures.Count: 0,
+            ConstructSignatures.Count: 0,
+            IndexSignatures.Count: 0,
+        };
+
+    private static bool CannotOverlapFreshEmptyObject(TsType rawType)
+    {
+        var type = Materialize(rawType);
+        return type switch
+        {
+            ArrayType or TupleType => true,
+            ObjectType obj => obj.Properties.Any(static property => !property.IsOptional),
+            _ => false,
+        };
     }
 
     private static bool AreComparableDirectional(
@@ -14338,12 +15056,63 @@ public static class TypeRelations
             return false;
         }
 
+        if (literal.UnderlyingValue is { } underlying && TryParseNumber(underlying, out value))
+        {
+            return true;
+        }
+
         return TryParseNumber(literal.Value, out value);
+    }
+
+    private static bool ShareNominalStringEnumUnderlyingValue(LiteralType left, LiteralType right)
+    {
+        if (left.BaseType != PrimitiveType.String ||
+            right.BaseType != PrimitiveType.String ||
+            left.UnderlyingValue is not { } leftUnderlying ||
+            right.UnderlyingValue is not { } rightUnderlying ||
+            !string.Equals(leftUnderlying, rightUnderlying, StringComparison.Ordinal) ||
+            left.Value.Length == 0 ||
+            right.Value.Length == 0 ||
+            left.Value[0] is '\'' or '"' or '`' ||
+            right.Value[0] is '\'' or '"' or '`')
+        {
+            return false;
+        }
+
+        var leftSeparator = left.Value.LastIndexOf('.');
+        var rightSeparator = right.Value.LastIndexOf('.');
+        return leftSeparator > 0 &&
+            leftSeparator == rightSeparator &&
+            string.Equals(
+                left.Value[..leftSeparator],
+                right.Value[..rightSeparator],
+                StringComparison.Ordinal);
     }
 
     private static bool IsNumericEnumMemberValue(EnumType enumType, LiteralType literal) =>
         literal.Value.Length > enumType.Name.Length + 1 &&
         literal.Value.StartsWith(enumType.Name + ".", StringComparison.Ordinal);
+
+    private static bool TryGetEnumMemberNumericTargetValue(
+        EnumType sourceEnum,
+        LiteralType targetLiteral,
+        out double value)
+    {
+        if (TryParseNumber(targetLiteral.Value, out value))
+        {
+            return true;
+        }
+
+        if (IsNumericEnumMemberValue(sourceEnum, targetLiteral) &&
+            targetLiteral.UnderlyingValue is { } underlying &&
+            TryParseNumber(underlying, out value))
+        {
+            return true;
+        }
+
+        value = 0;
+        return false;
+    }
 
     private static bool IsAssignableToBoxedPrimitive(PrimitiveType source, ObjectType target) =>
         target.Name switch
@@ -14363,7 +15132,7 @@ public static class TypeRelations
     private static readonly Lazy<ObjectType> t_bigIntApparentType = new(CreateBigIntApparentType);
     private static readonly Lazy<ObjectType> t_symbolApparentType = new(CreateSymbolApparentType);
 
-    private static bool TryGetPrimitiveApparentType(PrimitiveType source, out ObjectType apparentType)
+    internal static bool TryGetPrimitiveApparentType(PrimitiveType source, out ObjectType apparentType)
     {
         switch (source.DisplayName)
         {
@@ -14730,6 +15499,7 @@ public static class TypeRelations
         // of treating every equivalent wrapper as a new type identity.
         return type switch
         {
+            ObjectType { GenericSymbol: { } genericSymbol } => genericSymbol,
             ObjectType { Name: not null } named => named.Name,
             TypeParameterType parameter => parameter.Identity,
             LiteralType literal => $"{literal.BaseType.DisplayName}:{literal.Value}",

@@ -14,6 +14,7 @@ public sealed partial class JavaScriptEmitter
     private Dictionary<SyntaxNode, BlockSyntax?>? _logicalPendingScopesStorage;
     private Dictionary<object, List<string>>? _scopedNullishTempDeclarationsStorage;
     private Dictionary<BlockSyntax, List<string>>? _scopedLogicalTempDeclarationsStorage;
+    private HashSet<BlockSyntax>? _logicalParameterHoistScopesStorage;
     private Dictionary<SyntaxNode, string> _logicalCaptureTemps => _logicalCaptureTempsStorage ??= new(ReferenceEqualityComparer.Instance);
     private Dictionary<SyntaxNode, string> _logicalResultTemps => _logicalResultTempsStorage ??= new(ReferenceEqualityComparer.Instance);
     private List<string> _logicalAssignmentTempDeclarations => _logicalAssignmentTempDeclarationsStorage ??= [];
@@ -24,7 +25,10 @@ public sealed partial class JavaScriptEmitter
     private Dictionary<SyntaxNode, BlockSyntax?> _logicalPendingScopes => _logicalPendingScopesStorage ??= new(ReferenceEqualityComparer.Instance);
     private Dictionary<object, List<string>> _scopedNullishTempDeclarations => _scopedNullishTempDeclarationsStorage ??= new(ReferenceEqualityComparer.Instance);
     private Dictionary<BlockSyntax, List<string>> _scopedLogicalTempDeclarations => _scopedLogicalTempDeclarationsStorage ??= new(ReferenceEqualityComparer.Instance);
+    private HashSet<BlockSyntax> _logicalParameterHoistScopes =>
+        _logicalParameterHoistScopesStorage ??= new(ReferenceEqualityComparer.Instance);
     private BlockSyntax? _logicalFunctionScope;
+    private bool _planningLogicalParameterInitializer;
 
     private void PrepareLogicalAssignments(SourceFileSyntax sourceFile)
     {
@@ -35,7 +39,9 @@ public sealed partial class JavaScriptEmitter
         _pendingLogicalCaptureSetStorage?.Clear();
         _logicalPendingScopesStorage?.Clear();
         _scopedLogicalTempDeclarationsStorage?.Clear();
+        _logicalParameterHoistScopesStorage?.Clear();
         _logicalFunctionScope = null;
+        _planningLogicalParameterInitializer = false;
 
         // The pinned estransforms chain applies the ES2021 logical-assignment transformer for
         // targets below ES2021, so &&=, ||=, and ??= all need lowering in that range.
@@ -79,6 +85,18 @@ public sealed partial class JavaScriptEmitter
             }
 
             _logicalCaptureTemps[expression] = temp;
+        }
+
+        if (_logicalParameterHoistScopesStorage is { Count: > 0 } hoistScopes)
+        {
+            foreach (var scope in hoistScopes)
+            {
+                _legacyScopesNeedingParameterHoist.Add(scope);
+                if (_legacyParameterListsByScope.TryGetValue(scope, out var parameters))
+                {
+                    FinalizeHoistedParameterPlansForScope(scope, parameters);
+                }
+            }
         }
     }
 
@@ -423,10 +441,24 @@ public sealed partial class JavaScriptEmitter
 
     private void VisitLogicalParameters(IReadOnlyList<ParameterSyntax> parameters)
     {
-        foreach (var parameter in parameters)
+        if (_logicalFunctionScope is { } scope)
         {
-            VisitLogicalName(parameter.Name);
-            if (parameter.Initializer is not null) VisitLogicalExpression(parameter.Initializer);
+            RecordLegacyParameterList(scope, parameters);
+        }
+
+        var previous = _planningLogicalParameterInitializer;
+        _planningLogicalParameterInitializer = true;
+        try
+        {
+            foreach (var parameter in parameters)
+            {
+                VisitLogicalName(parameter.Name);
+                if (parameter.Initializer is not null) VisitLogicalExpression(parameter.Initializer);
+            }
+        }
+        finally
+        {
+            _planningLogicalParameterInitializer = previous;
         }
     }
 
@@ -523,10 +555,13 @@ public sealed partial class JavaScriptEmitter
     private void VisitLogicalInFunctionScope(BlockSyntax? body, Action visit)
     {
         var previous = _logicalFunctionScope;
+        var previousPlanningParameterInitializer = _planningLogicalParameterInitializer;
         if (body is not null)
         {
             _logicalFunctionScope = body;
         }
+
+        _planningLogicalParameterInitializer = false;
 
         try
         {
@@ -535,6 +570,7 @@ public sealed partial class JavaScriptEmitter
         finally
         {
             _logicalFunctionScope = previous;
+            _planningLogicalParameterInitializer = previousPlanningParameterInitializer;
         }
     }
 
@@ -723,6 +759,7 @@ public sealed partial class JavaScriptEmitter
         {
             _pendingNullishAssignments.Add(assignment);
             _logicalPendingScopes[assignment] = _logicalFunctionScope;
+            MarkLogicalParameterHoistScope();
         }
     }
 
@@ -735,5 +772,14 @@ public sealed partial class JavaScriptEmitter
 
         _pendingLogicalCaptures.Add(expression);
         _logicalPendingScopes[expression] = _logicalFunctionScope;
+        MarkLogicalParameterHoistScope();
+    }
+
+    private void MarkLogicalParameterHoistScope()
+    {
+        if (_planningLogicalParameterInitializer && _logicalFunctionScope is { } scope)
+        {
+            _logicalParameterHoistScopes.Add(scope);
+        }
     }
 }

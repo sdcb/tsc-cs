@@ -77,6 +77,45 @@ public sealed class ParserRecoveryTests
         Assert.Empty(diagnostics.Diagnostics);
     }
 
+    [Theory]
+    [InlineData("const a = 08;", new[] { 1489 }, new[] { 11 }, new[] { 2 })]
+    [InlineData("const a = 08_1;", new[] { 1489, 1005 }, new[] { 11, 13 }, new[] { 2, 2 })]
+    [InlineData("const a = 0123;", new[] { 1121 }, new[] { 11 }, new[] { 4 })]
+    [InlineData("const a = 00000123;", new[] { 1121 }, new[] { 11 }, new[] { 8 })]
+    [InlineData("const a = -0123;", new[] { 1121 }, new[] { 11 }, new[] { 5 })]
+    [InlineData("const a = 1e2n;", new[] { 1352 }, new[] { 11 }, new[] { 4 })]
+    [InlineData("const a = 1.0n;", new[] { 1353 }, new[] { 11 }, new[] { 4 })]
+    [InlineData("const a = 1e2n3;", new[] { 1351 }, new[] { 14 }, new[] { 2 })]
+    [InlineData("const a = 0_1n;", new[] { 6188 }, new[] { 12 }, new[] { 1 })]
+    public void ReportsOracleLeadingZeroAndBigIntSuffixDiagnostics(
+        string text,
+        int[] expectedCodes,
+        int[] expectedColumns,
+        int[] expectedLengths)
+    {
+        var (source, diagnostics, _) = Parse(text);
+
+        Assert.Equal(expectedCodes, diagnostics.Diagnostics.Select(static diagnostic => diagnostic.Code).ToArray());
+        var positions = diagnostics.Diagnostics.Select(diagnostic => source.GetLinePosition(diagnostic.Span.Start)).ToArray();
+        Assert.All(positions, static position => Assert.Equal(0, position.Line));
+        Assert.Equal(expectedColumns, positions.Select(static position => position.Character + 1).ToArray());
+        Assert.Equal(expectedLengths, diagnostics.Diagnostics.Select(static diagnostic => diagnostic.Span.Length).ToArray());
+    }
+
+    [Theory]
+    [InlineData("const a = 0n;")]
+    [InlineData("const a = 0x1n;")]
+    [InlineData("const a = 1_0n;")]
+    [InlineData("const a = 0o12;")]
+    [InlineData("const a = 1e2_3;")]
+    [InlineData("const a = 1_0.5;")]
+    public void AcceptsValidLeadingZeroAndBigIntForms(string text)
+    {
+        var (_, diagnostics, _) = Parse(text);
+
+        Assert.Empty(diagnostics.Diagnostics);
+    }
+
     [Fact]
     public void ReportsMissingElementAccessArgumentForObjectCreationArrayLiteral()
     {
@@ -196,14 +235,12 @@ public sealed class ParserRecoveryTests
     }
 
     [Fact]
-    public void ReportsTrailingVariableCommaAndTopLevelReturn()
+    public void ReportsTrailingVariableCommaAndParsesTopLevelReturn()
     {
         var (source, diagnostics, file) = Parse("var a,\nreturn;");
 
-        Assert.Collection(
-            diagnostics.Diagnostics,
-            diagnostic => AssertDiagnostic(source, diagnostic, 1009, 1, 6, "Trailing comma not allowed.", 1),
-            diagnostic => AssertDiagnostic(source, diagnostic, 1108, 2, 1, "A 'return' statement can only be used within a function body.", 6));
+        var diagnostic = Assert.Single(diagnostics.Diagnostics);
+        AssertDiagnostic(source, diagnostic, 1009, 1, 6, "Trailing comma not allowed.", 1);
         Assert.Equal(2, file.Statements.Count);
         var declaration = Assert.IsType<VariableStatementSyntax>(file.Statements[0]);
         Assert.Equal("a", Assert.Single(declaration.DeclarationList.Declarations).Name.Value);

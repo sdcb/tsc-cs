@@ -610,6 +610,12 @@ internal sealed partial class ModuleBinder
                 PushStatement(stack, labeledStatement.Statement, context);
                 return;
             case WithStatementSyntax withStatement:
+                // Provenance: pinned typescript-go internal/binder/binder.go
+                // checkStrictModeWithStatement reports TS1101 at the `with` keyword.
+                Report(
+                    new TextSpan(withStatement.Span.Start, "with".Length),
+                    1101,
+                    DiagnosticMessages.Format(1101));
                 PushStatement(stack, withStatement.Statement, context);
                 PushExpression(stack, withStatement.Expression, context);
                 return;

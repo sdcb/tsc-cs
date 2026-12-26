@@ -477,7 +477,7 @@ public sealed partial class JavaScriptEmitter
             return;
         }
 
-        WriteExpression(expression);
+        WriteExpression(expression, parenthesizePrivateUpdateResult: false);
     }
 
     private sealed class LegacyTransformScan

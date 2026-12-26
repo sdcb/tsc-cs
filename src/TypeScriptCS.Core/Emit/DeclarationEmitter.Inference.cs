@@ -117,14 +117,25 @@ public sealed partial class DeclarationEmitter
             case TypeReferenceSyntax reference:
                 return ConvertExternalTypeReference(reference, owner);
             case FunctionTypeSyntax function:
+                var convertedParameterTypes = function.Parameters
+                    .Select(static parameter => parameter.Type is null
+                        ? null
+                        : parameter.Type)
+                    .Select(type => type is null ? null : (DeclaredType?)ConvertExternalDeclarationType(type, owner))
+                    .ToArray();
                 return new FunctionDeclaredType(
                     function.TypeParameters,
                     function.Parameters,
                     function.ReturnType is null
                         ? new KeywordDeclaredType("void")
-                        : ConvertExternalDeclarationType(function.ReturnType, owner));
+                        : ConvertExternalDeclarationType(function.ReturnType, owner),
+                    function.IsConstructor,
+                    function.IsAbstract,
+                    convertedParameterTypes);
             case ArrayTypeSyntax array:
-                return new ArrayDeclaredType(ConvertExternalDeclarationType(array.ElementType, owner));
+                return new ArrayDeclaredType(
+                    ConvertExternalDeclarationType(array.ElementType, owner),
+                    array.IsReadonly);
             case TupleTypeSyntax tuple:
                 return new TupleDeclaredType(tuple.Elements
                     .Select(element => ConvertExternalDeclarationType(element, owner))
@@ -143,8 +154,134 @@ public sealed partial class DeclarationEmitter
                 return ConvertExternalMappedType(mapped, owner);
             case TypeQuerySyntax query:
                 return ConvertExternalTypeQuery(query, owner);
+            case TypeOperatorSyntax
+                {
+                    OperatorToken: SyntaxKind.ReadonlyKeyword,
+                    Type: ArrayTypeSyntax readonlyArray,
+                }:
+                return new ArrayDeclaredType(
+                    ConvertExternalDeclarationType(readonlyArray.ElementType, owner),
+                    IsReadonly: true);
             default:
-                return new SyntaxDeclaredType(syntax, MapSource: false);
+                return CreateExternalSyntaxDeclaredType(syntax, owner);
+        }
+    }
+
+    private DeclaredType CreateExternalSyntaxDeclaredType(TypeSyntax syntax, SourceFileSyntax owner)
+    {
+        var renames = new Dictionary<string, string>(StringComparer.Ordinal);
+        CollectExternalSyntaxRenames(syntax, owner, renames);
+        return new SyntaxDeclaredType(
+            syntax,
+            MapSource: false,
+            Renames: renames.Count == 0 ? null : renames);
+    }
+
+    private void CollectExternalSyntaxRenames(
+        TypeSyntax syntax,
+        SourceFileSyntax owner,
+        Dictionary<string, string> renames)
+    {
+        switch (syntax)
+        {
+            case TypeReferenceSyntax reference:
+                if (reference.TypeName is IdentifierNameSyntax identifier &&
+                    !renames.ContainsKey(identifier.Value) &&
+                    ResolveNameDeclaration(owner, identifier.Value) is { } resolved &&
+                    CreateResolvedDeclaredType(resolved, []) is NamedDeclaredType named)
+                {
+                    renames[identifier.Value] = ResolveDeclaredTypeName(named);
+                }
+
+                foreach (var argument in reference.TypeArguments)
+                {
+                    CollectExternalSyntaxRenames(argument, owner, renames);
+                }
+
+                break;
+            case ParenthesizedTypeSyntax parenthesized:
+                CollectExternalSyntaxRenames(parenthesized.Type, owner, renames);
+                break;
+            case ArrayTypeSyntax array:
+                CollectExternalSyntaxRenames(array.ElementType, owner, renames);
+                break;
+            case TupleTypeSyntax tuple:
+                foreach (var element in tuple.Elements)
+                {
+                    CollectExternalSyntaxRenames(element, owner, renames);
+                }
+
+                break;
+            case UnionTypeSyntax union:
+                foreach (var member in union.Types)
+                {
+                    CollectExternalSyntaxRenames(member, owner, renames);
+                }
+
+                break;
+            case IntersectionTypeSyntax intersection:
+                foreach (var member in intersection.Types)
+                {
+                    CollectExternalSyntaxRenames(member, owner, renames);
+                }
+
+                break;
+            case ConditionalTypeSyntax conditional:
+                CollectExternalSyntaxRenames(conditional.CheckType, owner, renames);
+                CollectExternalSyntaxRenames(conditional.ExtendsType, owner, renames);
+                CollectExternalSyntaxRenames(conditional.TrueType, owner, renames);
+                CollectExternalSyntaxRenames(conditional.FalseType, owner, renames);
+                break;
+            case InferTypeSyntax { Constraint: { } constraint }:
+                CollectExternalSyntaxRenames(constraint, owner, renames);
+                break;
+            case MappedTypeSyntax mapped:
+                CollectExternalSyntaxRenames(mapped.Constraint, owner, renames);
+                if (mapped.NameType is not null)
+                {
+                    CollectExternalSyntaxRenames(mapped.NameType, owner, renames);
+                }
+
+                if (mapped.Type is not null)
+                {
+                    CollectExternalSyntaxRenames(mapped.Type, owner, renames);
+                }
+
+                break;
+            case IndexedAccessTypeSyntax indexed:
+                CollectExternalSyntaxRenames(indexed.ObjectType, owner, renames);
+                CollectExternalSyntaxRenames(indexed.IndexType, owner, renames);
+                break;
+            case KeyOfTypeSyntax keyOf:
+                CollectExternalSyntaxRenames(keyOf.Type, owner, renames);
+                break;
+            case TypeOperatorSyntax typeOperator:
+                CollectExternalSyntaxRenames(typeOperator.Type, owner, renames);
+                break;
+            case RestTypeSyntax rest:
+                CollectExternalSyntaxRenames(rest.Type, owner, renames);
+                break;
+            case OptionalTypeSyntax optional:
+                CollectExternalSyntaxRenames(optional.Type, owner, renames);
+                break;
+            case NamedTupleMemberSyntax namedTupleMember:
+                CollectExternalSyntaxRenames(namedTupleMember.Type, owner, renames);
+                break;
+            case FunctionTypeSyntax functionType:
+                foreach (var parameter in functionType.Parameters)
+                {
+                    if (parameter.Type is not null)
+                    {
+                        CollectExternalSyntaxRenames(parameter.Type, owner, renames);
+                    }
+                }
+
+                if (functionType.ReturnType is not null)
+                {
+                    CollectExternalSyntaxRenames(functionType.ReturnType, owner, renames);
+                }
+
+                break;
         }
     }
 
@@ -492,6 +629,11 @@ public sealed partial class DeclarationEmitter
         var returnTypes = new List<DeclaredType>();
         CollectReturnTypes(function.Body.Statements, scope, returnTypes);
         var inferred = returnTypes.Count == 0 ? new KeywordDeclaredType("void") : CombineTypes(returnTypes);
+        if ((function.Modifiers & SyntaxModifiers.Async) != 0)
+        {
+            inferred = WrapPromiseForAsync(inferred);
+        }
+
         _functionReturnCache[function] = inferred;
         return inferred;
     }
@@ -519,6 +661,11 @@ public sealed partial class DeclarationEmitter
                     : parameter.IsRest
                         ? new ArrayDeclaredType(new KeywordDeclaredType("any"))
                         : new KeywordDeclaredType("any");
+            if (parameter.IsOptional && _strictNullChecks)
+            {
+                type = AddUndefinedToDeclaredType(type);
+            }
+
             scope.Locals[identifier.Value] = type;
         }
 
@@ -709,6 +856,7 @@ public sealed partial class DeclarationEmitter
                     SyntaxKind.StringLiteralExpression or SyntaxKind.NoSubstitutionTemplateLiteral => new KeywordDeclaredType("string"),
                     SyntaxKind.TrueLiteralExpression or SyntaxKind.FalseLiteralExpression => new KeywordDeclaredType("boolean"),
                     SyntaxKind.BigIntLiteralExpression => new KeywordDeclaredType("bigint"),
+                    SyntaxKind.NullLiteralExpression => new KeywordDeclaredType(_strictNullChecks ? "null" : "any"),
                     _ => new KeywordDeclaredType("any"),
                 };
             case RegularExpressionLiteralSyntax:
@@ -734,15 +882,17 @@ public sealed partial class DeclarationEmitter
             case PrefixUnaryExpressionSyntax prefix:
                 return prefix.OperatorToken switch
                 {
-                    SyntaxKind.AwaitKeyword => InferExpressionType(prefix.Operand, scope),
+                    SyntaxKind.AwaitKeyword => InferAwaitedExpressionType(prefix.Operand, scope),
                     SyntaxKind.TypeOfKeyword => new KeywordDeclaredType("string"),
                     SyntaxKind.VoidKeyword => new KeywordDeclaredType("undefined"),
                     SyntaxKind.DeleteKeyword or SyntaxKind.ExclamationToken => new KeywordDeclaredType("boolean"),
-                    SyntaxKind.PlusToken or SyntaxKind.MinusToken or SyntaxKind.TildeToken or SyntaxKind.PlusPlusToken or SyntaxKind.MinusMinusToken => new KeywordDeclaredType("number"),
+                    SyntaxKind.PlusToken => new KeywordDeclaredType("number"),
+                    SyntaxKind.MinusToken or SyntaxKind.TildeToken or SyntaxKind.PlusPlusToken or SyntaxKind.MinusMinusToken =>
+                        InferUnaryNumericResultType(InferExpressionType(prefix.Operand, scope)),
                     _ => new KeywordDeclaredType("any"),
                 };
-            case PostfixUnaryExpressionSyntax:
-                return new KeywordDeclaredType("number");
+            case PostfixUnaryExpressionSyntax postfix:
+                return InferUnaryNumericResultType(InferExpressionType(postfix.Operand, scope));
             case BinaryExpressionSyntax binary:
                 return InferBinaryExpressionType(binary, scope);
             case ConditionalExpressionSyntax conditional:
@@ -772,18 +922,76 @@ public sealed partial class DeclarationEmitter
                 }
 
                 var receiverType = InferExpressionType(access.Expression, scope);
+                var receiverHadNullish = TryStripNullishDeclaredType(
+                    receiverType,
+                    out var nonNullReceiverType);
+                if (receiverHadNullish)
+                {
+                    receiverType = nonNullReceiverType;
+                }
+
                 if (TryGetMemberType(receiverType, access.Name.Value, scope) is { } memberType)
                 {
-                    return memberType;
+                    return receiverHadNullish && _strictNullChecks
+                        ? CombineTypes(
+                        [
+                            memberType,
+                            new KeywordDeclaredType("undefined"),
+                        ])
+                        : memberType;
                 }
 
                 return new KeywordDeclaredType("any");
-            case ElementAccessExpressionSyntax:
+            case ElementAccessExpressionSyntax elementAccess:
+            {
+                var elementReceiverType = InferExpressionType(elementAccess.Expression, scope);
+                var elementReceiverHadNullish = TryStripNullishDeclaredType(
+                    elementReceiverType,
+                    out var elementNonNullReceiverType);
+                if (elementReceiverHadNullish)
+                {
+                    elementReceiverType = elementNonNullReceiverType;
+                }
+
+                if (InferElementAccessType(
+                        elementReceiverType,
+                        elementAccess.ArgumentExpression,
+                        scope) is { } elementMemberType)
+                {
+                    return elementReceiverHadNullish && _strictNullChecks
+                        ? CombineTypes(
+                        [
+                            elementMemberType,
+                            new KeywordDeclaredType("undefined"),
+                        ])
+                        : elementMemberType;
+                }
+
                 return new KeywordDeclaredType("any");
+            }
             case AsExpressionSyntax asExpression:
-                return asExpression.Kind == SyntaxKind.SatisfiesExpression
-                    ? InferExpressionType(asExpression.Expression, scope)
-                    : new SyntaxDeclaredType(asExpression.Type);
+                if (asExpression.Kind == SyntaxKind.SatisfiesExpression)
+                {
+                    return InferExpressionType(asExpression.Expression, scope);
+                }
+
+                if (string.Equals(
+                        asExpression.Type.Source.ToString(asExpression.Type.Span).Trim(),
+                        "const",
+                        StringComparison.Ordinal))
+                {
+                    if (asExpression.Expression is ArrayLiteralExpressionSyntax constArray)
+                    {
+                        return InferConstArrayLiteralType(constArray, scope);
+                    }
+
+                    if (asExpression.Expression is ObjectLiteralExpressionSyntax constObject)
+                    {
+                        return InferObjectLiteralType(constObject, scope);
+                    }
+                }
+
+                return new SyntaxDeclaredType(asExpression.Type);
             case TypeAssertionExpressionSyntax assertion:
                 return new SyntaxDeclaredType(assertion.Type);
             case NonNullExpressionSyntax nonNull:
@@ -791,14 +999,83 @@ public sealed partial class DeclarationEmitter
             case TemplateExpressionSyntax:
                 return new KeywordDeclaredType("string");
             case ArrowFunctionSyntax arrow:
-                return new FunctionDeclaredType(arrow.TypeParameters, arrow.Parameters, InferArrowReturnType(arrow, scope));
+                return new FunctionDeclaredType(
+                    arrow.TypeParameters,
+                    arrow.Parameters,
+                    InferArrowReturnType(arrow, scope),
+                    ParameterTypes: InferFunctionLikeParameterTypes(arrow.Parameters, scope, arrow));
             case FunctionExpressionSyntax functionExpression:
                 return new FunctionDeclaredType(
                     functionExpression.Declaration.TypeParameters,
                     functionExpression.Declaration.Parameters,
-                    InferFunctionReturnType(functionExpression.Declaration, scope));
+                    InferFunctionReturnType(functionExpression.Declaration, scope),
+                    ParameterTypes: InferFunctionLikeParameterTypes(
+                        functionExpression.Declaration.Parameters,
+                        scope,
+                        functionExpression));
             default:
                 return new KeywordDeclaredType("any");
+        }
+    }
+
+    private IReadOnlyList<DeclaredType?> InferFunctionLikeParameterTypes(
+        IReadOnlyList<ParameterSyntax> parameters,
+        InferenceScope? parent,
+        SyntaxNode owner)
+    {
+        var parameterScope = new InferenceScope
+        {
+            Parent = parent,
+            ClassDeclaration = parent?.ClassDeclaration,
+            SourceFile = SourceFileForNode(owner) ?? parent?.SourceFile ?? _sourceFile,
+        };
+        var types = new DeclaredType?[parameters.Count];
+        for (var i = 0; i < parameters.Count; i++)
+        {
+            var parameter = parameters[i];
+            DeclaredType? type = null;
+            if (parameter.Type is not null)
+            {
+                parameterScope.Locals[parameter.Name.Value] = new SyntaxDeclaredType(parameter.Type);
+                continue;
+            }
+
+            if (parameter.Initializer is not null)
+            {
+                type = InferExpressionType(parameter.Initializer, parameterScope);
+            }
+            else if (parameter.IsRest)
+            {
+                type = new ArrayDeclaredType(new KeywordDeclaredType("any"));
+            }
+
+            types[i] = type;
+            parameterScope.Locals[parameter.Name.Value] = type ?? new KeywordDeclaredType("any");
+        }
+
+        return types;
+    }
+
+    private DeclaredType InferAwaitedExpressionType(ExpressionSyntax expression, InferenceScope? scope)
+    {
+        var operandType = InferExpressionType(expression, scope);
+        while (true)
+        {
+            if (operandType is PromiseDeclaredType promise)
+            {
+                operandType = promise.ElementType;
+                continue;
+            }
+
+            if (operandType is SyntaxDeclaredType { Syntax: TypeReferenceSyntax reference } &&
+                reference.TypeName is IdentifierNameSyntax { Value: "Promise" } &&
+                reference.TypeArguments.Count == 1)
+            {
+                operandType = new SyntaxDeclaredType(reference.TypeArguments[0]);
+                continue;
+            }
+
+            return operandType;
         }
     }
 
@@ -819,32 +1096,64 @@ public sealed partial class DeclarationEmitter
         {
             if (parameter.Name is IdentifierNameSyntax identifier)
             {
-                scope.Locals[identifier.Value] = parameter.Type is not null
+                var parameterType = parameter.Type is not null
                     ? owner is not null && TryConvertTypeReference(parameter.Type, owner) is { } converted
                         ? converted
                         : new SyntaxDeclaredType(parameter.Type)
                     : new KeywordDeclaredType("any");
+                if (parameter.IsOptional && _strictNullChecks)
+                {
+                    parameterType = AddUndefinedToDeclaredType(parameterType);
+                }
+
+                scope.Locals[identifier.Value] = parameterType;
             }
         }
 
         if (arrow.Body is ExpressionSyntax expression)
         {
-            return InferExpressionType(expression, scope);
+            var expressionType = InferExpressionType(expression, scope);
+            return (arrow.Modifiers & SyntaxModifiers.Async) != 0
+                ? WrapPromiseForAsync(expressionType)
+                : expressionType;
         }
 
         if (arrow.Body is BlockSyntax block)
         {
             var returnTypes = new List<DeclaredType>();
             CollectReturnTypes(block.Statements, scope, returnTypes);
-            return returnTypes.Count == 0 ? new KeywordDeclaredType("void") : CombineTypes(returnTypes);
+            var inferredBlockType = returnTypes.Count == 0 ? new KeywordDeclaredType("void") : CombineTypes(returnTypes);
+            return (arrow.Modifiers & SyntaxModifiers.Async) != 0
+                ? WrapPromiseForAsync(inferredBlockType)
+                : inferredBlockType;
         }
 
         return new KeywordDeclaredType("any");
     }
 
+    private DeclaredType WrapPromiseForAsync(DeclaredType type)
+    {
+        if (type is PromiseDeclaredType)
+        {
+            return type;
+        }
+
+        if (type is UnionDeclaredType union &&
+            union.Types.Any(static member => member is PromiseDeclaredType))
+        {
+            var awaitedMembers = union.Types
+                .Select(static member => member is PromiseDeclaredType promise ? promise.ElementType : member)
+                .ToArray();
+            type = awaitedMembers.Length == 1 ? awaitedMembers[0] : new UnionDeclaredType(awaitedMembers);
+        }
+
+        return new PromiseDeclaredType(type);
+    }
+
     private ObjectDeclaredType InferObjectLiteralType(ObjectLiteralExpressionSyntax literal, InferenceScope? scope)
     {
         var properties = new List<DeclaredProperty>();
+        Dictionary<string, List<DeclaredType>>? dynamicIndexValues = null;
         foreach (var element in literal.Properties)
         {
             switch (element)
@@ -857,6 +1166,17 @@ public sealed partial class DeclarationEmitter
                             staticPropertyName,
                             Optional: false,
                             InferExpressionType(property.Initializer, scope)));
+                        break;
+                    }
+
+                    if (property.Name is ComputedPropertyNameSyntax dynamicPropertyName &&
+                        !IsSerializableComputedPropertyName(dynamicPropertyName.Expression, scope))
+                    {
+                        RecordDynamicComputedIndexValue(
+                            ref dynamicIndexValues,
+                            dynamicPropertyName,
+                            InferExpressionType(property.Initializer, scope),
+                            scope);
                         break;
                     }
 
@@ -875,6 +1195,96 @@ public sealed partial class DeclarationEmitter
                             : ResolveTopLevelType(shorthand.Name.Value, CurrentFile(scope), scope),
                         shorthand.Name));
                     break;
+                case MethodDeclarationSyntax method:
+                    if (method.Name is ComputedPropertyNameSyntax computedMethodName &&
+                        TryResolveStaticComputedPropertyName(computedMethodName, scope, out var staticMethodName))
+                    {
+                        UpsertObjectLiteralProperty(
+                            properties,
+                            new DeclaredProperty(
+                                staticMethodName,
+                                method.IsOptional,
+                                CreateObjectLiteralMethodType(method, scope),
+                                IsMethod: true));
+                        break;
+                    }
+
+                    if (method.Name is ComputedPropertyNameSyntax dynamicMethodName &&
+                        !IsSerializableComputedPropertyName(dynamicMethodName.Expression, scope))
+                    {
+                        RecordDynamicComputedIndexValue(
+                            ref dynamicIndexValues,
+                            dynamicMethodName,
+                            CreateObjectLiteralMethodType(method, scope),
+                            scope);
+                        break;
+                    }
+
+                    UpsertObjectLiteralProperty(
+                        properties,
+                        new DeclaredProperty(
+                            method.Name.Source.ToString(method.Name.Span),
+                            method.IsOptional,
+                            CreateObjectLiteralMethodType(method, scope),
+                            method.Name,
+                            IsMethod: true));
+                    break;
+                case GetAccessorDeclarationSyntax getter:
+                {
+                    var getterType = getter.ReturnType is not null
+                        ? new SyntaxDeclaredType(getter.ReturnType)
+                        : getter.Body is not null
+                            ? InferAccessorReturnType(
+                                getter.Body,
+                                scope ?? new InferenceScope { SourceFile = SourceFileForNode(getter) ?? _sourceFile })
+                            : new KeywordDeclaredType("any");
+                    if (getter.Name is ComputedPropertyNameSyntax computedGetterName &&
+                        !TryResolveStaticComputedPropertyName(computedGetterName, scope, out _) &&
+                        !IsSerializableComputedPropertyName(computedGetterName.Expression, scope))
+                    {
+                        RecordDynamicComputedIndexValue(
+                            ref dynamicIndexValues,
+                            computedGetterName,
+                            getterType,
+                            scope);
+                        break;
+                    }
+
+                    var (getterName, getterNameNode) = GetObjectLiteralMemberName(getter.Name, scope);
+                    UpsertObjectLiteralAccessor(
+                        properties,
+                        getterName,
+                        getterNameNode,
+                        getterType,
+                        isGetter: true,
+                        optional: false);
+                    break;
+                }
+                case SetAccessorDeclarationSyntax setter:
+                {
+                    var setterType = CreateObjectLiteralSetterType(setter, scope);
+                    if (setter.Name is ComputedPropertyNameSyntax computedSetterName &&
+                        !TryResolveStaticComputedPropertyName(computedSetterName, scope, out _) &&
+                        !IsSerializableComputedPropertyName(computedSetterName.Expression, scope))
+                    {
+                        RecordDynamicComputedIndexValue(
+                            ref dynamicIndexValues,
+                            computedSetterName,
+                            setterType,
+                            scope);
+                        break;
+                    }
+
+                    var (setterName, setterNameNode) = GetObjectLiteralMemberName(setter.Name, scope);
+                    UpsertObjectLiteralAccessor(
+                        properties,
+                        setterName,
+                        setterNameNode,
+                        setterType,
+                        isGetter: false,
+                        optional: setter.Parameters.Count > 0 && setter.Parameters[0].IsOptional);
+                    break;
+                }
                 case SpreadAssignmentSyntax spread:
                     if (TryExpandObjectSpreadType(spread.Expression, scope) is { } spreadType)
                     {
@@ -889,7 +1299,227 @@ public sealed partial class DeclarationEmitter
             }
         }
 
+        if (dynamicIndexValues is not null)
+        {
+            var indexProperties = new List<DeclaredProperty>();
+            var allDynamicValues = dynamicIndexValues.Values.SelectMany(static values => values).ToArray();
+            foreach (var pair in dynamicIndexValues.OrderBy(static pair => pair.Key == "number" ? 1 : 0))
+            {
+                var valueTypes = new List<DeclaredType>(pair.Value);
+                if (pair.Key == "string")
+                {
+                    valueTypes.AddRange(allDynamicValues);
+                    valueTypes.AddRange(properties.Select(static property => property.Type));
+                }
+                else
+                {
+                    valueTypes.AddRange(properties
+                        .Where(static property => IsNumericDeclaredPropertyName(property.Name))
+                        .Select(static property => property.Type));
+                }
+
+                var indexValueType = CombineTypes(valueTypes);
+                var indexName = pair.Key == "number" ? "[x: number]" : "[x: string]";
+                indexProperties.Add(new DeclaredProperty(indexName, Optional: false, indexValueType));
+            }
+
+            properties.InsertRange(0, indexProperties);
+        }
+
         return new ObjectDeclaredType(properties);
+    }
+
+    private void RecordDynamicComputedIndexValue(
+        ref Dictionary<string, List<DeclaredType>>? dynamicIndexValues,
+        ComputedPropertyNameSyntax computed,
+        DeclaredType valueType,
+        InferenceScope? scope)
+    {
+        var keyType = InferExpressionType(computed.Expression, scope);
+        var kind = IsNumericComputedIndexType(keyType) ? "number" : "string";
+        dynamicIndexValues ??= new Dictionary<string, List<DeclaredType>>(StringComparer.Ordinal);
+        if (!dynamicIndexValues.TryGetValue(kind, out var values))
+        {
+            values = [];
+            dynamicIndexValues[kind] = values;
+        }
+
+        values.Add(valueType);
+    }
+
+    private bool IsSerializableComputedPropertyName(
+        ExpressionSyntax expression,
+        InferenceScope? scope)
+    {
+        while (expression is ParenthesizedExpressionSyntax parenthesized)
+        {
+            expression = parenthesized.Expression;
+        }
+
+        return expression switch
+        {
+            LiteralExpressionSyntax { Kind: SyntaxKind.NumericLiteralExpression } => true,
+            PrefixUnaryExpressionSyntax
+            {
+                OperatorToken: SyntaxKind.MinusToken,
+                Operand: LiteralExpressionSyntax { Kind: SyntaxKind.NumericLiteralExpression },
+            } => true,
+            IdentifierExpressionSyntax identifier =>
+                CurrentFile(scope) is { } file && ResolveNameDeclaration(file, identifier.Value) is not null,
+            PropertyAccessExpressionSyntax { IsOptional: false } access =>
+                IsSerializableComputedPropertyName(access.Expression, scope),
+            _ => false,
+        };
+    }
+
+    private static bool IsNumericComputedIndexType(DeclaredType type) => type switch
+    {
+        _ when IsNumberType(type) => true,
+        UnionDeclaredType union when union.Types.Count > 0 && union.Types.All(IsNumberType) => true,
+        SyntaxDeclaredType { Syntax: ParenthesizedTypeSyntax parenthesized } =>
+            IsNumericComputedIndexType(new SyntaxDeclaredType(parenthesized.Type, MapSource: false)),
+        _ => false,
+    };
+
+    private static bool IsNumericDeclaredPropertyName(string name)
+    {
+        if (string.IsNullOrEmpty(name) || name[0] is '[' or '\'' or '"' or '`')
+        {
+            return false;
+        }
+
+        return double.TryParse(name, NumberStyles.Float, CultureInfo.InvariantCulture, out _);
+    }
+
+    private (string Name, NameSyntax? NameNode) GetObjectLiteralMemberName(
+        NameSyntax name,
+        InferenceScope? scope)
+    {
+        if (name is ComputedPropertyNameSyntax computed &&
+            TryResolveStaticComputedPropertyName(computed, scope, out var staticName))
+        {
+            return (staticName, null);
+        }
+
+        return (name.Source.ToString(name.Span), name);
+    }
+
+    private FunctionDeclaredType CreateObjectLiteralMethodType(
+        MethodDeclarationSyntax method,
+        InferenceScope? scope)
+    {
+        var methodScope = scope ?? new InferenceScope
+        {
+            SourceFile = SourceFileForNode(method) ?? _sourceFile,
+        };
+        var returnType = method.ReturnType is not null
+            ? new SyntaxDeclaredType(method.ReturnType)
+            : method.Body is not null
+                ? InferMethodReturnType(method, methodScope)
+                : new KeywordDeclaredType("any");
+        return new FunctionDeclaredType(method.TypeParameters, method.Parameters, returnType);
+    }
+
+    private DeclaredType CreateObjectLiteralSetterType(
+        SetAccessorDeclarationSyntax setter,
+        InferenceScope? scope)
+    {
+        if (setter.Parameters.Count == 0)
+        {
+            return new KeywordDeclaredType("any");
+        }
+
+        var parameter = setter.Parameters[0];
+        if (parameter.Type is not null)
+        {
+            return new SyntaxDeclaredType(parameter.Type);
+        }
+
+        return parameter.Initializer is not null
+            ? InferExpressionType(parameter.Initializer, scope)
+            : new KeywordDeclaredType("any");
+    }
+
+    private static void UpsertObjectLiteralProperty(
+        List<DeclaredProperty> properties,
+        DeclaredProperty member)
+    {
+        for (var i = 0; i < properties.Count; i++)
+        {
+            if (properties[i].Name == member.Name)
+            {
+                properties[i] = member;
+                return;
+            }
+        }
+
+        properties.Add(member);
+    }
+
+    private static void UpsertObjectLiteralAccessor(
+        List<DeclaredProperty> properties,
+        string name,
+        NameSyntax? nameNode,
+        DeclaredType type,
+        bool isGetter,
+        bool optional)
+    {
+        for (var i = properties.Count - 1; i >= 0; i--)
+        {
+            var existing = properties[i];
+            if (existing.Name != name)
+            {
+                continue;
+            }
+
+            if (existing.IsMethod)
+            {
+                properties[i] = new DeclaredProperty(
+                    name,
+                    optional,
+                    type,
+                    nameNode,
+                    IsReadonly: isGetter);
+                return;
+            }
+
+            if (isGetter)
+            {
+                properties[i] = existing with
+                {
+                    Optional = existing.Optional || optional,
+                    Type = type,
+                    IsReadonly = true,
+                    NameNode = existing.NameNode ?? nameNode,
+                };
+                return;
+            }
+
+            if (existing.IsReadonly)
+            {
+                properties[i] = existing with
+                {
+                    Optional = existing.Optional || optional,
+                    IsReadonly = false,
+                };
+                return;
+            }
+
+            properties[i] = existing with
+            {
+                Optional = existing.Optional || optional,
+                Type = type,
+                NameNode = existing.NameNode ?? nameNode,
+            };
+            return;
+        }
+
+        properties.Add(new DeclaredProperty(
+            name,
+            optional,
+            type,
+            nameNode,
+            IsReadonly: isGetter));
     }
 
     private bool TryResolveStaticComputedPropertyName(
@@ -1022,19 +1652,21 @@ public sealed partial class DeclarationEmitter
         {
             if (element is OmittedExpressionSyntax)
             {
+                if (_strictNullChecks)
+                {
+                    elementTypes.Add(new KeywordDeclaredType("undefined"));
+                }
+
                 continue;
             }
 
             if (element is SpreadElementSyntax spread)
             {
-                if (InferExpressionType(spread.Expression, scope) is ArrayDeclaredType arrayType)
-                {
-                    elementTypes.Add(arrayType.ElementType);
-                }
-                else
-                {
-                    elementTypes.Add(new KeywordDeclaredType("any"));
-                }
+                elementTypes.AddRange(ExpandSpreadElementTypes(
+                    InferExpressionType(spread.Expression, scope),
+                    scope,
+                    new HashSet<DeclaredType>(ReferenceEqualityComparer.Instance),
+                    depth: 0));
 
                 continue;
             }
@@ -1044,10 +1676,173 @@ public sealed partial class DeclarationEmitter
 
         if (elementTypes.Count == 0)
         {
-            return new ArrayDeclaredType(new KeywordDeclaredType("any"));
+            return new ArrayDeclaredType(new KeywordDeclaredType(_strictNullChecks ? "never" : "any"));
         }
 
         return new ArrayDeclaredType(CombineTypes(elementTypes));
+    }
+
+    private IReadOnlyList<DeclaredType> ExpandSpreadElementTypes(
+        DeclaredType type,
+        InferenceScope? scope,
+        HashSet<DeclaredType> visited,
+        int depth)
+    {
+        if (depth > 24 || !visited.Add(type))
+        {
+            return [new KeywordDeclaredType("any")];
+        }
+
+        switch (type)
+        {
+            case ArrayDeclaredType array:
+                return [array.ElementType];
+            case TupleDeclaredType tuple:
+                return tuple.Types;
+            case NamedDeclaredType { TypeAlias: { } alias }:
+                return ExpandSpreadElementTypes(
+                    new SyntaxDeclaredType(alias.Type, MapSource: false),
+                    scope,
+                    visited,
+                    depth + 1);
+            case SyntaxDeclaredType { Syntax: ParenthesizedTypeSyntax parenthesized } syntax:
+                return ExpandSpreadElementTypes(
+                    new SyntaxDeclaredType(parenthesized.Type, syntax.MapSource, syntax.Renames),
+                    scope,
+                    visited,
+                    depth + 1);
+            case SyntaxDeclaredType
+            {
+                Syntax: TypeOperatorSyntax { OperatorToken: SyntaxKind.ReadonlyKeyword, Type: var operand },
+            } syntax:
+                return ExpandSpreadElementTypes(
+                    new SyntaxDeclaredType(operand, syntax.MapSource, syntax.Renames),
+                    scope,
+                    visited,
+                    depth + 1);
+            case SyntaxDeclaredType { Syntax: ArrayTypeSyntax array } syntax:
+                return [new SyntaxDeclaredType(array.ElementType, syntax.MapSource, syntax.Renames)];
+            case SyntaxDeclaredType { Syntax: TupleTypeSyntax tuple } syntax:
+                return ExpandTupleSyntaxElementTypes(tuple, syntax, scope, visited, depth + 1);
+            case SyntaxDeclaredType { Syntax: TypeReferenceSyntax reference } syntax:
+            {
+                var owner = SourceFileForNode(syntax.Syntax) ?? CurrentFile(scope);
+                if (owner is not null && reference.TypeName is IdentifierNameSyntax identifier)
+                {
+                    var resolved = ResolveNameDeclaration(owner, identifier.Value);
+                    if (resolved is not null)
+                    {
+                        var resolvedType = CreateResolvedDeclaredType(resolved, reference.TypeArguments);
+                        if (resolvedType is not SyntaxDeclaredType same)
+                        {
+                            return ExpandSpreadElementTypes(resolvedType, scope, visited, depth + 1);
+                        }
+                    }
+                }
+
+                break;
+            }
+        }
+
+        return [new KeywordDeclaredType("any")];
+    }
+
+    private IReadOnlyList<DeclaredType> ExpandTupleSyntaxElementTypes(
+        TupleTypeSyntax tuple,
+        SyntaxDeclaredType ownerSyntax,
+        InferenceScope? scope,
+        HashSet<DeclaredType> visited,
+        int depth)
+    {
+        var elements = new List<DeclaredType>(tuple.Elements.Count);
+        foreach (var rawElement in tuple.Elements)
+        {
+            var element = rawElement;
+            var isRest = false;
+            var isOptional = false;
+            if (element is NamedTupleMemberSyntax named)
+            {
+                isRest = named.IsRest;
+                isOptional = named.IsOptional;
+                element = named.Type;
+            }
+
+            if (element is RestTypeSyntax rest)
+            {
+                isRest = true;
+                element = rest.Type;
+            }
+
+            if (element is OptionalTypeSyntax optional)
+            {
+                isOptional = true;
+                element = optional.Type;
+            }
+
+            if (isRest)
+            {
+                var restMemberType = new SyntaxDeclaredType(element, ownerSyntax.MapSource, ownerSyntax.Renames);
+                elements.AddRange(ExpandSpreadElementTypes(restMemberType, scope, visited, depth + 1));
+                continue;
+            }
+
+            DeclaredType elementType = new SyntaxDeclaredType(
+                element,
+                ownerSyntax.MapSource,
+                ownerSyntax.Renames);
+            if (isOptional && _strictNullChecks)
+            {
+                elementType = CombineTypes(
+                [
+                    elementType,
+                    new KeywordDeclaredType("undefined"),
+                ]);
+            }
+
+            elements.Add(elementType);
+        }
+
+        return elements;
+    }
+
+    private DeclaredType InferConstArrayLiteralType(ArrayLiteralExpressionSyntax literal, InferenceScope? scope)
+    {
+        var types = new List<DeclaredType>();
+        foreach (var element in literal.Elements)
+        {
+            if (element is OmittedExpressionSyntax)
+            {
+                types.Add(new KeywordDeclaredType("undefined"));
+                continue;
+            }
+
+            if (element is SpreadElementSyntax spread)
+            {
+                types.Add(InferExpressionType(spread.Expression, scope) is ArrayDeclaredType array
+                    ? array.ElementType
+                    : new KeywordDeclaredType("any"));
+                continue;
+            }
+
+            if (element is LiteralExpressionSyntax literalElement &&
+                literalElement.Kind is SyntaxKind.NumericLiteralExpression or
+                    SyntaxKind.StringLiteralExpression or
+                    SyntaxKind.NoSubstitutionTemplateLiteral or
+                    SyntaxKind.TrueLiteralExpression or
+                    SyntaxKind.FalseLiteralExpression or
+                    SyntaxKind.BigIntLiteralExpression or
+                    SyntaxKind.NullLiteralExpression)
+            {
+                types.Add(new SyntaxDeclaredType(
+                    new LiteralTypeSyntax(literalElement.Source, literalElement.Span, literalElement),
+                    MapSource: false));
+                continue;
+            }
+
+            types.Add(InferExpressionType(element, scope));
+        }
+
+        return new TupleDeclaredType(types);
     }
 
     private DeclaredType InferArrayBindingLiteralType(ArrayLiteralExpressionSyntax literal, InferenceScope? scope)
@@ -1082,14 +1877,21 @@ public sealed partial class DeclarationEmitter
             {
                 var left = InferExpressionType(binary.Left, scope);
                 var right = InferExpressionType(binary.Right, scope);
-                if (IsStringType(left) || IsStringType(right))
-                {
-                    return new KeywordDeclaredType("string");
-                }
-
-                if (IsNumberType(left) && IsNumberType(right))
+                var leftKind = ClassifyPlusOperand(binary.Left, left, scope);
+                var rightKind = ClassifyPlusOperand(binary.Right, right, scope);
+                if (leftKind == "number" && rightKind == "number")
                 {
                     return new KeywordDeclaredType("number");
+                }
+
+                if (leftKind == "bigint" && rightKind == "bigint")
+                {
+                    return new KeywordDeclaredType("bigint");
+                }
+
+                if (leftKind == "string" || rightKind == "string")
+                {
+                    return new KeywordDeclaredType("string");
                 }
 
                 return new KeywordDeclaredType("any");
@@ -1097,17 +1899,27 @@ public sealed partial class DeclarationEmitter
             case SyntaxKind.MinusToken or SyntaxKind.AsteriskToken or SyntaxKind.SlashToken or SyntaxKind.PercentToken or
                 SyntaxKind.AsteriskAsteriskToken or SyntaxKind.AmpersandToken or SyntaxKind.BarToken or SyntaxKind.CaretToken or
                 SyntaxKind.LessThanLessThanToken or SyntaxKind.GreaterThanGreaterThanToken or SyntaxKind.GreaterThanGreaterThanGreaterThanToken:
-                return new KeywordDeclaredType("number");
+                return IsBigIntType(InferExpressionType(binary.Left, scope)) &&
+                       IsBigIntType(InferExpressionType(binary.Right, scope))
+                    ? new KeywordDeclaredType("bigint")
+                    : new KeywordDeclaredType("number");
             case SyntaxKind.EqualsEqualsToken or SyntaxKind.ExclamationEqualsToken or SyntaxKind.EqualsEqualsEqualsToken or
                 SyntaxKind.ExclamationEqualsEqualsToken or SyntaxKind.LessThanToken or SyntaxKind.LessThanEqualsToken or
                 SyntaxKind.GreaterThanToken or SyntaxKind.GreaterThanEqualsToken or SyntaxKind.InKeyword or SyntaxKind.InstanceOfKeyword:
                 return new KeywordDeclaredType("boolean");
             case SyntaxKind.AmpersandAmpersandToken or SyntaxKind.BarBarToken or SyntaxKind.QuestionQuestionToken:
-                return CombineTypes(
-                [
-                    InferExpressionType(binary.Left, scope),
-                    InferExpressionType(binary.Right, scope),
-                ]);
+            {
+                var left = InferExpressionType(binary.Left, scope);
+                var right = InferExpressionType(binary.Right, scope);
+                if (binary.OperatorToken == SyntaxKind.QuestionQuestionToken &&
+                    _strictNullChecks &&
+                    TryStripNullishDeclaredType(left, out var nonNullLeft))
+                {
+                    return CombineTypes([nonNullLeft, right]);
+                }
+
+                return CombineTypes([left, right]);
+            }
             default:
                 return new KeywordDeclaredType("any");
         }
@@ -1116,14 +1928,540 @@ public sealed partial class DeclarationEmitter
     private static bool IsStringType(DeclaredType type) => type switch
     {
         KeywordDeclaredType { Keyword: "string" } => true,
+        SyntaxDeclaredType { Syntax: KeywordTypeSyntax { Kind: SyntaxKind.StringType } } => true,
         _ => false,
     };
 
     private static bool IsNumberType(DeclaredType type) => type switch
     {
         KeywordDeclaredType { Keyword: "number" } => true,
+        SyntaxDeclaredType { Syntax: KeywordTypeSyntax { Kind: SyntaxKind.NumberType } } => true,
         _ => false,
     };
+
+    private static bool IsBigIntType(DeclaredType type) => type switch
+    {
+        KeywordDeclaredType { Keyword: "bigint" } => true,
+        SyntaxDeclaredType { Syntax: KeywordTypeSyntax { Kind: SyntaxKind.BigIntType } } => true,
+        _ => false,
+    };
+
+    private string? ClassifyPlusOperand(ExpressionSyntax expression, DeclaredType inferredType, InferenceScope? scope)
+    {
+        if (IsStringType(inferredType))
+        {
+            return "string";
+        }
+
+        if (IsNumberType(inferredType))
+        {
+            return "number";
+        }
+
+        if (IsBigIntType(inferredType))
+        {
+            return "bigint";
+        }
+
+        return TryGetEnumPlusOperandKind(expression, inferredType, scope);
+    }
+
+    private string? TryGetEnumPlusOperandKind(
+        ExpressionSyntax expression,
+        DeclaredType inferredType,
+        InferenceScope? scope)
+    {
+        while (expression is ParenthesizedExpressionSyntax parenthesized)
+        {
+            expression = parenthesized.Expression;
+        }
+
+        if (expression is IdentifierExpressionSyntax)
+        {
+            return TryGetEnumKindFromDeclaredType(inferredType, scope, out var declaredKind)
+                ? declaredKind
+                : null;
+        }
+
+        string? enumName = null;
+        string? memberName = null;
+        if (expression is PropertyAccessExpressionSyntax
+            {
+                Expression: IdentifierExpressionSyntax accessEnum,
+                Name: IdentifierNameSyntax memberNameSyntax,
+            })
+        {
+            enumName = accessEnum.Value;
+            memberName = memberNameSyntax.Value;
+        }
+        else if (expression is ElementAccessExpressionSyntax
+        {
+            Expression: IdentifierExpressionSyntax elementEnum,
+            ArgumentExpression: LiteralExpressionSyntax
+            {
+                Kind: SyntaxKind.StringLiteralExpression or SyntaxKind.NoSubstitutionTemplateLiteral,
+            } literal,
+        })
+        {
+            enumName = elementEnum.Value;
+            memberName = literal.CookedValue;
+        }
+
+        if (enumName is null ||
+            memberName is null ||
+            ResolveEnumDeclaration(enumName, CurrentFile(scope), scope) is not { } declaration)
+        {
+            return null;
+        }
+
+        var member = declaration.Members.FirstOrDefault(candidate =>
+            candidate.Name is IdentifierNameSyntax && candidate.Name.Value == memberName);
+        if (member?.Initializer is TemplateExpressionSyntax ||
+            member?.Initializer is LiteralExpressionSyntax
+            {
+                Kind: SyntaxKind.StringLiteralExpression or SyntaxKind.NoSubstitutionTemplateLiteral,
+            })
+        {
+            return "string";
+        }
+
+        if (member?.Initializer is LiteralExpressionSyntax { Kind: SyntaxKind.NumericLiteralExpression } ||
+            member?.Initializer is null && declaration.Members.All(static candidate =>
+                candidate.Initializer is null or LiteralExpressionSyntax { Kind: SyntaxKind.NumericLiteralExpression }))
+        {
+            return "number";
+        }
+
+        return declaration.Members.Any(static candidate =>
+            candidate.Initializer is TemplateExpressionSyntax ||
+            candidate.Initializer is LiteralExpressionSyntax
+            {
+                Kind: SyntaxKind.StringLiteralExpression or SyntaxKind.NoSubstitutionTemplateLiteral,
+            })
+            ? "string"
+            : "number";
+    }
+
+    private bool TryGetEnumKindFromDeclaredType(
+        DeclaredType type,
+        InferenceScope? scope,
+        out string kind)
+    {
+        switch (type)
+        {
+            case SyntaxDeclaredType { Syntax: ParenthesizedTypeSyntax parenthesized } syntax:
+                return TryGetEnumKindFromDeclaredType(
+                    new SyntaxDeclaredType(parenthesized.Type, syntax.MapSource, syntax.Renames),
+                    scope,
+                    out kind);
+            case SyntaxDeclaredType
+            {
+                Syntax: TypeReferenceSyntax { TypeName: IdentifierNameSyntax identifier },
+            }:
+                return TryGetEnumKindFromDeclaration(
+                    ResolveEnumDeclaration(identifier.Value, CurrentFile(scope), scope),
+                    out kind);
+            case NamedDeclaredType named:
+                return TryGetEnumKindFromDeclaration(
+                    ResolveEnumDeclaration(named.Name, named.SourceFile ?? CurrentFile(scope), scope),
+                    out kind);
+            default:
+                kind = string.Empty;
+                return false;
+        }
+    }
+
+    private static bool TryGetEnumKindFromDeclaration(EnumDeclarationSyntax? declaration, out string kind)
+    {
+        if (declaration is null)
+        {
+            kind = string.Empty;
+            return false;
+        }
+
+        kind = declaration.Members.Any(static member =>
+            member.Initializer is TemplateExpressionSyntax ||
+            member.Initializer is LiteralExpressionSyntax
+            {
+                Kind: SyntaxKind.StringLiteralExpression or SyntaxKind.NoSubstitutionTemplateLiteral,
+            })
+            ? "string"
+            : "number";
+        return true;
+    }
+
+    private EnumDeclarationSyntax? ResolveEnumDeclaration(
+        string name,
+        SourceFileSyntax? sourceFile,
+        InferenceScope? scope)
+    {
+        var file = sourceFile ?? CurrentFile(scope);
+        var resolved = file is null ? null : ResolveNameDeclaration(file, name);
+        return resolved?.Declaration.Statement as EnumDeclarationSyntax;
+    }
+
+    private static string? TryGetElementAccessPropertyName(ExpressionSyntax expression)
+    {
+        expression = expression is ParenthesizedExpressionSyntax parenthesized
+            ? parenthesized.Expression
+            : expression;
+        return expression switch
+        {
+            LiteralExpressionSyntax { Kind: SyntaxKind.StringLiteralExpression or SyntaxKind.NoSubstitutionTemplateLiteral } literal =>
+                literal.CookedValue,
+            LiteralExpressionSyntax { Kind: SyntaxKind.NumericLiteralExpression } literal => literal.Text,
+            _ => null,
+        };
+    }
+
+    private DeclaredType? InferElementAccessType(
+        DeclaredType receiverType,
+        ExpressionSyntax keyExpression,
+        InferenceScope? scope)
+    {
+        var keyType = InferExpressionType(keyExpression, scope);
+        var propertyName = TryGetElementAccessPropertyName(keyExpression);
+        int? literalIndex = propertyName is not null &&
+            int.TryParse(propertyName, NumberStyles.None, CultureInfo.InvariantCulture, out var parsedIndex)
+                ? parsedIndex
+                : null;
+
+        switch (receiverType)
+        {
+            case UnionDeclaredType unionReceiver:
+            {
+                var results = new List<DeclaredType>(unionReceiver.Types.Count);
+                foreach (var member in unionReceiver.Types)
+                {
+                    var memberResult = InferElementAccessType(member, keyExpression, scope);
+                    if (memberResult is null)
+                    {
+                        return null;
+                    }
+
+                    if (memberResult is KeywordDeclaredType { Keyword: "any" })
+                    {
+                        return memberResult;
+                    }
+
+                    if (!IsNullishDeclaredType(memberResult))
+                    {
+                        results.Add(memberResult);
+                    }
+                }
+
+                return results.Count == 0 ? null : CombineTypes(results);
+            }
+            case SyntaxDeclaredType { Syntax: UnionTypeSyntax unionSyntax } unionType:
+            {
+                var results = new List<DeclaredType>(unionSyntax.Types.Count);
+                foreach (var memberSyntax in unionSyntax.Types)
+                {
+                    var memberType = new SyntaxDeclaredType(memberSyntax, unionType.MapSource, unionType.Renames);
+                    if (IsNullishDeclaredType(memberType))
+                    {
+                        continue;
+                    }
+
+                    var memberResult = InferElementAccessType(memberType, keyExpression, scope);
+                    if (memberResult is null)
+                    {
+                        return null;
+                    }
+
+                    if (memberResult is KeywordDeclaredType { Keyword: "any" })
+                    {
+                        return memberResult;
+                    }
+
+                    results.Add(memberResult);
+                }
+
+                return results.Count == 0 ? null : CombineTypes(results);
+            }
+            case ArrayDeclaredType array:
+                return array.ElementType;
+            case TupleDeclaredType tuple:
+                if (literalIndex is { } tupleIndex)
+                {
+                    return tupleIndex >= 0 && tupleIndex < tuple.Types.Count
+                        ? tuple.Types[tupleIndex]
+                        : new KeywordDeclaredType("undefined");
+                }
+
+                return IsNumericIndexExpressionType(keyType)
+                    ? CombineTypes(tuple.Types)
+                    : TryGetReceiverIndexSignatureType(receiverType, keyType, propertyName, scope);
+            case SyntaxDeclaredType { Syntax: ParenthesizedTypeSyntax parenthesized } syntax:
+                return InferElementAccessType(
+                    new SyntaxDeclaredType(parenthesized.Type, syntax.MapSource, syntax.Renames),
+                    keyExpression,
+                    scope);
+            case SyntaxDeclaredType
+            {
+                Syntax: TypeOperatorSyntax { OperatorToken: SyntaxKind.ReadonlyKeyword, Type: var operand },
+            } syntax:
+                return InferElementAccessType(
+                    new SyntaxDeclaredType(operand, syntax.MapSource, syntax.Renames),
+                    keyExpression,
+                    scope);
+            case SyntaxDeclaredType { Syntax: ArrayTypeSyntax array } syntax:
+                return new SyntaxDeclaredType(array.ElementType, syntax.MapSource, syntax.Renames);
+            case SyntaxDeclaredType { Syntax: TupleTypeSyntax tuple } syntax:
+            {
+                var elements = ExpandTupleSyntaxElementTypes(
+                    tuple,
+                    syntax,
+                    scope,
+                    new HashSet<DeclaredType>(ReferenceEqualityComparer.Instance),
+                    depth: 0);
+                if (literalIndex is { } elementIndex)
+                {
+                    return elementIndex >= 0 && elementIndex < elements.Count
+                        ? elements[elementIndex]
+                        : new KeywordDeclaredType("undefined");
+                }
+
+                return IsNumericIndexExpressionType(keyType) && elements.Count > 0
+                    ? CombineTypes(elements)
+                    : TryGetReceiverIndexSignatureType(receiverType, keyType, propertyName, scope);
+            }
+            case SyntaxDeclaredType { Syntax: KeywordTypeSyntax { Kind: SyntaxKind.StringType } }:
+                return IsNumericIndexExpressionType(keyType)
+                    ? new KeywordDeclaredType("string")
+                    : TryGetReceiverIndexSignatureType(receiverType, keyType, propertyName, scope);
+        }
+
+        if (propertyName is not null &&
+            TryGetMemberType(receiverType, propertyName, scope) is { } namedMember)
+        {
+            return namedMember;
+        }
+
+        return TryGetReceiverIndexSignatureType(receiverType, keyType, propertyName, scope);
+    }
+
+    private static bool IsNumericIndexExpressionType(DeclaredType type) => type switch
+    {
+        _ when IsNumberType(type) => true,
+        UnionDeclaredType union when union.Types.Count > 0 && union.Types.All(IsNumberType) => true,
+        _ => false,
+    };
+
+    private DeclaredType? TryGetReceiverIndexSignatureType(
+        DeclaredType receiverType,
+        DeclaredType keyType,
+        string? propertyName,
+        InferenceScope? scope,
+        IReadOnlyDictionary<string, DeclaredType>? substitutions = null,
+        int depth = 0)
+    {
+        if (depth > 16)
+        {
+            return null;
+        }
+
+        var wantsNumber = propertyName is not null
+            ? IsNumericDeclaredPropertyName(propertyName)
+            : IsNumberType(keyType);
+        receiverType = SubstituteDeclaredType(receiverType, substitutions);
+        switch (receiverType)
+        {
+            case ObjectDeclaredType objectType:
+                return objectType.Properties.FirstOrDefault(property =>
+                    property.Name == (wantsNumber ? "[x: number]" : "[x: string]"))?.Type;
+            case NamedDeclaredType { TypeAlias: { } alias }:
+                var aliasMap = BuildTypeArgumentMap(
+                    alias.TypeParameters,
+                    receiverType is NamedDeclaredType namedAlias ? namedAlias.TypeArguments : null,
+                    receiverType is NamedDeclaredType aliasOwner ? aliasOwner.SourceFile : null,
+                    substitutions);
+                return TryGetReceiverIndexSignatureType(
+                    new SyntaxDeclaredType(alias.Type, MapSource: false),
+                    keyType,
+                    propertyName,
+                    scope,
+                    aliasMap,
+                    depth + 1);
+            case SyntaxDeclaredType { Syntax: ParenthesizedTypeSyntax parenthesized } syntax:
+                return TryGetReceiverIndexSignatureType(
+                    new SyntaxDeclaredType(parenthesized.Type, syntax.MapSource, syntax.Renames),
+                    keyType,
+                    propertyName,
+                    scope,
+                    substitutions,
+                    depth + 1);
+            case SyntaxDeclaredType { Syntax: ObjectTypeSyntax objectSyntax }:
+                return FindSyntaxIndexSignature(objectSyntax.Members, wantsNumber);
+            case SyntaxDeclaredType
+            {
+                Syntax: TypeReferenceSyntax reference,
+            } when reference.TypeName is IdentifierNameSyntax identifier:
+            {
+                var resolved = ResolveNameDeclaration(CurrentFile(scope), identifier.Value);
+                if (resolved?.Declaration.Statement is InterfaceDeclarationSyntax interfaceDeclaration)
+                {
+                    var map = BuildTypeArgumentMap(
+                        interfaceDeclaration.TypeParameters,
+                        reference.TypeArguments,
+                        resolved.File,
+                        substitutions);
+                    var indexType = FindSyntaxIndexSignature(interfaceDeclaration.Members, wantsNumber);
+                    return indexType is null ? null : SubstituteDeclaredType(indexType, map);
+                }
+
+                if (resolved?.Declaration.Statement is TypeAliasDeclarationSyntax alias)
+                {
+                    var map = BuildTypeArgumentMap(
+                        alias.TypeParameters,
+                        reference.TypeArguments,
+                        resolved.File,
+                        substitutions);
+                    return TryGetReceiverIndexSignatureType(
+                        new SyntaxDeclaredType(alias.Type, MapSource: false),
+                        keyType,
+                        propertyName,
+                        new InferenceScope { SourceFile = resolved.File },
+                        map,
+                        depth + 1);
+                }
+
+                return null;
+            }
+            case NamedDeclaredType { Interface: { } declaration }:
+            {
+                var interfaceMap = BuildTypeArgumentMap(
+                    declaration.TypeParameters,
+                    (receiverType as NamedDeclaredType)?.TypeArguments,
+                    (receiverType as NamedDeclaredType)?.SourceFile,
+                    substitutions);
+                var indexType = FindSyntaxIndexSignature(declaration.Members, wantsNumber);
+                return indexType is null ? null : SubstituteDeclaredType(indexType, interfaceMap);
+            }
+            case UnionDeclaredType union:
+            {
+                var members = new List<DeclaredType>();
+                foreach (var member in union.Types)
+                {
+                    if (TryGetReceiverIndexSignatureType(member, keyType, propertyName, scope, substitutions, depth + 1) is { } indexed)
+                    {
+                        members.Add(indexed);
+                    }
+                    else
+                    {
+                        return null;
+                    }
+                }
+
+                return members.Count == 0 ? null : CombineTypes(members);
+            }
+        }
+
+        return null;
+
+        static DeclaredType? FindSyntaxIndexSignature(IReadOnlyList<TypeElementSyntax> members, bool wantsNumber)
+        {
+            SyntaxDeclaredType? stringIndex = null;
+            SyntaxDeclaredType? numberIndex = null;
+            foreach (var member in members)
+            {
+                if (member is not IndexSignatureSyntax index)
+                {
+                    continue;
+                }
+
+                var value = new SyntaxDeclaredType(index.ValueType, MapSource: false);
+                if (index.KeyType is KeywordTypeSyntax { Kind: SyntaxKind.NumberType })
+                {
+                    numberIndex ??= value;
+                }
+                else if (index.KeyType is KeywordTypeSyntax { Kind: SyntaxKind.StringType })
+                {
+                    stringIndex ??= value;
+                }
+            }
+
+            return wantsNumber ? numberIndex ?? stringIndex : stringIndex;
+        }
+    }
+
+    private static bool IsNullishDeclaredType(DeclaredType type) => type switch
+    {
+        KeywordDeclaredType { Keyword: "null" or "undefined" } => true,
+        SyntaxDeclaredType { Syntax: KeywordTypeSyntax { Kind: SyntaxKind.NullType or SyntaxKind.UndefinedType } } => true,
+        SyntaxDeclaredType { Syntax: ParenthesizedTypeSyntax parenthesized } =>
+            IsNullishDeclaredType(new SyntaxDeclaredType(parenthesized.Type, MapSource: false)),
+        _ => false,
+    };
+
+    private static bool TryStripNullishDeclaredType(DeclaredType type, out DeclaredType nonNullType)
+    {
+        var members = new List<DeclaredType>();
+        var sawNullish = false;
+        Collect(type);
+        if (!sawNullish || members.Count == 0)
+        {
+            nonNullType = type;
+            return false;
+        }
+
+        nonNullType = members.Count == 1 ? members[0] : new UnionDeclaredType(members);
+        return true;
+
+        void Collect(DeclaredType current)
+        {
+            switch (current)
+            {
+                case UnionDeclaredType union:
+                    foreach (var member in union.Types)
+                    {
+                        Collect(member);
+                    }
+
+                    return;
+                case SyntaxDeclaredType { Syntax: UnionTypeSyntax syntaxUnion } syntax:
+                    foreach (var syntaxMember in syntaxUnion.Types)
+                    {
+                        Collect(new SyntaxDeclaredType(syntaxMember, syntax.MapSource, syntax.Renames));
+                    }
+
+                    return;
+                case SyntaxDeclaredType { Syntax: ParenthesizedTypeSyntax parenthesized } syntax:
+                    Collect(new SyntaxDeclaredType(parenthesized.Type, syntax.MapSource, syntax.Renames));
+                    return;
+                default:
+                    if (IsNullishDeclaredType(current))
+                    {
+                        sawNullish = true;
+                    }
+                    else
+                    {
+                        members.Add(current);
+                    }
+
+                    return;
+            }
+        }
+    }
+
+    private DeclaredType InferUnaryNumericResultType(DeclaredType operandType)
+    {
+        if (IsBigIntType(operandType))
+        {
+            return new KeywordDeclaredType("bigint");
+        }
+
+        if (operandType is UnionDeclaredType union && union.Types.Any(IsBigIntType))
+        {
+            return CombineTypes(
+            [
+                new KeywordDeclaredType("number"),
+                new KeywordDeclaredType("bigint"),
+            ]);
+        }
+
+        return new KeywordDeclaredType("number");
+    }
 
     private DeclaredType CombineTypes(IReadOnlyList<DeclaredType> types)
     {
@@ -1134,8 +2472,25 @@ public sealed partial class DeclarationEmitter
 
         var unique = new List<DeclaredType>();
         var seen = new HashSet<string>(StringComparer.Ordinal);
+        var pending = new Queue<DeclaredType>();
         foreach (var type in types)
         {
+            pending.Enqueue(type);
+        }
+
+        while (pending.Count > 0)
+        {
+            var type = pending.Dequeue();
+            if (type is UnionDeclaredType nestedUnion)
+            {
+                foreach (var member in nestedUnion.Types)
+                {
+                    pending.Enqueue(member);
+                }
+
+                continue;
+            }
+
             if (type is KeywordDeclaredType { Keyword: "any" })
             {
                 return type;
@@ -1157,6 +2512,34 @@ public sealed partial class DeclarationEmitter
 
     private static double GetUnionRank(DeclaredType type) => type switch
     {
+        SyntaxDeclaredType
+        {
+            Syntax: LiteralTypeSyntax
+            {
+                Literal.Kind: SyntaxKind.StringLiteralExpression or SyntaxKind.NoSubstitutionTemplateLiteral,
+            },
+        } => 0,
+        SyntaxDeclaredType { Syntax: LiteralTypeSyntax { Literal.Kind: SyntaxKind.NumericLiteralExpression } } => 1,
+        SyntaxDeclaredType { Syntax: LiteralTypeSyntax { Literal.Kind: SyntaxKind.BigIntLiteralExpression } } => 2,
+        SyntaxDeclaredType
+        {
+            Syntax: LiteralTypeSyntax
+            {
+                Literal.Kind: SyntaxKind.TrueLiteralExpression or SyntaxKind.FalseLiteralExpression,
+            },
+        } => 3,
+        SyntaxDeclaredType { Syntax: KeywordTypeSyntax keyword } => keyword.Keyword switch
+        {
+            SyntaxKind.StringKeyword => 0,
+            SyntaxKind.NumberKeyword => 1,
+            SyntaxKind.BigIntKeyword => 2,
+            SyntaxKind.BooleanKeyword => 3,
+            SyntaxKind.SymbolKeyword => 4,
+            SyntaxKind.ObjectKeyword => 6,
+            SyntaxKind.NullKeyword => 30,
+            SyntaxKind.UndefinedKeyword => 31,
+            _ => 14,
+        },
         KeywordDeclaredType { Keyword: "any" or "unknown" } => -2,
         KeywordDeclaredType { Keyword: "void" } => -1,
         KeywordDeclaredType { Keyword: "string" } => 0,
@@ -1166,10 +2549,12 @@ public sealed partial class DeclarationEmitter
         KeywordDeclaredType { Keyword: "symbol" } => 4,
         KeywordDeclaredType { Keyword: "object" } => 6,
         NamedDeclaredType => 8,
+        PromiseDeclaredType => 8,
         ObjectDeclaredType => 9,
         ArrayDeclaredType => 10,
         TupleDeclaredType => 11,
         FunctionDeclaredType => 12,
+        OverloadedFunctionDeclaredType => 12,
         IntersectionDeclaredType => 13,
         KeywordDeclaredType { Keyword: "null" } => 30,
         KeywordDeclaredType { Keyword: "undefined" } => 31,
@@ -1178,19 +2563,28 @@ public sealed partial class DeclarationEmitter
 
     private string TypeFingerprint(DeclaredType type) => type switch
     {
+        SyntaxDeclaredType { Syntax: KeywordTypeSyntax keyword } => "k:" + keyword.Text,
         SyntaxDeclaredType syntax => "s:" + syntax.Syntax.Text,
         NamedDeclaredType named => "n:" + named.Name,
         ModuleNamespaceDeclaredType module => "m:" + NormalizeProjectPath(module.File.Source.FilePath),
+        PromiseDeclaredType promise => "p:" + TypeFingerprint(promise.ElementType),
         UniqueSymbolDeclaredType unique => "q:" + (unique.SourceFile is null
             ? unique.SymbolName
             : NormalizeProjectPath(unique.SourceFile.Source.FilePath) + ":" + unique.SymbolName),
         KeywordDeclaredType keyword => "k:" + keyword.Keyword,
-        ArrayDeclaredType array => "a:" + TypeFingerprint(array.ElementType),
-        TupleDeclaredType tuple => "t:" + string.Join(";", tuple.Types.Select(TypeFingerprint)),
+        ArrayDeclaredType array => (array.IsReadonly ? "ra:" : "a:") + TypeFingerprint(array.ElementType),
+        TupleDeclaredType tuple => "t:" + string.Join(";", tuple.Types.Select((type, index) =>
+            TypeFingerprint(type) + (tuple.OptionalElements is { } optional && index < optional.Count && optional[index] ? "?" : string.Empty))),
         ObjectDeclaredType objectType => "o:" + string.Join(";", objectType.Properties.Select(property => property.Name + ":" + TypeFingerprint(property.Type))),
         UnionDeclaredType union => "u:" + string.Join("|", union.Types.Select(TypeFingerprint)),
         IntersectionDeclaredType intersection => "i:" + string.Join("&", intersection.Types.Select(TypeFingerprint)),
-        FunctionDeclaredType function => "f:" + function.Parameters.Count.ToString(CultureInfo.InvariantCulture),
+        FunctionDeclaredType function => "f:" +
+            function.Parameters.Count.ToString(CultureInfo.InvariantCulture) +
+            (function.ParameterTypes is null
+                ? string.Empty
+                : ":" + string.Join(",", function.ParameterTypes.Select(type =>
+                    type is null ? "?" : TypeFingerprint(type)))),
+        OverloadedFunctionDeclaredType overloaded => "of:" + string.Join(";", overloaded.Signatures.Select(TypeFingerprint)),
         _ => type.ToString() ?? string.Empty,
     };
 
@@ -1334,6 +2728,51 @@ public sealed partial class DeclarationEmitter
             : $"import({specifier}).{named.Name}";
     }
 
+    private string ResolveModuleNamespaceType(ModuleNamespaceDeclaredType moduleNamespace)
+    {
+        var current = _sourceFile;
+        if (current is not null &&
+            TryResolveModuleNamespaceAlias(current, moduleNamespace.File, out var localName))
+        {
+            return "typeof " + localName;
+        }
+
+        var specifier = current is null
+            ? null
+            : GetPreferredModuleSpecifier(current, moduleNamespace.File) ??
+              GetRelativeModuleSpecifier(current, moduleNamespace.File);
+        return specifier is null
+            ? $"typeof import({QuoteModuleSpecifier(moduleNamespace.File.Source.FilePath.Replace('\\', '/'))})"
+            : $"typeof import({specifier})";
+    }
+
+    private bool TryResolveModuleNamespaceAlias(
+        SourceFileSyntax file,
+        SourceFileSyntax targetFile,
+        out string localName)
+    {
+        foreach (var import in file.Statements.OfType<ImportDeclarationSyntax>())
+        {
+            if (import.NamespaceImport is not { } namespaceImport)
+            {
+                continue;
+            }
+
+            var importedFile = ResolveImportedFile(file, import.ModuleSpecifier);
+            if (importedFile is not null && IsSameSourceFile(importedFile, targetFile))
+            {
+                localName = namespaceImport.Value;
+                return true;
+            }
+        }
+
+        localName = string.Empty;
+        return false;
+    }
+
+    private static string QuoteModuleSpecifier(string specifier) =>
+        "\"" + specifier.Replace("\\", "\\\\", StringComparison.Ordinal).Replace("\"", "\\\"", StringComparison.Ordinal) + "\"";
+
     private bool TryResolveLocalTypeReference(
         NamedDeclaredType named,
         SourceFileSyntax file,
@@ -1350,7 +2789,7 @@ public sealed partial class DeclarationEmitter
         foreach (var import in file.Statements.OfType<ImportDeclarationSyntax>())
         {
             var targetFile = ResolveImportedFile(file, import.ModuleSpecifier);
-            if (targetFile is null || !IsSameSourceFile(targetFile, named.SourceFile))
+            if (targetFile is null)
             {
                 continue;
             }
@@ -1358,11 +2797,29 @@ public sealed partial class DeclarationEmitter
             if (import.NamespaceImport is not null)
             {
                 var localName = import.NamespaceImport.Value;
-                if (IsSameDeclaredSymbol(ResolveExportedDeclaration(targetFile, named.Name, []), named))
+                if (IsSameSourceFile(targetFile, named.SourceFile))
                 {
-                    referenceName = localName;
-                    displayName = localName + "." + named.Name;
-                    return true;
+                    var memberPath = named.Name;
+                    var separator = memberPath.IndexOf('.');
+                    if (separator > 0)
+                    {
+                        var tail = memberPath[(separator + 1)..];
+                        if (IsSameDeclaredSymbol(
+                                ResolveExportedDeclaration(targetFile, tail, []),
+                                named))
+                        {
+                            memberPath = tail;
+                        }
+                    }
+
+                    if (IsSameDeclaredSymbol(
+                            ResolveExportedDeclaration(targetFile, memberPath, []),
+                            named))
+                    {
+                        referenceName = localName;
+                        displayName = localName + "." + memberPath;
+                        return true;
+                    }
                 }
             }
 
@@ -1402,6 +2859,26 @@ public sealed partial class DeclarationEmitter
             return ReferenceEquals(resolved.Declaration.Statement, named.ClassDeclaration);
         }
 
+        if (named.TypeAlias is not null)
+        {
+            return ReferenceEquals(resolved.Declaration.Statement, named.TypeAlias);
+        }
+
+        if (named.Interface is not null)
+        {
+            return ReferenceEquals(resolved.Declaration.Statement, named.Interface);
+        }
+
+        if (named.Module is not null)
+        {
+            return ReferenceEquals(resolved.Declaration.Statement, named.Module);
+        }
+
+        if (named.SourceFile is not null && !IsSameSourceFile(resolved.File, named.SourceFile))
+        {
+            return false;
+        }
+
         return string.Equals(resolved.Declaration.Name, named.Name, StringComparison.Ordinal);
     }
 
@@ -1423,7 +2900,9 @@ public sealed partial class DeclarationEmitter
             }
 
             var relative = Path.GetRelativePath(baseDirectory, Path.GetFullPath(targetPath)).Replace('\\', '/');
-            relative = MapEmittedModuleExtension(relative);
+            relative = _moduleResolver.GetFileModuleFormat(fromFile.Source.FilePath) == ModuleFormat.EsModule
+                ? MapEmittedModuleExtension(relative)
+                : StripTypeScriptModuleExtension(relative);
             if (!relative.StartsWith("./", StringComparison.Ordinal) &&
                 !relative.StartsWith("../", StringComparison.Ordinal))
             {
@@ -1441,6 +2920,15 @@ public sealed partial class DeclarationEmitter
     private string? GetPreferredModuleSpecifier(SourceFileSyntax fromFile, SourceFileSyntax targetFile)
     {
         var resolvedTargetPath = NormalizeProjectPathCached(targetFile.Source.FilePath);
+        foreach (var import in fromFile.Statements.OfType<ImportDeclarationSyntax>())
+        {
+            var importedFile = ResolveImportedFile(fromFile, import.ModuleSpecifier);
+            if (importedFile is not null && IsSameSourceFile(importedFile, targetFile))
+            {
+                return QuoteModuleSpecifier(UnquoteModuleSpecifier(import.ModuleSpecifier));
+            }
+        }
+
         var relative = GetRelativeModuleSpecifier(fromFile, targetFile);
         if (relative is null)
         {
@@ -1523,6 +3011,24 @@ public sealed partial class DeclarationEmitter
         }
 
         return relative;
+    }
+
+    private static string StripTypeScriptModuleExtension(string path)
+    {
+        if (path.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase) ||
+            path.EndsWith(".d.mts", StringComparison.OrdinalIgnoreCase) ||
+            path.EndsWith(".d.cts", StringComparison.OrdinalIgnoreCase))
+        {
+            return path[..path.LastIndexOf(".d.", StringComparison.OrdinalIgnoreCase)];
+        }
+
+        if (path.EndsWith(".ts", StringComparison.OrdinalIgnoreCase) ||
+            path.EndsWith(".tsx", StringComparison.OrdinalIgnoreCase))
+        {
+            return path[..path.LastIndexOf('.')];
+        }
+
+        return path;
     }
 
     private DeclaredType? TryConvertTypeReference(TypeSyntax syntax, SourceFileSyntax owner)
@@ -1732,7 +3238,10 @@ public sealed partial class DeclarationEmitter
     {
         if (call.Expression is IdentifierExpressionSyntax { Value: "import" })
         {
-            return InferDynamicImportType(call, scope);
+            var importedType = InferDynamicImportType(call, scope);
+            return importedType is KeywordDeclaredType { Keyword: "any" }
+                ? importedType
+                : new PromiseDeclaredType(importedType);
         }
 
         if (IsGlobalSymbolFactoryCall(call, scope))
@@ -1741,6 +3250,23 @@ public sealed partial class DeclarationEmitter
             // print as `unique symbol` at declaration emit (handled by EmitVariable), while
             // ordinary value reads widen to `symbol`.
             return new KeywordDeclaredType("symbol");
+        }
+
+        if (call.Expression is PropertyAccessExpressionSyntax
+            {
+                Expression: IdentifierExpressionSyntax { Value: "Promise" },
+                Name.Value: "resolve",
+            })
+        {
+            if (call.Arguments.Count == 0)
+            {
+                return new PromiseDeclaredType(new KeywordDeclaredType("void"));
+            }
+
+            var resolvedType = InferExpressionType(call.Arguments[0], scope);
+            return resolvedType is PromiseDeclaredType promise
+                ? promise
+                : new PromiseDeclaredType(resolvedType);
         }
 
         if (IsObjectAssignCall(call))
@@ -1765,40 +3291,58 @@ public sealed partial class DeclarationEmitter
             calleeType = InferExpressionType(call.Expression, scope);
         }
 
-        if (!TryGetFunctionDeclaredType(calleeType, out var function))
+        var callHadNullish = TryStripNullishDeclaredType(calleeType, out var nonNullCalleeType);
+        if (callHadNullish)
+        {
+            calleeType = nonNullCalleeType;
+        }
+
+        if (!TryGetFunctionDeclaredSignatures(calleeType, scope, out var signatures))
         {
             return new KeywordDeclaredType("any");
         }
 
+        var function = SelectFunctionOverload(signatures, call, scope);
+        DeclaredType callResult;
         if (function.TypeParameters.Count == 0)
         {
-            return function.ReturnType;
+            callResult = function.ReturnType;
         }
-
-        var typeParameterNames = new HashSet<string>(
-            function.TypeParameters.Select(static parameter => parameter.Name.Value),
-            StringComparer.Ordinal);
-        var bindings = new Dictionary<string, DeclaredType>(StringComparer.Ordinal);
-        for (var i = 0; i < call.TypeArguments.Count && i < function.TypeParameters.Count; i++)
+        else
         {
-            bindings[function.TypeParameters[i].Name.Value] = new SyntaxDeclaredType(call.TypeArguments[i], MapSource: false);
-        }
-
-        for (var i = 0; i < call.Arguments.Count && i < function.Parameters.Count; i++)
-        {
-            var parameterType = function.Parameters[i].Type;
-            if (parameterType is null)
+            var typeParameterNames = new HashSet<string>(
+                function.TypeParameters.Select(static parameter => parameter.Name.Value),
+                StringComparer.Ordinal);
+            var bindings = new Dictionary<string, DeclaredType>(StringComparer.Ordinal);
+            for (var i = 0; i < call.TypeArguments.Count && i < function.TypeParameters.Count; i++)
             {
-                continue;
+                bindings[function.TypeParameters[i].Name.Value] = new SyntaxDeclaredType(call.TypeArguments[i], MapSource: false);
             }
 
-            var argumentType = InferExpressionType(call.Arguments[i], scope);
-            InferTypeParameterBindings(parameterType, argumentType, typeParameterNames, bindings);
+            for (var i = 0; i < call.Arguments.Count && i < function.Parameters.Count; i++)
+            {
+                var parameterType = function.Parameters[i].Type;
+                if (parameterType is null)
+                {
+                    continue;
+                }
+
+                var argumentType = InferExpressionType(call.Arguments[i], scope);
+                InferTypeParameterBindings(parameterType, argumentType, typeParameterNames, bindings);
+            }
+
+            callResult = bindings.Count == 0
+                ? function.ReturnType
+                : SubstituteDeclaredTypeBasic(function.ReturnType, bindings);
         }
 
-        return bindings.Count == 0
-            ? function.ReturnType
-            : SubstituteDeclaredType(function.ReturnType, bindings);
+        return callHadNullish && _strictNullChecks
+            ? CombineTypes(
+            [
+                callResult,
+                new KeywordDeclaredType("undefined"),
+            ])
+            : callResult;
     }
 
     private bool IsGlobalSymbolFactoryCall(CallExpressionSyntax call, InferenceScope? scope)
@@ -1872,12 +3416,12 @@ public sealed partial class DeclarationEmitter
     private DeclaredType InferTaggedTemplateType(TaggedTemplateExpressionSyntax taggedTemplate, InferenceScope? scope)
     {
         var tagType = InferExpressionType(taggedTemplate.Tag, scope);
-        if (!TryGetFunctionDeclaredType(tagType, out var function))
+        if (!TryGetFunctionDeclaredSignatures(tagType, scope, out var signatures))
         {
             return new KeywordDeclaredType("any");
         }
 
-        return ConvertExternalReturnType(function.ReturnType);
+        return ConvertExternalReturnType(signatures[0].ReturnType);
     }
 
     private DeclaredType ConvertExternalReturnType(DeclaredType type)
@@ -1916,27 +3460,669 @@ public sealed partial class DeclarationEmitter
         return new ModuleNamespaceDeclaredType(targetFile);
     }
 
-    private static bool TryGetFunctionDeclaredType(DeclaredType type, out FunctionDeclaredType function)
+    private bool TryGetFunctionDeclaredSignatures(
+        DeclaredType type,
+        InferenceScope? scope,
+        out List<FunctionDeclaredType> functions)
     {
-        if (type is FunctionDeclaredType declared)
+        functions = [];
+        CollectFunctionDeclaredSignatures(
+            type,
+            scope,
+            functions,
+            new HashSet<object>(ReferenceEqualityComparer.Instance),
+            depth: 0);
+        return functions.Count > 0;
+    }
+
+    private void CollectFunctionDeclaredSignatures(
+        DeclaredType type,
+        InferenceScope? scope,
+        List<FunctionDeclaredType> functions,
+        HashSet<object> visited,
+        int depth)
+    {
+        if (depth > 24 || !visited.Add(type))
         {
-            function = declared;
+            return;
+        }
+
+        switch (type)
+        {
+            case FunctionDeclaredType function:
+                functions.Add(function);
+                return;
+            case OverloadedFunctionDeclaredType overloaded:
+                functions.AddRange(overloaded.Signatures);
+                return;
+            case UnionDeclaredType union:
+                foreach (var member in union.Types)
+                {
+                    if (!IsNullishDeclaredType(member))
+                    {
+                        CollectFunctionDeclaredSignatures(member, scope, functions, visited, depth + 1);
+                    }
+                }
+
+                return;
+            case IntersectionDeclaredType intersection:
+                foreach (var member in intersection.Types)
+                {
+                    CollectFunctionDeclaredSignatures(member, scope, functions, visited, depth + 1);
+                }
+
+                return;
+            case NamedDeclaredType { TypeAlias: { } alias }:
+                CollectFunctionDeclaredSignatures(
+                    new SyntaxDeclaredType(alias.Type, MapSource: false),
+                    scope,
+                    functions,
+                    visited,
+                    depth + 1);
+                return;
+            case NamedDeclaredType { Interface: { } declaration, SourceFile: { } file }:
+                CollectInterfaceCallDeclaredSignatures(declaration, file, scope, functions, visited, depth + 1);
+                return;
+            case SyntaxDeclaredType syntaxDeclared:
+                CollectSyntaxFunctionDeclaredSignatures(syntaxDeclared, scope, functions, visited, depth + 1);
+                return;
+        }
+    }
+
+    private void CollectSyntaxFunctionDeclaredSignatures(
+        SyntaxDeclaredType declared,
+        InferenceScope? scope,
+        List<FunctionDeclaredType> functions,
+        HashSet<object> visited,
+        int depth)
+    {
+        switch (declared.Syntax)
+        {
+            case ObjectTypeSyntax objectType:
+                foreach (var member in objectType.Members)
+                {
+                    if (member is CallSignatureSyntax callSignature)
+                    {
+                        functions.Add(CreateFunctionDeclaredType(callSignature));
+                    }
+                }
+
+                return;
+            case TypeReferenceSyntax reference when reference.TypeName is IdentifierNameSyntax identifier:
+                var owner = SourceFileForNode(declared.Syntax) ?? CurrentFile(scope);
+                var resolved = owner is null ? null : ResolveNameDeclaration(owner, identifier.Value);
+                if (resolved is not null)
+                {
+                    var resolvedType = CreateResolvedDeclaredType(resolved, []);
+                    CollectFunctionDeclaredSignatures(resolvedType, scope, functions, visited, depth + 1);
+                }
+
+                return;
+            case FunctionTypeSyntax functionType:
+                functions.Add(new FunctionDeclaredType(
+                    functionType.TypeParameters,
+                    functionType.Parameters,
+                    functionType.ReturnType is null
+                        ? new KeywordDeclaredType("void")
+                        : new SyntaxDeclaredType(functionType.ReturnType, MapSource: false),
+                    functionType.IsConstructor,
+                    functionType.IsAbstract));
+                return;
+            case ParenthesizedTypeSyntax parenthesized:
+                CollectFunctionDeclaredSignatures(
+                    new SyntaxDeclaredType(parenthesized.Type, declared.MapSource, declared.Renames),
+                    scope,
+                    functions,
+                    visited,
+                    depth + 1);
+                return;
+            case UnionTypeSyntax union:
+                foreach (var member in union.Types)
+                {
+                    var memberType = new SyntaxDeclaredType(member, declared.MapSource, declared.Renames);
+                    if (!IsNullishDeclaredType(memberType))
+                    {
+                        CollectFunctionDeclaredSignatures(memberType, scope, functions, visited, depth + 1);
+                    }
+                }
+
+                return;
+            case IntersectionTypeSyntax intersection:
+                foreach (var member in intersection.Types)
+                {
+                    CollectFunctionDeclaredSignatures(
+                        new SyntaxDeclaredType(member, declared.MapSource, declared.Renames),
+                        scope,
+                        functions,
+                        visited,
+                        depth + 1);
+                }
+
+                return;
+        }
+    }
+
+    private void CollectInterfaceCallDeclaredSignatures(
+        InterfaceDeclarationSyntax declaration,
+        SourceFileSyntax file,
+        InferenceScope? scope,
+        List<FunctionDeclaredType> functions,
+        HashSet<object> visited,
+        int depth)
+    {
+        foreach (var member in declaration.Members)
+        {
+            if (member is CallSignatureSyntax callSignature)
+            {
+                functions.Add(CreateFunctionDeclaredType(callSignature));
+            }
+        }
+
+        foreach (var extension in declaration.Extends)
+        {
+            if (extension is TypeReferenceSyntax { TypeName: IdentifierNameSyntax identifier } reference)
+            {
+                var resolved = ResolveNameDeclaration(file, identifier.Value);
+                if (resolved is not null)
+                {
+                    CollectFunctionDeclaredSignatures(
+                        CreateResolvedDeclaredType(resolved, reference.TypeArguments),
+                        scope,
+                        functions,
+                        visited,
+                        depth + 1);
+                }
+            }
+        }
+    }
+
+    private static FunctionDeclaredType CreateFunctionDeclaredType(CallSignatureSyntax signature) =>
+        new(
+            signature.TypeParameters,
+            signature.Parameters,
+            signature.ReturnType is null
+                ? new KeywordDeclaredType("any")
+                : new SyntaxDeclaredType(signature.ReturnType, MapSource: false));
+
+    private FunctionDeclaredType SelectFunctionOverload(
+        IReadOnlyList<FunctionDeclaredType> signatures,
+        CallExpressionSyntax call,
+        InferenceScope? scope)
+    {
+        if (signatures.Count == 1)
+        {
+            return signatures[0];
+        }
+
+        FunctionDeclaredType? best = null;
+        var bestScore = -1;
+        foreach (var signature in signatures)
+        {
+            if (TryScoreFunctionCall(signature, call, scope, out var score) && score > bestScore)
+            {
+                best = signature;
+                bestScore = score;
+            }
+        }
+
+        return best ?? signatures[0];
+    }
+
+    private bool TryScoreFunctionCall(
+        FunctionDeclaredType signature,
+        CallExpressionSyntax call,
+        InferenceScope? scope,
+        out int score)
+    {
+        score = 0;
+        var requiredCount = 0;
+        var hasRest = false;
+        foreach (var parameter in signature.Parameters)
+        {
+            if (parameter.IsRest)
+            {
+                hasRest = true;
+                break;
+            }
+
+            if (!parameter.IsOptional && parameter.Initializer is null)
+            {
+                requiredCount++;
+            }
+        }
+
+        if (call.Arguments.Count < requiredCount ||
+            (!hasRest && call.Arguments.Count > signature.Parameters.Count))
+        {
+            return false;
+        }
+
+        for (var i = 0; i < call.Arguments.Count && i < signature.Parameters.Count; i++)
+        {
+            var parameter = signature.Parameters[i];
+            var parameterTypeSyntax = parameter.IsRest && parameter.Type is ArrayTypeSyntax restArray
+                ? restArray.ElementType
+                : parameter.Type;
+            if (parameterTypeSyntax is null)
+            {
+                score += 1;
+                continue;
+            }
+
+            var argument = call.Arguments[i];
+            var argumentType = InferExpressionType(argument, scope);
+            if (!TryScoreArgument(argument, argumentType, parameterTypeSyntax, signature.TypeParameters, scope, out var argumentScore))
+            {
+                return false;
+            }
+
+            score += argumentScore;
+        }
+
+        if (call.TypeArguments.Count > 0 && signature.TypeParameters.Count != call.TypeArguments.Count)
+        {
+            score -= 2;
+        }
+
+        return true;
+    }
+
+    private bool TryScoreArgument(
+        ExpressionSyntax argumentExpression,
+        DeclaredType argumentType,
+        TypeSyntax parameterType,
+        IReadOnlyList<TypeParameterSyntax> typeParameters,
+        InferenceScope? scope,
+        out int score)
+    {
+        score = 0;
+        switch (parameterType)
+        {
+            case ParenthesizedTypeSyntax parenthesized:
+                return TryScoreArgument(
+                    argumentExpression,
+                    argumentType,
+                    parenthesized.Type,
+                    typeParameters,
+                    scope,
+                    out score);
+            case LiteralTypeSyntax literalType:
+            {
+                var actual = TryGetLiteralComparisonKey(argumentExpression);
+                var expected = TryGetLiteralComparisonKey(literalType.Literal);
+                if (actual is null || expected is null)
+                {
+                    return false;
+                }
+
+                if (!string.Equals(actual, expected, StringComparison.Ordinal))
+                {
+                    return false;
+                }
+
+                score = 8;
+                return true;
+            }
+            case TypeReferenceSyntax { TypeName: IdentifierNameSyntax identifier, TypeArguments.Count: 0 }
+                when typeParameters.Any(parameter => string.Equals(parameter.Name.Value, identifier.Value, StringComparison.Ordinal)):
+                score = 2;
+                return true;
+            case UnionTypeSyntax union:
+            {
+                var best = -1;
+                foreach (var member in union.Types)
+                {
+                    if (TryScoreArgument(argumentExpression, argumentType, member, typeParameters, scope, out var memberScore))
+                    {
+                        best = Math.Max(best, memberScore);
+                    }
+                }
+
+                if (best < 0)
+                {
+                    return false;
+                }
+
+                score = best;
+                return true;
+            }
+            case IntersectionTypeSyntax intersection:
+            {
+                var total = 0;
+                foreach (var member in intersection.Types)
+                {
+                    if (!TryScoreArgument(argumentExpression, argumentType, member, typeParameters, scope, out var memberScore))
+                    {
+                        return false;
+                    }
+
+                    total += memberScore;
+                }
+
+                score = total;
+                return true;
+            }
+            case ArrayTypeSyntax arrayType:
+                if (IsAnyType(argumentType))
+                {
+                    score = 1;
+                    return true;
+                }
+
+                if (argumentType is ArrayDeclaredType argumentArray)
+                {
+                    return TryScoreDeclaredType(argumentArray.ElementType, arrayType.ElementType, typeParameters, out score);
+                }
+
+                if (argumentType is TupleDeclaredType argumentTuple)
+                {
+                    var total = 0;
+                    foreach (var element in argumentTuple.Types)
+                    {
+                        if (!TryScoreDeclaredType(element, arrayType.ElementType, typeParameters, out var elementScore))
+                        {
+                            return false;
+                        }
+
+                        total += elementScore;
+                    }
+
+                    score = total;
+                    return true;
+                }
+
+                return false;
+            case TupleTypeSyntax tupleType:
+                if (IsAnyType(argumentType))
+                {
+                    score = 1;
+                    return true;
+                }
+
+                if (argumentType is not TupleDeclaredType tupleArgument ||
+                    tupleArgument.Types.Count != tupleType.Elements.Count)
+                {
+                    return false;
+                }
+
+                var tupleScore = 0;
+                for (var i = 0; i < tupleType.Elements.Count; i++)
+                {
+                    if (!TryScoreDeclaredType(tupleArgument.Types[i], tupleType.Elements[i], typeParameters, out var elementScore))
+                    {
+                        return false;
+                    }
+
+                    tupleScore += elementScore;
+                }
+
+                score = tupleScore;
+                return true;
+            case ObjectTypeSyntax objectType:
+                if (IsAnyType(argumentType) || IsUnknownType(argumentType))
+                {
+                    score = 1;
+                    return true;
+                }
+
+                if (argumentType is not ObjectDeclaredType objectArgument)
+                {
+                    return false;
+                }
+
+                var objectScore = 3;
+                foreach (var member in objectType.Members)
+                {
+                    if (member is not PropertySignatureSyntax property)
+                    {
+                        continue;
+                    }
+
+                    var propertyName = GetPropertyNameText(property.Name);
+                    var matched = objectArgument.Properties.FirstOrDefault(candidate =>
+                        string.Equals(candidate.Name, propertyName, StringComparison.Ordinal));
+                    if (matched is null)
+                    {
+                        if (property.IsOptional)
+                        {
+                            continue;
+                        }
+
+                        return false;
+                    }
+
+                    objectScore += property.IsOptional ? 1 : 2;
+                }
+
+                score = objectScore;
+                return true;
+            case FunctionTypeSyntax functionType:
+                if (IsAnyType(argumentType) || IsUnknownType(argumentType))
+                {
+                    score = 1;
+                    return true;
+                }
+
+                if (argumentType is not FunctionDeclaredType)
+                {
+                    return false;
+                }
+
+                score = 3;
+                return true;
+        }
+
+        return TryScoreDeclaredType(argumentType, parameterType, typeParameters, out score);
+    }
+
+    private bool TryScoreDeclaredType(
+        DeclaredType argumentType,
+        TypeSyntax parameterType,
+        IReadOnlyList<TypeParameterSyntax> typeParameters,
+        out int score)
+    {
+        score = 0;
+        while (parameterType is ParenthesizedTypeSyntax parenthesized)
+        {
+            parameterType = parenthesized.Type;
+        }
+
+        if (parameterType is TypeReferenceSyntax { TypeName: IdentifierNameSyntax identifier, TypeArguments.Count: 0 } &&
+            typeParameters.Any(parameter => string.Equals(parameter.Name.Value, identifier.Value, StringComparison.Ordinal)))
+        {
+            score = 2;
             return true;
         }
 
-        if (type is SyntaxDeclaredType { Syntax: FunctionTypeSyntax syntax })
+        if (parameterType is LiteralTypeSyntax literalType)
         {
-            function = new FunctionDeclaredType(
-                syntax.TypeParameters,
-                syntax.Parameters,
-                syntax.ReturnType is null
-                    ? new KeywordDeclaredType("void")
-                    : new SyntaxDeclaredType(syntax.ReturnType, MapSource: false));
+            if (argumentType is SyntaxDeclaredType { Syntax: LiteralTypeSyntax argumentLiteral })
+            {
+                var expected = TryGetLiteralComparisonKey(literalType.Literal);
+                var actual = TryGetLiteralComparisonKey(argumentLiteral.Literal);
+                if (expected is not null && string.Equals(expected, actual, StringComparison.Ordinal))
+                {
+                    score = 8;
+                    return true;
+                }
+
+                return false;
+            }
+
+            if (literalType.Literal.Kind is SyntaxKind.StringLiteralExpression or SyntaxKind.NoSubstitutionTemplateLiteral)
+            {
+                if (IsStringType(argumentType))
+                {
+                    score = 3;
+                    return true;
+                }
+            }
+            else if (literalType.Literal.Kind == SyntaxKind.NumericLiteralExpression && IsNumberType(argumentType))
+            {
+                score = 3;
+                return true;
+            }
+            else if (literalType.Literal.Kind == SyntaxKind.BigIntLiteralExpression && IsBigIntType(argumentType))
+            {
+                score = 3;
+                return true;
+            }
+
+            return false;
+        }
+
+        if (parameterType is UnionTypeSyntax union)
+        {
+            var best = -1;
+            foreach (var member in union.Types)
+            {
+                if (TryScoreDeclaredType(argumentType, member, typeParameters, out var memberScore))
+                {
+                    best = Math.Max(best, memberScore);
+                }
+            }
+
+            if (best < 0)
+            {
+                return false;
+            }
+
+            score = best;
             return true;
         }
 
-        function = null!;
+        if (parameterType is IntersectionTypeSyntax intersection)
+        {
+            var total = 0;
+            foreach (var member in intersection.Types)
+            {
+                if (!TryScoreDeclaredType(argumentType, member, typeParameters, out var memberScore))
+                {
+                    return false;
+                }
+
+                total += memberScore;
+            }
+
+            score = total;
+            return true;
+        }
+
+        if (parameterType is ArrayTypeSyntax arrayType)
+        {
+            return argumentType is ArrayDeclaredType arrayArgument &&
+                TryScoreDeclaredType(arrayArgument.ElementType, arrayType.ElementType, typeParameters, out score);
+        }
+
+        if (parameterType is TupleTypeSyntax tupleType && argumentType is TupleDeclaredType tupleArgument &&
+            tupleType.Elements.Count == tupleArgument.Types.Count)
+        {
+            var total = 0;
+            for (var i = 0; i < tupleType.Elements.Count; i++)
+            {
+                if (!TryScoreDeclaredType(tupleArgument.Types[i], tupleType.Elements[i], typeParameters, out var elementScore))
+                {
+                    return false;
+                }
+
+                total += elementScore;
+            }
+
+            score = total;
+            return true;
+        }
+
+        if (IsAnyType(argumentType))
+        {
+            score = 1;
+            return true;
+        }
+
+        if (parameterType is ObjectTypeSyntax && argumentType is ObjectDeclaredType)
+        {
+            score = 3;
+            return true;
+        }
+
+        if (parameterType is FunctionTypeSyntax && argumentType is FunctionDeclaredType)
+        {
+            score = 3;
+            return true;
+        }
+
+        var parameterDeclared = new SyntaxDeclaredType(parameterType, MapSource: false);
+        if (IsUnknownType(parameterDeclared))
+        {
+            score = 1;
+            return true;
+        }
+
+        if (IsStringType(argumentType) && IsStringType(parameterDeclared) ||
+            IsNumberType(argumentType) && IsNumberType(parameterDeclared) ||
+            IsBigIntType(argumentType) && IsBigIntType(parameterDeclared) ||
+            IsBooleanType(argumentType) && IsBooleanType(parameterDeclared))
+        {
+            score = 4;
+            return true;
+        }
+
+        if ((IsNullishDeclaredType(argumentType) && IsNullishDeclaredType(parameterDeclared)) ||
+            TypeFingerprint(argumentType) == TypeFingerprint(parameterDeclared))
+        {
+            score = 5;
+            return true;
+        }
+
+        if (argumentType is NamedDeclaredType namedArgument &&
+            parameterType is TypeReferenceSyntax { TypeName: IdentifierNameSyntax parameterName } &&
+            string.Equals(namedArgument.Name, parameterName.Value, StringComparison.Ordinal))
+        {
+            score = 4;
+            return true;
+        }
+
         return false;
+    }
+
+    private static bool IsAnyType(DeclaredType type) => type switch
+    {
+        KeywordDeclaredType { Keyword: "any" } => true,
+        SyntaxDeclaredType { Syntax: KeywordTypeSyntax { Kind: SyntaxKind.AnyType } } => true,
+        _ => false,
+    };
+
+    private static bool IsUnknownType(DeclaredType type) => type switch
+    {
+        KeywordDeclaredType { Keyword: "unknown" } => true,
+        SyntaxDeclaredType { Syntax: KeywordTypeSyntax { Kind: SyntaxKind.UnknownType } } => true,
+        _ => false,
+    };
+
+    private static bool IsBooleanType(DeclaredType type) => type switch
+    {
+        KeywordDeclaredType { Keyword: "boolean" } => true,
+        SyntaxDeclaredType { Syntax: KeywordTypeSyntax { Kind: SyntaxKind.BooleanType } } => true,
+        _ => false,
+    };
+
+    private static string? TryGetLiteralComparisonKey(ExpressionSyntax expression)
+    {
+        while (expression is ParenthesizedExpressionSyntax parenthesized)
+        {
+            expression = parenthesized.Expression;
+        }
+
+        return expression switch
+        {
+            LiteralExpressionSyntax { Kind: SyntaxKind.StringLiteralExpression or SyntaxKind.NoSubstitutionTemplateLiteral } literal =>
+                "s:" + literal.CookedValue,
+            LiteralExpressionSyntax { Kind: SyntaxKind.NumericLiteralExpression } literal =>
+                "n:" + literal.Text,
+            LiteralExpressionSyntax { Kind: SyntaxKind.TrueLiteralExpression } => "b:true",
+            LiteralExpressionSyntax { Kind: SyntaxKind.FalseLiteralExpression } => "b:false",
+            LiteralExpressionSyntax { Kind: SyntaxKind.BigIntLiteralExpression } literal => "i:" + literal.Text,
+            _ => null,
+        };
     }
 
     private void InferTypeParameterBindings(
@@ -2003,10 +4189,31 @@ public sealed partial class DeclarationEmitter
     private static string GetPropertyNameText(NameSyntax name) => name switch
     {
         IdentifierNameSyntax identifier => identifier.Value,
+        LiteralNameSyntax literal when literal.Kind == SyntaxKind.StringLiteral =>
+            FormatStringPropertyName(DecodeStringLiteralName(literal)),
+        LiteralNameSyntax literal when literal.Kind == SyntaxKind.NoSubstitutionTemplateLiteral =>
+            FormatStringPropertyName(DecodeTemplateLiteralName(literal)),
         _ => name.Source.ToString(name.Span),
     };
 
-    private DeclaredType SubstituteDeclaredType(DeclaredType type, Dictionary<string, DeclaredType> bindings)
+    private static string DecodeStringLiteralName(LiteralNameSyntax literal)
+    {
+        var decoded = JsStringLiteralDecoder.DecodeQuoted(literal.Source.Slice(literal.Span));
+        return decoded.IsValid ? decoded.Value : StripLiteralQuotes(literal.Value);
+    }
+
+    private static string DecodeTemplateLiteralName(LiteralNameSyntax literal)
+    {
+        var decoded = JsStringLiteralDecoder.DecodeTemplate(literal.Source.Slice(literal.Span));
+        return decoded.IsValid ? decoded.Value : StripLiteralQuotes(literal.Value);
+    }
+
+    private static string StripLiteralQuotes(string value) =>
+        value.Length >= 2 && value[0] is '\'' or '"' or '`' && value[^1] == value[0]
+            ? value[1..^1]
+            : value;
+
+    private DeclaredType SubstituteDeclaredTypeBasic(DeclaredType type, Dictionary<string, DeclaredType> bindings)
     {
         if (bindings.Count == 0)
         {
@@ -2019,13 +4226,24 @@ public sealed partial class DeclarationEmitter
                 return TrySubstituteSyntaxDeclaredType(syntax.Syntax, syntax.MapSource, bindings) ?? syntax;
             case ArrayDeclaredType array:
             {
-                var elementType = SubstituteDeclaredType(array.ElementType, bindings);
-                return ReferenceEquals(elementType, array.ElementType) ? array : new ArrayDeclaredType(elementType);
+                var elementType = SubstituteDeclaredTypeBasic(array.ElementType, bindings);
+                return ReferenceEquals(elementType, array.ElementType)
+                    ? array
+                    : new ArrayDeclaredType(elementType, array.IsReadonly);
+            }
+            case PromiseDeclaredType promise:
+            {
+                var elementType = SubstituteDeclaredTypeBasic(promise.ElementType, bindings);
+                return ReferenceEquals(elementType, promise.ElementType)
+                    ? promise
+                    : new PromiseDeclaredType(elementType);
             }
             case TupleDeclaredType tuple:
             {
-                var types = tuple.Types.Select(member => SubstituteDeclaredType(member, bindings)).ToArray();
-                return types.SequenceEqual(tuple.Types) ? tuple : new TupleDeclaredType(types);
+                var types = tuple.Types.Select(member => SubstituteDeclaredTypeBasic(member, bindings)).ToArray();
+                return types.SequenceEqual(tuple.Types)
+                    ? tuple
+                    : new TupleDeclaredType(types, tuple.OptionalElements?.ToArray());
             }
             case ObjectDeclaredType objectType:
             {
@@ -2033,7 +4251,7 @@ public sealed partial class DeclarationEmitter
                 for (var i = 0; i < objectType.Properties.Count; i++)
                 {
                     var property = objectType.Properties[i];
-                    var propertyType = SubstituteDeclaredType(property.Type, bindings);
+                    var propertyType = SubstituteDeclaredTypeBasic(property.Type, bindings);
                     if (ReferenceEquals(propertyType, property.Type))
                     {
                         properties?.Add(property);
@@ -2059,7 +4277,7 @@ public sealed partial class DeclarationEmitter
                 List<DeclaredType>? members = null;
                 for (var i = 0; i < union.Types.Count; i++)
                 {
-                    var member = SubstituteDeclaredType(union.Types[i], bindings);
+                    var member = SubstituteDeclaredTypeBasic(union.Types[i], bindings);
                     if (ReferenceEquals(member, union.Types[i]))
                     {
                         members?.Add(member);
@@ -2085,7 +4303,7 @@ public sealed partial class DeclarationEmitter
                 List<DeclaredType>? members = null;
                 for (var i = 0; i < intersection.Types.Count; i++)
                 {
-                    var member = SubstituteDeclaredType(intersection.Types[i], bindings);
+                    var member = SubstituteDeclaredTypeBasic(intersection.Types[i], bindings);
                     if (ReferenceEquals(member, intersection.Types[i]))
                     {
                         members?.Add(member);
@@ -2118,10 +4336,40 @@ public sealed partial class DeclarationEmitter
                     }
                 }
 
-                var returnType = SubstituteDeclaredType(function.ReturnType, activeBindings);
-                return ReferenceEquals(returnType, function.ReturnType)
+                var returnType = SubstituteDeclaredTypeBasic(function.ReturnType, activeBindings);
+                IReadOnlyList<DeclaredType?>? parameterTypes = null;
+                var parameterTypesChanged = false;
+                if (function.ParameterTypes is not null)
+                {
+                    var substituted = new DeclaredType?[function.ParameterTypes.Count];
+                    for (var i = 0; i < substituted.Length; i++)
+                    {
+                        var parameterType = function.ParameterTypes[i];
+                        substituted[i] = parameterType is null
+                            ? null
+                            : SubstituteDeclaredTypeBasic(parameterType, activeBindings);
+                        parameterTypesChanged |= !ReferenceEquals(substituted[i], parameterType);
+                    }
+
+                    parameterTypes = substituted;
+                }
+
+                return ReferenceEquals(returnType, function.ReturnType) && !parameterTypesChanged
                     ? function
-                    : new FunctionDeclaredType(function.TypeParameters, function.Parameters, returnType);
+                    : new FunctionDeclaredType(
+                        function.TypeParameters,
+                        function.Parameters,
+                        returnType,
+                        function.IsConstructor,
+                        function.IsAbstract,
+                        parameterTypes);
+            }
+            case OverloadedFunctionDeclaredType overloaded:
+            {
+                var signatures = overloaded.Signatures
+                    .Select(signature => SubstituteDeclaredTypeBasic(signature, bindings) as FunctionDeclaredType ?? signature)
+                    .ToArray();
+                return new OverloadedFunctionDeclaredType(signatures);
             }
             default:
                 return type;
@@ -2182,12 +4430,33 @@ public sealed partial class DeclarationEmitter
 
     private DeclaredType InferNewExpressionType(NewExpressionSyntax newExpression, InferenceScope? scope)
     {
+        var typeArguments = newExpression.TypeArguments.Count == 0
+            ? null
+            : newExpression.TypeArguments.ToArray();
         if (newExpression.Expression is IdentifierExpressionSyntax identifier)
         {
             var declaration = ResolveNameDeclaration(CurrentFile(scope), identifier.Value);
             if (declaration?.Declaration.Statement is ClassDeclarationSyntax classDeclaration)
             {
-                return new NamedDeclaredType(identifier.Value, classDeclaration, declaration.File, IsClassReference: false);
+                return new NamedDeclaredType(
+                    identifier.Value,
+                    classDeclaration,
+                    declaration.File,
+                    IsClassReference: false,
+                    TypeArguments: typeArguments);
+            }
+
+            if (declaration?.Declaration.VariableDeclaration is { } variableDeclaration)
+            {
+                var aliasType = InferBoundVariableType(
+                    variableDeclaration,
+                    declaration.File,
+                    identifier.Value,
+                    scope);
+                if (ToConstructedInstanceType(aliasType, typeArguments) is { } constructedAliasType)
+                {
+                    return constructedAliasType;
+                }
             }
 
             return new NamedDeclaredType(identifier.Value);
@@ -2201,13 +4470,77 @@ public sealed partial class DeclarationEmitter
                     access.Source.ToString(access.Span),
                     resolved.Declaration.Statement as ClassDeclarationSyntax,
                     resolved.File,
-                    IsClassReference: false);
+                    IsClassReference: false,
+                    TypeArguments: typeArguments);
+            }
+
+            if (InferExpressionType(access.Expression, scope) is ModuleNamespaceDeclaredType module &&
+                ResolveExportedDeclaration(module.File, access.Name.Value, []) is { } exported &&
+                exported.Declaration.Statement is ClassDeclarationSyntax exportedClass)
+            {
+                return new NamedDeclaredType(
+                    access.Name.Value,
+                    exportedClass,
+                    module.File,
+                    IsClassReference: false,
+                    TypeArguments: typeArguments);
             }
 
             return new NamedDeclaredType(access.Source.ToString(access.Span));
         }
 
         return new KeywordDeclaredType("any");
+    }
+
+    private DeclaredType? InferBoundVariableType(
+        VariableDeclarationSyntax declaration,
+        SourceFileSyntax owner,
+        string boundName,
+        InferenceScope? outer)
+    {
+        var variableScope = new InferenceScope
+        {
+            Parent = outer,
+            SourceFile = owner,
+        };
+        var initializerType = declaration.Initializer is not null
+            ? InferExpressionType(declaration.Initializer, variableScope)
+            : new KeywordDeclaredType("any");
+        if (declaration.Name is IdentifierNameSyntax)
+        {
+            return initializerType;
+        }
+
+        if (declaration.Name is not (ObjectBindingPatternSyntax or ArrayBindingPatternSyntax))
+        {
+            return null;
+        }
+
+        BindBindingPatternLocals(declaration.Name, initializerType, variableScope);
+        return variableScope.Locals.TryGetValue(boundName, out var boundType)
+            ? boundType
+            : null;
+    }
+
+    private static DeclaredType? ToConstructedInstanceType(
+        DeclaredType? aliasType,
+        IReadOnlyList<TypeSyntax>? typeArguments)
+    {
+        if (aliasType is not NamedDeclaredType
+            {
+                ClassDeclaration: { } classDeclaration,
+                IsClassReference: true,
+            } named)
+        {
+            return null;
+        }
+
+        return named with
+        {
+            Name = classDeclaration.Name?.Value ?? named.Name,
+            IsClassReference = false,
+            TypeArguments = typeArguments ?? named.TypeArguments,
+        };
     }
 
     private ResolvedDeclaration? TryResolveNamespaceClass(PropertyAccessExpressionSyntax access, InferenceScope? scope)
@@ -2230,35 +4563,350 @@ public sealed partial class DeclarationEmitter
         return targetFile is null ? null : ResolveExportedDeclaration(targetFile, memberName.Value, []);
     }
 
-    private DeclaredType? TryGetMemberType(DeclaredType receiverType, string name, InferenceScope? scope)
+    private Dictionary<string, DeclaredType>? BuildTypeArgumentMap(
+        IReadOnlyList<TypeParameterSyntax>? parameters,
+        IReadOnlyList<TypeSyntax>? arguments,
+        SourceFileSyntax? sourceFile,
+        IReadOnlyDictionary<string, DeclaredType>? outer)
     {
+        if (parameters is null || arguments is null || parameters.Count == 0 || arguments.Count == 0)
+        {
+            return outer is null ? null : new Dictionary<string, DeclaredType>(outer, StringComparer.Ordinal);
+        }
+
+        var map = outer is null
+            ? new Dictionary<string, DeclaredType>(StringComparer.Ordinal)
+            : new Dictionary<string, DeclaredType>(outer, StringComparer.Ordinal);
+        var count = Math.Min(parameters.Count, arguments.Count);
+        for (var i = 0; i < count; i++)
+        {
+            var argumentSyntax = arguments[i];
+            var argumentType = SubstituteDeclaredType(
+                new SyntaxDeclaredType(argumentSyntax, MapSource: false),
+                outer);
+            if (argumentType is SyntaxDeclaredType { Syntax: var retainedSyntax } &&
+                ReferenceEquals(retainedSyntax, argumentSyntax) &&
+                sourceFile is not null &&
+                !IsSameSourceFile(sourceFile, _sourceFile))
+            {
+                argumentType = ConvertExternalDeclarationType(argumentSyntax, sourceFile);
+            }
+
+            map[parameters[i].Name.Value] = argumentType;
+        }
+
+        return map;
+    }
+
+    private DeclaredType SubstituteDeclaredType(
+        DeclaredType type,
+        IReadOnlyDictionary<string, DeclaredType>? substitutions)
+    {
+        if (substitutions is not { Count: > 0 })
+        {
+            return type;
+        }
+
+        switch (type)
+        {
+            case SyntaxDeclaredType syntax:
+                switch (syntax.Syntax)
+                {
+                    case TypeReferenceSyntax
+                    {
+                        TypeArguments.Count: 0,
+                        TypeName: IdentifierNameSyntax identifier,
+                    } when substitutions.TryGetValue(identifier.Value, out var mapped):
+                        return mapped;
+                    case ParenthesizedTypeSyntax parenthesized:
+                        return SubstituteDeclaredType(
+                            new SyntaxDeclaredType(parenthesized.Type, syntax.MapSource, syntax.Renames),
+                            substitutions);
+                    case ArrayTypeSyntax array:
+                    {
+                        var element = SubstituteDeclaredType(
+                            new SyntaxDeclaredType(array.ElementType, MapSource: false),
+                            substitutions);
+                        return element is SyntaxDeclaredType elementSyntax &&
+                               ReferenceEquals(elementSyntax.Syntax, array.ElementType)
+                            ? syntax
+                            : new ArrayDeclaredType(element, array.IsReadonly);
+                    }
+                    case TupleTypeSyntax tuple:
+                    {
+                        var elements = tuple.Elements
+                            .Select(element => SubstituteDeclaredType(
+                                new SyntaxDeclaredType(element, MapSource: false),
+                                substitutions))
+                            .ToArray();
+                        var changed = elements.Where((element, index) =>
+                            element is not SyntaxDeclaredType elementSyntax ||
+                            !ReferenceEquals(elementSyntax.Syntax, tuple.Elements[index])).Any();
+                        return changed ? new TupleDeclaredType(elements) : syntax;
+                    }
+                    case UnionTypeSyntax union:
+                    {
+                        var members = union.Types
+                            .Select(member => SubstituteDeclaredType(
+                                new SyntaxDeclaredType(member, MapSource: false),
+                                substitutions))
+                            .ToArray();
+                        var changed = members.Where((member, index) =>
+                            member is not SyntaxDeclaredType memberSyntax ||
+                            !ReferenceEquals(memberSyntax.Syntax, union.Types[index])).Any();
+                        return changed
+                            ? members.Length == 1 ? members[0] : new UnionDeclaredType(members)
+                            : syntax;
+                    }
+                    case IntersectionTypeSyntax intersection:
+                    {
+                        var members = intersection.Types
+                            .Select(member => SubstituteDeclaredType(
+                                new SyntaxDeclaredType(member, MapSource: false),
+                                substitutions))
+                            .ToArray();
+                        var changed = members.Where((member, index) =>
+                            member is not SyntaxDeclaredType memberSyntax ||
+                            !ReferenceEquals(memberSyntax.Syntax, intersection.Types[index])).Any();
+                        return changed
+                            ? members.Length == 1 ? members[0] : new IntersectionDeclaredType(members)
+                            : syntax;
+                    }
+                    case ObjectTypeSyntax objectSyntax:
+                    {
+                        var properties = new List<DeclaredProperty>();
+                        foreach (var member in objectSyntax.Members)
+                        {
+                            switch (member)
+                            {
+                                case PropertySignatureSyntax property:
+                                    var propertyType = property.Type is null
+                                        ? new KeywordDeclaredType("any")
+                                        : SubstituteDeclaredType(
+                                            new SyntaxDeclaredType(property.Type, MapSource: false),
+                                            substitutions);
+                                    properties.Add(new DeclaredProperty(
+                                        GetPropertyNameText(property.Name),
+                                        property.IsOptional,
+                                        property.IsOptional ? WithOptionalUndefined(propertyType) : propertyType));
+                                    break;
+                                case MethodSignatureSyntax method:
+                                    var methodType = SubstituteDeclaredType(CreateMethodDeclaredType(method), substitutions);
+                                    properties.Add(new DeclaredProperty(
+                                        GetPropertyNameText(method.Name),
+                                        Optional: false,
+                                        Type: methodType,
+                                        IsMethod: true));
+                                    break;
+                                case IndexSignatureSyntax index when index.KeyType is KeywordTypeSyntax keyword:
+                                    var indexType = SubstituteDeclaredType(
+                                        new SyntaxDeclaredType(index.ValueType, MapSource: false),
+                                        substitutions);
+                                    properties.Add(new DeclaredProperty(
+                                        keyword.Kind == SyntaxKind.NumberType ? "[x: number]" : "[x: string]",
+                                        Optional: false,
+                                        Type: indexType));
+                                    break;
+                            }
+                        }
+
+                        return new ObjectDeclaredType(properties);
+                    }
+                    default:
+                        return syntax;
+                }
+            case NamedDeclaredType
+            {
+                ClassDeclaration: null,
+                Interface: null,
+                TypeAlias: null,
+                Module: null,
+                TypeArguments: null,
+            } named when substitutions.TryGetValue(named.Name, out var mappedNamed):
+                return mappedNamed;
+            case ArrayDeclaredType array:
+            {
+                var element = SubstituteDeclaredType(array.ElementType, substitutions);
+                return ReferenceEquals(element, array.ElementType)
+                    ? array
+                    : new ArrayDeclaredType(element, array.IsReadonly);
+            }
+            case TupleDeclaredType tuple:
+            {
+                var types = tuple.Types.Select(member => SubstituteDeclaredType(member, substitutions)).ToArray();
+                return types.Where((member, index) => !ReferenceEquals(member, tuple.Types[index])).Any()
+                    ? new TupleDeclaredType(types, tuple.OptionalElements)
+                    : tuple;
+            }
+            case ObjectDeclaredType objectType:
+            {
+                var changed = false;
+                var properties = objectType.Properties.Select(property =>
+                {
+                    var propertyType = SubstituteDeclaredType(property.Type, substitutions);
+                    if (ReferenceEquals(propertyType, property.Type))
+                    {
+                        return property;
+                    }
+
+                    changed = true;
+                    return property with { Type = propertyType };
+                }).ToArray();
+                return changed ? new ObjectDeclaredType(properties) : objectType;
+            }
+            case UnionDeclaredType union:
+            {
+                var types = union.Types.Select(member => SubstituteDeclaredType(member, substitutions)).ToArray();
+                return types.Where((member, index) => !ReferenceEquals(member, union.Types[index])).Any()
+                    ? new UnionDeclaredType(types)
+                    : union;
+            }
+            case IntersectionDeclaredType intersection:
+            {
+                var types = intersection.Types.Select(member => SubstituteDeclaredType(member, substitutions)).ToArray();
+                return types.Where((member, index) => !ReferenceEquals(member, intersection.Types[index])).Any()
+                    ? new IntersectionDeclaredType(types)
+                    : intersection;
+            }
+            case PromiseDeclaredType promise:
+            {
+                var element = SubstituteDeclaredType(promise.ElementType, substitutions);
+                return ReferenceEquals(element, promise.ElementType) ? promise : new PromiseDeclaredType(element);
+            }
+            case FunctionDeclaredType function:
+            {
+                var returnType = SubstituteDeclaredType(function.ReturnType, substitutions);
+                DeclaredType?[]? parameterTypes = null;
+                var parameterTypesChanged = false;
+                for (var i = 0; i < function.Parameters.Count; i++)
+                {
+                    DeclaredType? original = function.ParameterTypes is { } existing && i < existing.Count
+                        ? existing[i]
+                        : function.Parameters[i].Type is { } parameterSyntax
+                            ? new SyntaxDeclaredType(parameterSyntax, MapSource: false)
+                            : null;
+                    if (original is null)
+                    {
+                        continue;
+                    }
+
+                    var substituted = SubstituteDeclaredType(original, substitutions);
+                    if (ReferenceEquals(substituted, original))
+                    {
+                        continue;
+                    }
+
+                    if (parameterTypes is null)
+                    {
+                        parameterTypes = new DeclaredType?[function.Parameters.Count];
+                        if (function.ParameterTypes is { } existingTypes)
+                        {
+                            for (var j = 0; j < existingTypes.Count && j < parameterTypes.Length; j++)
+                            {
+                                parameterTypes[j] = existingTypes[j];
+                            }
+                        }
+                    }
+
+                    parameterTypes[i] = substituted;
+                    parameterTypesChanged = true;
+                }
+
+                if (ReferenceEquals(returnType, function.ReturnType) && !parameterTypesChanged)
+                {
+                    return function;
+                }
+
+                return function with
+                {
+                    ReturnType = returnType,
+                    ParameterTypes = parameterTypes ?? function.ParameterTypes,
+                };
+            }
+            case OverloadedFunctionDeclaredType overloaded:
+            {
+                var signatures = overloaded.Signatures
+                    .Select(signature => (FunctionDeclaredType)SubstituteDeclaredType(signature, substitutions))
+                    .ToArray();
+                return signatures.Where((signature, index) => !ReferenceEquals(signature, overloaded.Signatures[index])).Any()
+                    ? new OverloadedFunctionDeclaredType(signatures)
+                    : overloaded;
+            }
+            default:
+                return type;
+        }
+    }
+
+    private DeclaredType? TryGetMemberType(
+        DeclaredType receiverType,
+        string name,
+        InferenceScope? scope,
+        IReadOnlyDictionary<string, DeclaredType>? substitutions = null)
+    {
+        if (TryGetBuiltinPrimitiveMemberType(receiverType, name, out var builtinMemberType))
+        {
+            return builtinMemberType;
+        }
+
+        receiverType = SubstituteDeclaredType(receiverType, substitutions);
+
         switch (receiverType)
         {
+            case KeywordDeclaredType { Keyword: "string" } when name == "length":
+                return new KeywordDeclaredType("number");
+            case ArrayDeclaredType or TupleDeclaredType when name == "length":
+                return new KeywordDeclaredType("number");
             case ModuleNamespaceDeclaredType module:
             {
                 var resolved = ResolveExportedDeclaration(module.File, name, []);
                 return resolved is null ? null : ResolveExportedMemberType(resolved);
             }
             case NamedDeclaredType { ClassDeclaration: not null } named:
+            {
+                var memberMap = BuildTypeArgumentMap(
+                    named.ClassDeclaration.TypeParameters,
+                    named.TypeArguments,
+                    named.SourceFile ?? CurrentFile(scope),
+                    substitutions);
                 return TryGetClassMemberType(
                     named.ClassDeclaration,
                     named.SourceFile ?? CurrentFile(scope),
                     name,
                     named.IsClassReference,
                     out var classMember)
-                    ? classMember
+                    ? SubstituteDeclaredType(classMember, memberMap)
                     : null;
+            }
             case NamedDeclaredType { Interface: not null } named when named.SourceFile is not null:
-                return TryGetInterfaceMemberType(named.Interface, named.SourceFile, name, []);
+            {
+                var memberMap = BuildTypeArgumentMap(
+                    named.Interface.TypeParameters,
+                    named.TypeArguments,
+                    named.SourceFile,
+                    substitutions);
+                var member = TryGetInterfaceMemberType(named.Interface, named.SourceFile, name, []);
+                return member is null ? null : SubstituteDeclaredType(member, memberMap);
+            }
             case NamedDeclaredType { Module: not null } named when named.SourceFile is not null:
             {
                 var resolved = ResolveNamespaceMemberDeclaration(named.SourceFile, named.Name, name);
                 return resolved is null ? null : ResolveExportedMemberType(resolved);
             }
             case ObjectDeclaredType objectType:
-                return objectType.Properties
-                    .FirstOrDefault(property => string.Equals(property.Name, name, StringComparison.Ordinal))?.Type;
+                var declaredProperty = objectType.Properties
+                    .FirstOrDefault(property => string.Equals(property.Name, name, StringComparison.Ordinal));
+                return declaredProperty is null
+                    ? null
+                    : declaredProperty.Optional
+                        ? WithOptionalUndefined(declaredProperty.Type)
+                        : declaredProperty.Type;
             case NamedDeclaredType named when named.TypeAlias?.Type is ObjectTypeSyntax aliasObject:
+            {
+                var memberMap = BuildTypeArgumentMap(
+                    named.TypeAlias.TypeParameters,
+                    named.TypeArguments,
+                    named.SourceFile,
+                    substitutions);
                 foreach (var member in aliasObject.Members)
                 {
                     if (member is PropertySignatureSyntax property && NameMatches(property.Name, name))
@@ -2268,19 +4916,37 @@ public sealed partial class DeclarationEmitter
                             return new KeywordDeclaredType("any");
                         }
 
-                        return named.SourceFile is not null
+                        var propertyType = named.SourceFile is not null
                             ? ConvertExternalDeclarationType(property.Type, named.SourceFile)
                             : new SyntaxDeclaredType(property.Type, MapSource: false);
+                        propertyType = SubstituteDeclaredType(propertyType, memberMap);
+                        return property.IsOptional ? WithOptionalUndefined(propertyType) : propertyType;
                     }
                 }
 
+                var methodSignatures = aliasObject.Members
+                    .OfType<MethodSignatureSyntax>()
+                    .Where(method => NameMatches(method.Name, name))
+                    .Select(CreateMethodDeclaredType)
+                    .ToArray();
+                if (methodSignatures.Length == 1)
+                {
+                    return SubstituteDeclaredType(methodSignatures[0], memberMap);
+                }
+
+                if (methodSignatures.Length > 1)
+                {
+                    return SubstituteDeclaredType(new OverloadedFunctionDeclaredType(methodSignatures), memberMap);
+                }
+
                 return null;
+            }
             case UnionDeclaredType union:
             {
                 var members = new List<DeclaredType>();
                 foreach (var constituent in union.Types)
                 {
-                    var member = TryGetMemberType(constituent, name, scope);
+                    var member = TryGetMemberType(constituent, name, scope, substitutions);
                     if (member is null)
                     {
                         return null;
@@ -2292,10 +4958,61 @@ public sealed partial class DeclarationEmitter
                 return members.Count == 0 ? null : CombineTypes(members);
             }
             case SyntaxDeclaredType syntax:
-                return TryGetSyntaxMemberType(syntax.Syntax, name, scope);
+                return TryGetSyntaxMemberType(syntax.Syntax, name, scope, substitutions);
         }
 
         return null;
+    }
+
+    private static string? GetPrimitiveMemberOwner(DeclaredType type) => type switch
+    {
+        KeywordDeclaredType primitive => primitive.Keyword,
+        SyntaxDeclaredType { Syntax: KeywordTypeSyntax keyword } => keyword.Keyword switch
+        {
+            SyntaxKind.StringKeyword => "string",
+            SyntaxKind.NumberKeyword => "number",
+            SyntaxKind.BigIntKeyword => "bigint",
+            SyntaxKind.BooleanKeyword => "boolean",
+            _ => null,
+        },
+        _ => null,
+    };
+
+    private static bool TryGetBuiltinPrimitiveMemberType(
+        DeclaredType receiverType,
+        string name,
+        out DeclaredType memberType)
+    {
+        var owner = GetPrimitiveMemberOwner(receiverType);
+        DeclaredType? returnType = owner switch
+        {
+            "number" when name is "toFixed" or "toExponential" or "toPrecision" or "toString" or "toLocaleString" =>
+                new KeywordDeclaredType("string"),
+            "number" when name is "valueOf" => new KeywordDeclaredType("number"),
+            "string" when name is
+                "toUpperCase" or "toLowerCase" or "toLocaleUpperCase" or "toLocaleLowerCase" or
+                "trim" or "trimStart" or "trimEnd" or "slice" or "substring" or "substr" or
+                "charAt" or "at" or "concat" or "repeat" or "padStart" or "padEnd" or
+                "replace" or "replaceAll" or "normalize" => new KeywordDeclaredType("string"),
+            "string" when name is "startsWith" or "endsWith" or "includes" =>
+                new KeywordDeclaredType("boolean"),
+            "string" when name is "indexOf" or "lastIndexOf" or "charCodeAt" or "codePointAt" or "localeCompare" or "search" =>
+                new KeywordDeclaredType("number"),
+            "string" when name == "split" => new ArrayDeclaredType(new KeywordDeclaredType("string")),
+            "bigint" when name is "toString" or "toLocaleString" => new KeywordDeclaredType("string"),
+            "bigint" when name == "valueOf" => new KeywordDeclaredType("bigint"),
+            "boolean" when name is "toString" or "toLocaleString" => new KeywordDeclaredType("string"),
+            "boolean" when name == "valueOf" => new KeywordDeclaredType("boolean"),
+            _ => null,
+        };
+        if (returnType is null)
+        {
+            memberType = null!;
+            return false;
+        }
+
+        memberType = new FunctionDeclaredType([], [], returnType);
+        return true;
     }
 
     private DeclaredType ResolveExportedMemberType(ResolvedDeclaration resolved)
@@ -2330,31 +5047,110 @@ public sealed partial class DeclarationEmitter
         };
     }
 
-    private DeclaredType? TryGetSyntaxMemberType(TypeSyntax type, string name, InferenceScope? scope)
+    private DeclaredType? TryGetSyntaxMemberType(
+        TypeSyntax type,
+        string name,
+        InferenceScope? scope,
+        IReadOnlyDictionary<string, DeclaredType>? substitutions = null)
     {
+        if (substitutions is { Count: > 0 })
+        {
+            var substituted = SubstituteDeclaredType(new SyntaxDeclaredType(type, MapSource: false), substitutions);
+            if (substituted is not SyntaxDeclaredType substitutedSyntax ||
+                !ReferenceEquals(substitutedSyntax.Syntax, type))
+            {
+                return TryGetMemberType(substituted, name, scope);
+            }
+        }
+
         switch (type)
         {
             case ParenthesizedTypeSyntax parenthesized:
                 return TryGetSyntaxMemberType(parenthesized.Type, name, scope);
+            case TypeOperatorSyntax { OperatorToken: SyntaxKind.ReadonlyKeyword, Type: var operand }:
+                return TryGetSyntaxMemberType(operand, name, scope);
+            case ArrayTypeSyntax when name == "length":
+            case TupleTypeSyntax when name == "length":
+            case KeywordTypeSyntax { Kind: SyntaxKind.StringType } when name == "length":
+                return new KeywordDeclaredType("number");
+            case UnionTypeSyntax union:
+            {
+                var members = new List<DeclaredType>();
+                foreach (var memberSyntax in union.Types)
+                {
+                    var memberType = new SyntaxDeclaredType(memberSyntax, MapSource: false);
+                    if (IsNullishDeclaredType(memberType))
+                    {
+                        continue;
+                    }
+
+                    var member = TryGetMemberType(memberType, name, scope, substitutions);
+                    if (member is null)
+                    {
+                        return null;
+                    }
+
+                    members.Add(member);
+                }
+
+                return members.Count == 0 ? null : CombineTypes(members);
+            }
+            case IntersectionTypeSyntax intersection:
+            {
+                var members = new List<DeclaredType>();
+                foreach (var memberSyntax in intersection.Types)
+                {
+                    if (TryGetMemberType(
+                            new SyntaxDeclaredType(memberSyntax, MapSource: false),
+                            name,
+                            scope,
+                            substitutions) is { } member)
+                    {
+                        members.Add(member);
+                    }
+                }
+
+                return members.Count == 0 ? null : CombineTypes(members);
+            }
             case ObjectTypeSyntax objectType:
                 return TryGetObjectTypeMemberType(objectType, name);
-            case TypeReferenceSyntax { TypeName: IdentifierNameSyntax identifier }:
+            case TypeReferenceSyntax reference when reference.TypeName is IdentifierNameSyntax identifier:
                 var declaration = ResolveNameDeclaration(CurrentFile(scope), identifier.Value);
                 if (declaration?.Declaration.Statement is InterfaceDeclarationSyntax interfaceDeclaration)
                 {
-                    return TryGetInterfaceMemberType(interfaceDeclaration, declaration.File, name, []);
+                    var memberMap = BuildTypeArgumentMap(
+                        interfaceDeclaration.TypeParameters,
+                        reference.TypeArguments,
+                        declaration.File,
+                        substitutions);
+                    var member = TryGetInterfaceMemberType(interfaceDeclaration, declaration.File, name, []);
+                    return member is null ? null : SubstituteDeclaredType(member, memberMap);
                 }
 
                 if (declaration?.Declaration.Statement is ClassDeclarationSyntax classDeclaration)
                 {
+                    var memberMap = BuildTypeArgumentMap(
+                        classDeclaration.TypeParameters,
+                        reference.TypeArguments,
+                        declaration.File,
+                        substitutions);
                     return TryGetClassMemberType(classDeclaration, declaration.File, name, isStatic: false, out var classMember)
-                        ? classMember
+                        ? SubstituteDeclaredType(classMember, memberMap)
                         : null;
                 }
 
-                if (declaration?.Declaration.Statement is TypeAliasDeclarationSyntax { Type: ObjectTypeSyntax aliasObject })
+                if (declaration?.Declaration.Statement is TypeAliasDeclarationSyntax alias)
                 {
-                    return TryGetObjectTypeMemberType(aliasObject, name);
+                    var memberMap = BuildTypeArgumentMap(
+                        alias.TypeParameters,
+                        reference.TypeArguments,
+                        declaration.File,
+                        substitutions);
+                    return TryGetSyntaxMemberType(
+                        alias.Type,
+                        name,
+                        new InferenceScope { SourceFile = declaration.File },
+                        memberMap);
                 }
 
                 return null;
@@ -2363,27 +5159,30 @@ public sealed partial class DeclarationEmitter
         return null;
     }
 
-    private static DeclaredType? TryGetObjectTypeMemberType(ObjectTypeSyntax objectType, string name)
+    private DeclaredType? TryGetObjectTypeMemberType(ObjectTypeSyntax objectType, string name)
     {
+        List<FunctionDeclaredType>? methods = null;
         foreach (var member in objectType.Members)
         {
             switch (member)
             {
                 case PropertySignatureSyntax property when NameMatches(property.Name, name):
-                    return property.Type is not null
+                    DeclaredType propertyType = property.Type is not null
                         ? new SyntaxDeclaredType(property.Type, MapSource: false)
                         : new KeywordDeclaredType("any");
+                    return property.IsOptional ? WithOptionalUndefined(propertyType) : propertyType;
                 case MethodSignatureSyntax method when NameMatches(method.Name, name):
-                    return new FunctionDeclaredType(
-                        method.TypeParameters,
-                        method.Parameters,
-                        method.ReturnType is not null
-                            ? new SyntaxDeclaredType(method.ReturnType, MapSource: false)
-                            : new KeywordDeclaredType("any"));
+                    (methods ??= []).Add(CreateMethodDeclaredType(method));
+                    break;
             }
         }
 
-        return null;
+        if (methods is null)
+        {
+            return null;
+        }
+
+        return methods.Count == 1 ? methods[0] : new OverloadedFunctionDeclaredType(methods);
     }
 
     private DeclaredType? TryGetInterfaceMemberType(
@@ -2397,24 +5196,27 @@ public sealed partial class DeclarationEmitter
             return null;
         }
 
+        List<FunctionDeclaredType>? methods = null;
         foreach (var member in declaration.Members)
         {
             switch (member)
             {
                 case PropertySignatureSyntax property when NameMatches(property.Name, name):
-                    return property.Type is not null
+                    var propertyType = property.Type is not null
                         ? _sourceFile is not null && !IsSameSourceFile(file, _sourceFile)
                             ? ConvertExternalDeclarationType(property.Type, file)
                             : new SyntaxDeclaredType(property.Type, MapSource: false)
                         : new KeywordDeclaredType("any");
+                    return property.IsOptional ? WithOptionalUndefined(propertyType) : propertyType;
                 case MethodSignatureSyntax method when NameMatches(method.Name, name):
-                    return new FunctionDeclaredType(
-                        method.TypeParameters,
-                        method.Parameters,
-                        method.ReturnType is not null
-                            ? new SyntaxDeclaredType(method.ReturnType, MapSource: false)
-                            : new KeywordDeclaredType("any"));
+                    (methods ??= []).Add(CreateMethodDeclaredType(method));
+                    break;
             }
+        }
+
+        if (methods is not null)
+        {
+            return methods.Count == 1 ? methods[0] : new OverloadedFunctionDeclaredType(methods);
         }
 
         foreach (var extension in declaration.Extends)
@@ -2460,6 +5262,7 @@ public sealed partial class DeclarationEmitter
                 SourceFile = file,
             };
 
+            List<MethodDeclarationSyntax>? matchingMethods = null;
             foreach (var member in classDeclaration.Members)
             {
                 switch (member)
@@ -2479,12 +5282,8 @@ public sealed partial class DeclarationEmitter
                         !IsPrivateIdentifierName(method.Name) &&
                         NameMatches(method.Name, name) &&
                         ((method.Modifiers & SyntaxModifiers.Static) != 0) == isStatic:
-                        type = new FunctionDeclaredType(
-                            method.TypeParameters,
-                            method.Parameters,
-                            InferMethodReturnType(method, classScope));
-                        _classMemberTypeCache[key] = type;
-                        return true;
+                        (matchingMethods ??= []).Add(method);
+                        break;
                     case GetAccessorDeclarationSyntax getter when
                         !IsPrivateIdentifierName(getter.Name) &&
                         NameMatches(getter.Name, name) &&
@@ -2511,6 +5310,23 @@ public sealed partial class DeclarationEmitter
 
                         break;
                 }
+            }
+
+            if (matchingMethods is not null)
+            {
+                var overloads = matchingMethods.Where(static method => method.Body is null).ToArray();
+                var overloadDeclarations = overloads.Length > 0 ? overloads : matchingMethods.ToArray();
+                var signatures = overloadDeclarations
+                    .Select(method => new FunctionDeclaredType(
+                        method.TypeParameters,
+                        method.Parameters,
+                        InferMethodReturnType(method, classScope)))
+                    .ToArray();
+                type = signatures.Length == 1
+                    ? signatures[0]
+                    : new OverloadedFunctionDeclaredType(signatures);
+                _classMemberTypeCache[key] = type;
+                return true;
             }
 
             foreach (var clause in classDeclaration.HeritageClauses)
@@ -2544,11 +5360,25 @@ public sealed partial class DeclarationEmitter
         }
     }
 
-    private static bool NameMatches(NameSyntax name, string expected) => name switch
-    {
-        IdentifierNameSyntax identifier => string.Equals(identifier.Value, expected, StringComparison.Ordinal),
-        _ => string.Equals(name.Value, expected, StringComparison.Ordinal),
-    };
+    private static bool NameMatches(NameSyntax name, string expected) =>
+        string.Equals(GetPropertyNameText(name), expected, StringComparison.Ordinal);
+
+    private static FunctionDeclaredType CreateMethodDeclaredType(MethodSignatureSyntax method) =>
+        new(
+            method.TypeParameters,
+            method.Parameters,
+            method.ReturnType is not null
+                ? new SyntaxDeclaredType(method.ReturnType, MapSource: false)
+                : new KeywordDeclaredType("any"));
+
+    private DeclaredType WithOptionalUndefined(DeclaredType type) =>
+        _strictNullChecks && !IsNullishDeclaredType(type)
+            ? CombineTypes(
+            [
+                type,
+                new KeywordDeclaredType("undefined"),
+            ])
+            : type;
 
     private FileDeclarationIndex GetFileDeclarationIndex(SourceFileSyntax file)
     {
@@ -2583,6 +5413,13 @@ public sealed partial class DeclarationEmitter
                         if (variable.Name is IdentifierNameSyntax identifier)
                         {
                             AddIndexedDeclaration(index.DeclarationsByName, identifier.Value, statement, variable);
+                        }
+                        else
+                        {
+                            foreach (var bindingName in EnumerateDeclarationBindingNames(variable.Name))
+                            {
+                                AddIndexedDeclaration(index.DeclarationsByName, bindingName, statement, variable);
+                            }
                         }
                     }
 
@@ -2721,6 +5558,36 @@ public sealed partial class DeclarationEmitter
         foreach (var specifier in import.NamedImports)
         {
             map[specifier.LocalName.Value] = new ImportBinding(import, specifier.LocalName.Value);
+        }
+    }
+
+    private static IEnumerable<string> EnumerateDeclarationBindingNames(NameSyntax name)
+    {
+        switch (name)
+        {
+            case IdentifierNameSyntax identifier when identifier.Value.Length > 0:
+                yield return identifier.Value;
+                break;
+            case ObjectBindingPatternSyntax objectPattern:
+                foreach (var element in objectPattern.Elements)
+                {
+                    foreach (var boundName in EnumerateDeclarationBindingNames(element.Name))
+                    {
+                        yield return boundName;
+                    }
+                }
+
+                break;
+            case ArrayBindingPatternSyntax arrayPattern:
+                foreach (var element in arrayPattern.Elements)
+                {
+                    foreach (var boundName in EnumerateDeclarationBindingNames(element.Name))
+                    {
+                        yield return boundName;
+                    }
+                }
+
+                break;
         }
     }
 

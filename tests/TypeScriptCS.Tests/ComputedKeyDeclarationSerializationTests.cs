@@ -180,6 +180,43 @@ public sealed class ComputedKeyDeclarationSerializationTests
             File.ReadAllText(Path.Combine(project.Directory, "local.d.ts")));
     }
 
+    [Fact]
+    public void DeclarationOnlyJsonImportsStripJsonAttributesAndDoNotCopyJson()
+    {
+        using var project = TemporaryProject.Create(
+            """
+            {
+              "compilerOptions": {
+                "target": "esnext",
+                "module": "esnext",
+                "moduleResolution": "bundler",
+                "strict": true,
+                "declaration": true,
+                "emitDeclarationOnly": true,
+                "resolveJsonModule": true,
+                "outDir": "out",
+                "skipLibCheck": true
+              },
+              "files": ["index.ts", "data.json"]
+            }
+            """,
+            ("index.ts", "import data from \"./data.json\" with { type: \"json\" };\nexport { data };\n"),
+            ("data.json", "{\"a\":1}\n"));
+
+        var result = Compiler.CompileProject(ProjectLoader.Load(project.Directory));
+
+        Assert.Empty(result.Diagnostics);
+        Assert.Equal(
+            ["index.d.ts"],
+            Directory.GetFiles(Path.Combine(project.Directory, "out"))
+                .Select(static path => Path.GetFileName(path)!)
+                .Order(StringComparer.Ordinal)
+                .ToArray());
+        Assert.Equal(
+            "import data from \"./data.json\";\nexport { data };\n",
+            File.ReadAllText(Path.Combine(project.Directory, "out", "index.d.ts")));
+    }
+
     private sealed class TemporaryProject(string directory) : IDisposable
     {
         public string Directory { get; } = directory;

@@ -139,10 +139,9 @@ public sealed class ReduceAndMemoInferenceWaveTests
     public void MemoizedLiteralUnionArrayDoesNotWidenToPrimitiveArray()
     {
         const string source = """
-            type SwipeDirection = 'top' | 'right' | 'bottom' | 'left';
-            interface ToasterProps { swipeDirections?: SwipeDirection[] }
+            interface ToasterProps { swipeDirections?: ('top' | 'right' | 'bottom' | 'left')[] }
             declare function useMemo<T>(factory: () => T, deps: readonly unknown[]): T;
-            declare function getDefaultSwipeDirections(position: string): Array<SwipeDirection>;
+            declare function getDefaultSwipeDirections(position: string): Array<'top' | 'right' | 'bottom' | 'left'>;
             declare const props: ToasterProps;
             declare const position: string;
             const directions = useMemo(
@@ -154,7 +153,7 @@ public sealed class ReduceAndMemoInferenceWaveTests
 
         var diagnostic = Assert.Single(CompileCheck(source));
         Assert.Equal(2322, diagnostic.Code);
-        Assert.Contains("\"top\" | \"right\" | \"bottom\" | \"left\"", diagnostic.Message);
+        Assert.Contains("\"bottom\" | \"left\" | \"right\" | \"top\"", diagnostic.Message);
     }
 
     [Fact]

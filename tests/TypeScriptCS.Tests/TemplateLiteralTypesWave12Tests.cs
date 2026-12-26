@@ -134,7 +134,7 @@ public sealed class TemplateLiteralTypesWave12Tests
         Assert.Contains("Type '`a${string}`' is not assignable to type 'number'.", diagnostics[0].Message);
         Assert.Contains("Type '\"bc\"' is not assignable to type '`a${string}`'.", diagnostics[1].Message);
         Assert.Contains("Type 'string' is not assignable to type 'number'.", diagnostics[2].Message);
-        Assert.Contains("Type 'string' is not assignable to type 'never'.", diagnostics[3].Message);
+        Assert.Contains("Type '\"a\"' is not assignable to type 'never'.", diagnostics[3].Message);
     }
 
     [Fact]

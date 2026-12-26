@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using TypeScriptCS.Semantic;
 using TypeScriptCS.StringUtil;
 using TypeScriptCS.Syntax;
 
@@ -37,12 +38,23 @@ internal static class EnumConstantEvaluator
     public static bool TryEvaluate(
         ExpressionSyntax expression,
         IReadOnlyDictionary<string, EnumConstantValue> previousMembers,
-        out EnumConstantValue value)
+        out EnumConstantValue value,
+        string? currentEnumName = null,
+        Func<string, ExpressionSyntax?>? resolveConstInitializer = null,
+        HashSet<string>? activeConstNames = null,
+        Func<string, EnumConstantValue?>? resolveQualifiedConstant = null)
     {
         switch (expression)
         {
             case ParenthesizedExpressionSyntax parenthesized:
-                return TryEvaluate(parenthesized.Expression, previousMembers, out value);
+                return TryEvaluate(
+                    parenthesized.Expression,
+                    previousMembers,
+                    out value,
+                    currentEnumName,
+                    resolveConstInitializer,
+                    activeConstNames,
+                    resolveQualifiedConstant);
             case LiteralExpressionSyntax literal when literal.Kind == SyntaxKind.NumericLiteralExpression:
                 if (TryParseNumber(literal.Source.ToString(literal.Span), out var number))
                 {
@@ -56,9 +68,35 @@ internal static class EnumConstantEvaluator
                 value = EnumConstantValue.FromString(literal.CookedValue);
                 return true;
             case TemplateExpressionSyntax template:
-                if (TryEvaluateTemplate(template, previousMembers, out var templateValue))
+                if (TryEvaluateTemplate(
+                        template,
+                        previousMembers,
+                        out var templateValue,
+                        currentEnumName,
+                        resolveConstInitializer,
+                        activeConstNames,
+                        resolveQualifiedConstant))
                 {
                     value = EnumConstantValue.FromString(templateValue);
+                    return true;
+                }
+
+                break;
+            case PropertyAccessExpressionSyntax
+            {
+                Expression: IdentifierExpressionSyntax { Value: var ownerName },
+                Name: IdentifierNameSyntax { Value: var memberName },
+            } when currentEnumName is not null &&
+                     ownerName == currentEnumName &&
+                     previousMembers.TryGetValue(memberName, out var qualifiedMember) &&
+                     qualifiedMember.IsKnown:
+                value = qualifiedMember;
+                return true;
+            case PropertyAccessExpressionSyntax or ElementAccessExpressionSyntax:
+                if (TryGetDottedConstantPath(expression, out var qualifiedPath) &&
+                    resolveQualifiedConstant?.Invoke(qualifiedPath) is { IsKnown: true } qualifiedValue)
+                {
+                    value = qualifiedValue;
                     return true;
                 }
 
@@ -70,9 +108,51 @@ internal static class EnumConstantEvaluator
                     return true;
                 }
 
+                if (resolveConstInitializer?.Invoke(identifier.Value) is { } constantInitializer)
+                {
+                    activeConstNames ??= new HashSet<string>(StringComparer.Ordinal);
+                    if (activeConstNames.Add(identifier.Value))
+                    {
+                        try
+                        {
+                            if (TryEvaluate(
+                                    constantInitializer,
+                                    previousMembers,
+                                    out value,
+                                    currentEnumName,
+                                    resolveConstInitializer,
+                                    activeConstNames,
+                                    resolveQualifiedConstant))
+                            {
+                                return true;
+                            }
+                        }
+                        finally
+                        {
+                            activeConstNames.Remove(identifier.Value);
+                        }
+                    }
+                }
+
+                if (identifier.Value is "Infinity" or "NaN" &&
+                    resolveConstInitializer?.Invoke(identifier.Value) is null)
+                {
+                    value = EnumConstantValue.FromNumber(
+                        identifier.Value == "NaN" ? double.NaN : double.PositiveInfinity);
+                    return true;
+                }
+
                 break;
             case PrefixUnaryExpressionSyntax prefix:
-                if (TryEvaluate(prefix.Operand, previousMembers, out var operand) && operand.Kind == EnumConstantValueKind.Number)
+                if (TryEvaluate(
+                        prefix.Operand,
+                        previousMembers,
+                        out var operand,
+                        currentEnumName,
+                        resolveConstInitializer,
+                        activeConstNames,
+                        resolveQualifiedConstant) &&
+                    operand.Kind == EnumConstantValueKind.Number)
                 {
                     switch (prefix.OperatorToken)
                     {
@@ -90,19 +170,16 @@ internal static class EnumConstantEvaluator
 
                 break;
             case BinaryExpressionSyntax binary:
-                if (TryEvaluateBinary(binary, previousMembers, out value))
+                if (TryEvaluateBinary(
+                        binary,
+                        previousMembers,
+                        out value,
+                        currentEnumName,
+                        resolveConstInitializer,
+                        activeConstNames,
+                        resolveQualifiedConstant))
                 {
                     return true;
-                }
-
-                break;
-            case ConditionalExpressionSyntax conditional:
-                if (TryEvaluate(conditional.Condition, previousMembers, out var condition) && condition.IsKnown)
-                {
-                    var isTruthy = condition.Kind == EnumConstantValueKind.String
-                        ? condition.Text.Length > 0
-                        : condition.Number != 0 && !double.IsNaN(condition.Number);
-                    return TryEvaluate(isTruthy ? conditional.WhenTrue : conditional.WhenFalse, previousMembers, out value);
                 }
 
                 break;
@@ -114,63 +191,97 @@ internal static class EnumConstantEvaluator
 
     public static bool IsStringExpression(
         ExpressionSyntax expression,
-        IReadOnlyDictionary<string, EnumConstantValue> previousMembers)
+        IReadOnlyDictionary<string, EnumConstantValue> previousMembers,
+        string? currentEnumName = null,
+        Func<string, ExpressionSyntax?>? resolveConstInitializer = null,
+        HashSet<string>? activeConstNames = null,
+        Func<string, EnumConstantValue?>? resolveQualifiedConstant = null)
     {
-        if (TryEvaluate(expression, previousMembers, out var value) && value.IsKnown)
+        if (TryEvaluate(
+                expression,
+                previousMembers,
+                out var value,
+                currentEnumName,
+                resolveConstInitializer,
+                activeConstNames,
+                resolveQualifiedConstant) &&
+            value.IsKnown)
         {
             return value.IsString;
         }
 
         return expression switch
         {
-            ParenthesizedExpressionSyntax parenthesized => IsStringExpression(parenthesized.Expression, previousMembers),
+            ParenthesizedExpressionSyntax parenthesized => IsStringExpression(
+                parenthesized.Expression,
+                previousMembers,
+                currentEnumName,
+                resolveConstInitializer,
+                activeConstNames,
+                resolveQualifiedConstant),
             LiteralExpressionSyntax { Kind: SyntaxKind.StringLiteralExpression or SyntaxKind.NoSubstitutionTemplateLiteral } => true,
             TemplateExpressionSyntax => true,
             IdentifierExpressionSyntax identifier when previousMembers.TryGetValue(identifier.Value, out var member) => member.IsString,
+            IdentifierExpressionSyntax identifier when resolveConstInitializer?.Invoke(identifier.Value) is { } constantInitializer =>
+                EvaluateConstString(identifier.Value, constantInitializer, resolveQualifiedConstant),
             BinaryExpressionSyntax { OperatorToken: SyntaxKind.PlusToken } binary =>
-                IsStringExpression(binary.Left, previousMembers) || IsStringExpression(binary.Right, previousMembers),
-            ConditionalExpressionSyntax conditional =>
-                IsStringExpression(conditional.WhenTrue, previousMembers) && IsStringExpression(conditional.WhenFalse, previousMembers),
+                IsStringExpression(
+                    binary.Left,
+                    previousMembers,
+                    currentEnumName,
+                    resolveConstInitializer,
+                    activeConstNames,
+                    resolveQualifiedConstant) ||
+                IsStringExpression(
+                    binary.Right,
+                    previousMembers,
+                    currentEnumName,
+                    resolveConstInitializer,
+                    activeConstNames,
+                    resolveQualifiedConstant),
             _ => false,
         };
+
+        bool EvaluateConstString(
+            string name,
+            ExpressionSyntax initializer,
+            Func<string, EnumConstantValue?>? qualifiedResolver)
+        {
+            activeConstNames ??= new HashSet<string>(StringComparer.Ordinal);
+            if (!activeConstNames.Add(name))
+            {
+                return false;
+            }
+
+            try
+            {
+                return IsStringExpression(
+                    initializer,
+                    previousMembers,
+                    currentEnumName,
+                    resolveConstInitializer,
+                    activeConstNames,
+                    qualifiedResolver);
+            }
+            finally
+            {
+                activeConstNames.Remove(name);
+            }
+        }
     }
 
-    public static string FormatNumber(double value)
-    {
-        if (double.IsNaN(value))
-        {
-            return "NaN";
-        }
+    public static string FormatNumber(double value) =>
+        TemplateLiteralFormatting.FormatJsNumber(value);
 
-        if (double.IsPositiveInfinity(value))
-        {
-            return "Infinity";
-        }
+    public static string QuoteString(string value) => QuoteCanonicalString(value);
 
-        if (double.IsNegativeInfinity(value))
-        {
-            return "-Infinity";
-        }
-
-        if (value == 0)
-        {
-            return "0";
-        }
-
-        if (Math.Truncate(value) == value && value >= long.MinValue && value <= long.MaxValue)
-        {
-            return ((long)value).ToString(CultureInfo.InvariantCulture);
-        }
-
-        return value.ToString("R", CultureInfo.InvariantCulture);
-    }
-
-    public static string QuoteString(string value)
+    public static string QuoteCanonicalString(string value)
     {
         var builder = new StringBuilder(value.Length + 2);
         builder.Append('"');
-        foreach (var character in value)
+        for (var index = 0; index < value.Length; index++)
         {
+            var character = value[index];
             switch (character)
             {
                 case '"': builder.Append("\\\""); break;
@@ -180,11 +291,23 @@ internal static class EnumConstantEvaluator
                 case '\n': builder.Append("\\n"); break;
                 case '\r': builder.Append("\\r"); break;
                 case '\t': builder.Append("\\t"); break;
+                case '\v': builder.Append("\\v"); break;
+                case '\0':
+                    if (index + 1 < value.Length && value[index + 1] is >= '0' and <= '9')
+                    {
+                        builder.Append("\\x00");
+                    }
+                    else
+                    {
+                        builder.Append("\\0");
+                    }
+
+                    break;
                 default:
-                    if (character < 0x20)
+                    if (character < 0x20 || character > 0x7f)
                     {
                         builder.Append("\\u")
-                            .Append(((int)character).ToString("x4", CultureInfo.InvariantCulture));
+                            .Append(((int)character).ToString("X4", CultureInfo.InvariantCulture));
                     }
                     else
                     {
@@ -202,10 +325,28 @@ internal static class EnumConstantEvaluator
     private static bool TryEvaluateBinary(
         BinaryExpressionSyntax binary,
         IReadOnlyDictionary<string, EnumConstantValue> previousMembers,
-        out EnumConstantValue value)
+        out EnumConstantValue value,
+        string? currentEnumName,
+        Func<string, ExpressionSyntax?>? resolveConstInitializer,
+        HashSet<string>? activeConstNames,
+        Func<string, EnumConstantValue?>? resolveQualifiedConstant)
     {
-        if (!TryEvaluate(binary.Left, previousMembers, out var left) ||
-            !TryEvaluate(binary.Right, previousMembers, out var right) ||
+        if (!TryEvaluate(
+                binary.Left,
+                previousMembers,
+                out var left,
+                currentEnumName,
+                resolveConstInitializer,
+                activeConstNames,
+                resolveQualifiedConstant) ||
+            !TryEvaluate(
+                binary.Right,
+                previousMembers,
+                out var right,
+                currentEnumName,
+                resolveConstInitializer,
+                activeConstNames,
+                resolveQualifiedConstant) ||
             !left.IsKnown || !right.IsKnown)
         {
             value = EnumConstantValue.Unknown;
@@ -233,7 +374,9 @@ internal static class EnumConstantEvaluator
                 case SyntaxKind.PlusToken: result = leftNumber + rightNumber; break;
                 case SyntaxKind.MinusToken: result = leftNumber - rightNumber; break;
                 case SyntaxKind.AsteriskToken: result = leftNumber * rightNumber; break;
-                case SyntaxKind.AsteriskAsteriskToken: result = Math.Pow(leftNumber, rightNumber); break;
+                case SyntaxKind.AsteriskAsteriskToken:
+                    result = TemplateLiteralFormatting.Exponentiate(leftNumber, rightNumber);
+                    break;
                 case SyntaxKind.SlashToken: result = leftNumber / rightNumber; break;
                 case SyntaxKind.PercentToken: result = leftNumber % rightNumber; break;
                 case SyntaxKind.LessThanLessThanToken: result = ToInt32(leftNumber) << (int)(ToUInt32(rightNumber) & 31); break;
@@ -260,13 +403,25 @@ internal static class EnumConstantEvaluator
     private static bool TryEvaluateTemplate(
         TemplateExpressionSyntax template,
         IReadOnlyDictionary<string, EnumConstantValue> previousMembers,
-        out string value)
+        out string value,
+        string? currentEnumName,
+        Func<string, ExpressionSyntax?>? resolveConstInitializer,
+        HashSet<string>? activeConstNames,
+        Func<string, EnumConstantValue?>? resolveQualifiedConstant)
     {
         var builder = new StringBuilder();
         builder.Append(DecodeTemplateSegment(template.Head.RawText));
         foreach (var span in template.Spans)
         {
-            if (!TryEvaluate(span.Expression, previousMembers, out var substitution) || !substitution.IsKnown)
+            if (!TryEvaluate(
+                    span.Expression,
+                    previousMembers,
+                    out var substitution,
+                    currentEnumName,
+                    resolveConstInitializer,
+                    activeConstNames,
+                    resolveQualifiedConstant) ||
+                !substitution.IsKnown)
             {
                 value = string.Empty;
                 return false;
@@ -298,52 +453,43 @@ internal static class EnumConstantEvaluator
         return decoded.IsValid ? decoded.Value : raw.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
     }
 
-    private static bool TryParseNumber(string raw, out double value)
+    private static bool TryGetDottedConstantPath(ExpressionSyntax expression, out string path)
     {
-        var text = raw.Replace("_", string.Empty, StringComparison.Ordinal);
-        if (text.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+        while (expression is ParenthesizedExpressionSyntax parenthesized)
         {
-            if (ulong.TryParse(text[2..], NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out var hex))
-            {
-                value = hex;
-                return true;
-            }
-        }
-        else if (text.StartsWith("0b", StringComparison.OrdinalIgnoreCase))
-        {
-            try
-            {
-                value = Convert.ToUInt64(text[2..], 2);
-                return true;
-            }
-            catch (FormatException)
-            {
-            }
-            catch (OverflowException)
-            {
-            }
-        }
-        else if (text.StartsWith("0o", StringComparison.OrdinalIgnoreCase))
-        {
-            try
-            {
-                value = Convert.ToUInt64(text[2..], 8);
-                return true;
-            }
-            catch (FormatException)
-            {
-            }
-            catch (OverflowException)
-            {
-            }
-        }
-        else if (double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out value))
-        {
-            return true;
+            expression = parenthesized.Expression;
         }
 
-        value = 0;
+        switch (expression)
+        {
+            case IdentifierExpressionSyntax identifier:
+                path = identifier.Value;
+                return true;
+            case PropertyAccessExpressionSyntax { IsOptional: false } access:
+                if (TryGetDottedConstantPath(access.Expression, out var receiverPath))
+                {
+                    path = receiverPath + "." + access.Name.Value;
+                    return true;
+                }
+
+                break;
+            case ElementAccessExpressionSyntax { IsOptional: false } element when
+                element.ArgumentExpression is LiteralExpressionSyntax
+                {
+                    Kind: SyntaxKind.StringLiteralExpression or SyntaxKind.NoSubstitutionTemplateLiteral,
+                } argument &&
+                TryGetDottedConstantPath(element.Expression, out var elementReceiverPath):
+                path = elementReceiverPath + "." + argument.CookedValue;
+                return true;
+        }
+
+        path = string.Empty;
         return false;
+    }
+
+    private static bool TryParseNumber(string raw, out double value)
+    {
+        return TemplateLiteralFormatting.TryParseNumberLiteral(raw, out value);
     }
 
     private static int ToInt32(double value)

@@ -72,6 +72,56 @@ public sealed class DeclarationEmitterAdvancedTests
             Emit("declare function bar({ a1, b1 }: { a1: number; b1: boolean }): void;\n"));
     }
 
+    [Fact]
+    public void ElidesOverloadImplementationsAndKeepsConstructorParameterProperties()
+    {
+        const string source =
+            "export function parse(x: string): string;\n" +
+            "export function parse(x: number): number;\n" +
+            "export function parse(x: string | number): string | number { return x; }\n" +
+            "export class C {\n" +
+            "  constructor(x: string);\n" +
+            "  constructor(x: number);\n" +
+            "  constructor(private x: string | number) {}\n" +
+            "  method(x: string): string;\n" +
+            "  method(x: number): number;\n" +
+            "  method(x: string | number): string | number { return x; }\n" +
+            "}\n";
+
+        Assert.Equal(
+            "export declare function parse(x: string): string;\n" +
+            "export declare function parse(x: number): number;\n" +
+            "export declare class C {\n" +
+            "    private x;\n" +
+            "    constructor(x: string);\n" +
+            "    constructor(x: number);\n" +
+            "    method(x: string): string;\n" +
+            "    method(x: number): number;\n" +
+            "}\n",
+            Emit(source));
+    }
+
+    [Fact]
+    public void InfersObjectLiteralMethodsAndAccessors()
+    {
+        const string source =
+            "export const api = {\n" +
+            "  value: 1,\n" +
+            "  method(a: string): number { return a.length; },\n" +
+            "  get label(): string { return \"api\"; },\n" +
+            "  set count(value: number) { void value; },\n" +
+            "};\n";
+
+        Assert.Equal(
+            "export declare const api: {\n" +
+            "    value: number;\n" +
+            "    method(a: string): number;\n" +
+            "    readonly label: string;\n" +
+            "    count: number;\n" +
+            "};\n",
+            Emit(source));
+    }
+
     private static string Emit(string text)
     {
         var diagnostics = new DiagnosticBag();

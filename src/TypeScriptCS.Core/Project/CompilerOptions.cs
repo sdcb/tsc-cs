@@ -57,6 +57,8 @@ public sealed class CompilerOptions
 
     public bool? StrictNullChecks { get; set; }
 
+    public bool? StrictPropertyInitialization { get; set; }
+
     // Mirrors core.CompilerOptions.NoUncheckedIndexedAccess (Tristate): omitted stays
     // disabled, and an explicit false overrides an inherited true value.
     public bool? NoUncheckedIndexedAccess { get; set; }
@@ -64,6 +66,14 @@ public sealed class CompilerOptions
     public bool? ExactOptionalPropertyTypes { get; set; }
 
     public bool? NoUncheckedSideEffectImports { get; set; }
+
+    public bool? AllowUnusedLabels { get; set; }
+
+    public bool? AllowUnreachableCode { get; set; }
+
+    public bool NoFallthroughCasesInSwitch { get; set; }
+
+    public bool ErasableSyntaxOnly { get; set; }
 
     public bool? IsolatedModules { get; set; }
 
@@ -91,7 +101,15 @@ public sealed class CompilerOptions
 
     public IReadOnlyList<string> CustomConditions { get; set; } = [];
 
+    public IReadOnlyList<string> ModuleSuffixes { get; set; } = [];
+
+    public IReadOnlyList<string> RootDirs { get; set; } = [];
+
     public bool SkipLibCheck { get; set; }
+
+    public bool SkipDefaultLibCheck { get; set; }
+
+    public bool AllowJs { get; set; }
 
     public bool NoLib { get; set; }
 
@@ -107,13 +125,23 @@ public sealed class CompilerOptions
 
     public bool InlineSources { get; set; }
 
+    public bool RemoveComments { get; set; }
+
+    public bool EmitBOM { get; set; }
+
     public string? SourceRoot { get; set; }
 
     public string? MapRoot { get; set; }
 
+    public string? NewLine { get; set; }
+
     public bool NoEmit { get; set; }
 
     public bool NoEmitOnError { get; set; }
+
+    public bool NoCheck { get; set; }
+
+    public bool NoResolve { get; set; }
 
     public bool NoEmitHelpers { get; set; }
 
@@ -204,6 +232,9 @@ public sealed class CompilerOptions
     public bool EffectiveStrict => Strict != false;
 
     public bool EffectiveStrictNullChecks => StrictNullChecks ?? EffectiveStrict;
+
+    public bool EffectiveStrictPropertyInitialization =>
+        EffectiveStrictNullChecks && (StrictPropertyInitialization ?? EffectiveStrict);
 
     public bool EffectiveNoUncheckedIndexedAccess => NoUncheckedIndexedAccess == true;
 
@@ -305,4 +336,12 @@ public sealed class CompilerProject
     public required CompilerOptions Options { get; init; }
 
     public required IReadOnlyList<string> SourceFiles { get; init; }
+
+    public IReadOnlyDictionary<string, string> FileInclusionReasons { get; init; } =
+        new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+    public IReadOnlySet<string> TypeDirectiveFiles { get; init; } =
+        new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+    public IReadOnlyList<TypeScriptCS.Diagnostics.Diagnostic> ConfigDiagnostics { get; init; } = [];
 }

@@ -568,8 +568,10 @@ public sealed class UnionOrIntersectionPropertyResolver
         name.Length >= 2 && name[0] == '\xfe' && name[1] == '@';
 
     private static TsType? GetTupleRestType(TupleType tuple) =>
-        // Tuple rest elements are represented as a trailing ArrayType in the current C# model.
-        tuple.ElementTypes.Count > 0 && tuple.ElementTypes[^1] is ArrayType rest
+        // A fixed trailing array element is not a rest carrier; consult tuple metadata.
+        tuple.ElementTypes.Count > 0 &&
+        tuple.IsRestElement(tuple.ElementTypes.Count - 1) &&
+        tuple.ElementTypes[^1] is ArrayType rest
             ? rest.ElementType
             : null;
 

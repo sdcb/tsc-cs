@@ -196,6 +196,47 @@ public sealed class HeldoutV8ImportHelpersDiagnosticsTests
             expectedMessage: "This syntax requires an imported helper but module 'tslib' cannot be found.");
     }
 
+    [Fact]
+    public void MissingTslibTraversesParameterDefaultsYieldJsxAndInstantiationExpressions()
+    {
+        var cases = new (string File, string Source, int Line, int Column)[]
+        {
+            ("main.ts", "export {};\nfunction outer(callback = async () => 1) { return callback; }\n", 2, 27),
+            ("main.ts", "export {};\nconst outer = (callback = async () => 1) => callback;\n", 2, 27),
+            ("main.ts", "export {};\nfunction* generator() { yield async () => 1; }\n", 2, 31),
+            ("main.tsx", "declare global { namespace JSX { interface Element {} interface IntrinsicElements { div: {}; } } }\nexport const element = <div>{async () => 1}</div>;\n", 2, 30),
+            ("main.ts", "export {};\nconst callback = (async <T>(value: T) => value)<number>;\n", 2, 19),
+        };
+
+        foreach (var (file, source, line, column) in cases)
+        {
+            var jsx = file.EndsWith(".tsx", StringComparison.Ordinal);
+            var config = $$"""
+                {
+                  "compilerOptions": {
+                    "target": "es2015",
+                    "module": "es2015",
+                    {{(jsx ? "\"jsx\": \"preserve\"," : string.Empty)}}
+                    "importHelpers": true,
+                    "noEmit": true,
+                    "skipDefaultLibCheck": true
+                  },
+                  "files": ["{{file}}"]
+                }
+                """;
+            using var project = TemporaryProject.Create(config, (file, source));
+            var result = Compiler.CompileProject(ProjectLoader.Load(project.Directory), emit: false);
+            var diagnostic = Assert.Single(result.Diagnostics);
+            var parsedFile = Assert.Single(result.Files, candidate => candidate.Source.FilePath == diagnostic.FilePath);
+            var position = parsedFile.Source.GetLinePosition(diagnostic.Span.Start);
+
+            Assert.Equal((line, column, 2354), (position.Line + 1, position.Character + 1, diagnostic.Code));
+            Assert.Equal(
+                "This syntax requires an imported helper but module 'tslib' cannot be found.",
+                diagnostic.Message);
+        }
+    }
+
     private static void AssertDiagnostic(
         string projectDirectory,
         CompilationResult result,

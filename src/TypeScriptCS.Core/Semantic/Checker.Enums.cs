@@ -16,13 +16,23 @@ public sealed partial class Checker
         String,
     }
 
-    private readonly record struct CheckerEnumValue(CheckerEnumValueKind Kind, double Number, string Text)
+    private readonly record struct CheckerEnumValue(
+        CheckerEnumValueKind Kind,
+        double Number,
+        string Text,
+        bool ResolvedOtherFiles = false,
+        bool IsSyntacticallyString = false)
     {
         public static CheckerEnumValue Unknown => new(CheckerEnumValueKind.Unknown, 0, string.Empty);
 
-        public static CheckerEnumValue FromNumber(double value) => new(CheckerEnumValueKind.Number, value, string.Empty);
+        public static CheckerEnumValue FromNumber(double value, bool resolvedOtherFiles = false) =>
+            new(CheckerEnumValueKind.Number, value, string.Empty, resolvedOtherFiles);
 
-        public static CheckerEnumValue FromString(string value) => new(CheckerEnumValueKind.String, 0, value);
+        public static CheckerEnumValue FromString(
+            string value,
+            bool resolvedOtherFiles = false,
+            bool isSyntacticallyString = true) =>
+            new(CheckerEnumValueKind.String, 0, value, resolvedOtherFiles, isSyntacticallyString);
 
         public bool IsKnown => Kind != CheckerEnumValueKind.Unknown;
 
@@ -45,6 +55,8 @@ public sealed partial class Checker
 
     private readonly Dictionary<EnumDeclarationSyntax, EnumEvaluationGroup> _enumEvaluationGroups =
         new(SyntaxIdentityComparer<EnumDeclarationSyntax>.Instance);
+    private readonly HashSet<ValueSymbol> _evaluatingEnumConstantVariables =
+        new(ReferenceEqualityComparer.Instance);
     private readonly HashSet<EnumSymbol> _checkedMergedEnumSymbols = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<EnumDeclarationSyntax, EnumSymbol> _localEnumSymbols =
         new(SyntaxIdentityComparer<EnumDeclarationSyntax>.Instance);
@@ -170,6 +182,22 @@ public sealed partial class Checker
         return false;
     }
 
+    private static TsType GetEnumInitializerDiagnosticType(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        switch (type)
+        {
+            case LiteralType literal:
+                return literal.BaseType;
+            case UnionType union when union.Types.Any(static member => member is LiteralType):
+                return CreateCollapsedUnion(
+                    union.Types.Select(static member =>
+                        member is LiteralType literal ? literal.BaseType : member).ToArray());
+            default:
+                return WidenType(type);
+        }
+    }
+
     private static bool IsLocalEnumValueSymbol(ValueSymbol symbol) =>
         symbol.EnumDeclaration is not null ||
         symbol.EnumDeclarations.Count > 0 ||
@@ -209,16 +237,42 @@ public sealed partial class Checker
         var values = EnsureEnumDeclarationValues(group, declaration);
         var isConst = (declaration.Modifiers & SyntaxModifiers.Const) != 0;
         var isAmbient = (declaration.Modifiers & SyntaxModifiers.Declare) != 0;
+        var isolatedModules = Options?.EffectiveIsolatedModules == true;
+        var previousExplicitNeedsInitializer = false;
         foreach (var member in declaration.Members)
         {
+            var memberName = GetEnumMemberName(member.Name);
             if (member.Initializer is not { } initializer)
             {
+                if (!isAmbient && isolatedModules && previousExplicitNeedsInitializer)
+                {
+                    Report(member.Name.Span, 18056, DiagnosticMessages.Format(18056));
+                }
+
+                previousExplicitNeedsInitializer = false;
+                if (!isAmbient &&
+                    values.TryGetValue(memberName, out var uninitializedValue) &&
+                    !uninitializedValue.IsKnown)
+                {
+                    Report(member.Name.Span, 1061, DiagnosticMessages.Format(1061));
+                }
+
                 continue;
             }
 
-            var memberName = GetEnumMemberName(member.Name);
             if (values.TryGetValue(memberName, out var value) && value.IsKnown)
             {
+                ReportSimplifiableEnumShift(initializer, group);
+                if (isolatedModules && value.IsString && !value.IsSyntacticallyString)
+                {
+                    Report(
+                        initializer.Span,
+                        18055,
+                        DiagnosticMessages.Format(18055, declaration.Name.Value + "." + memberName));
+                }
+
+                previousExplicitNeedsInitializer =
+                    !value.IsNumber || value.ResolvedOtherFiles;
                 if (isConst && value.IsNumber)
                 {
                     if (double.IsNaN(value.Number))
@@ -234,30 +288,30 @@ public sealed partial class Checker
                 continue;
             }
 
-            if (isConst || isAmbient)
+            previousExplicitNeedsInitializer = true;
+
+            if (isConst)
             {
+                Report(initializer.Span, 2474, DiagnosticMessages.Format(2474));
+                _ = CheckEnumMemberInitializerExpression(group, symbol, initializer);
                 continue;
             }
 
-            TsType initializerType;
-            var previousEnumMemberInitializerContext = _inEnumMemberInitializerContext;
-            _localScopes.Push(CreateEnumMemberScope(group, symbol));
-            _inEnumMemberInitializerContext = true;
-            try
+            if (isAmbient)
             {
-                initializerType = CheckExpression(initializer);
+                Report(initializer.Span, 1066, DiagnosticMessages.Format(1066));
+                _ = CheckEnumMemberInitializerExpression(group, symbol, initializer);
+                continue;
             }
-            finally
-            {
-                _inEnumMemberInitializerContext = previousEnumMemberInitializerContext;
-                _localScopes.Pop();
-            }
+
+            var initializerType = CheckEnumMemberInitializerExpression(group, symbol, initializer);
 
             if (!TypeRelations.TryCheckAssignable(initializerType, PrimitiveType.Number, out var failure))
             {
+                var displayedInitializerType = GetEnumInitializerDiagnosticType(initializerType);
                 var message = DiagnosticMessages.Format(
                     18033,
-                    initializerType.DisplayName,
+                    displayedInitializerType.DisplayName,
                     PrimitiveType.Number.DisplayName);
                 if (failure.Chain.Count > 0)
                 {
@@ -266,6 +320,27 @@ public sealed partial class Checker
 
                 Report(initializer.Span, 18033, message);
             }
+        }
+    }
+
+    private TsType CheckEnumMemberInitializerExpression(
+        EnumEvaluationGroup group,
+        EnumSymbol? symbol,
+        ExpressionSyntax initializer)
+    {
+        var previousEnumMemberInitializerContext = _inEnumMemberInitializerContext;
+        _localScopes.Push(CreateEnumMemberScope(group, symbol));
+        _inEnumMemberInitializerContext = true;
+        try
+        {
+            var type = CheckExpression(initializer);
+            ReportSimplifiableEnumShift(initializer, group);
+            return type;
+        }
+        finally
+        {
+            _inEnumMemberInitializerContext = previousEnumMemberInitializerContext;
+            _localScopes.Pop();
         }
     }
 
@@ -390,12 +465,12 @@ public sealed partial class Checker
                 break;
             case LiteralExpressionSyntax literal when literal.Kind is SyntaxKind.StringLiteralExpression or
                                                           SyntaxKind.NoSubstitutionTemplateLiteral:
-                value = CheckerEnumValue.FromString(literal.CookedValue);
+                value = CheckerEnumValue.FromString(literal.CookedValue, isSyntacticallyString: true);
                 return true;
             case TemplateExpressionSyntax template:
                 if (TryEvaluateEnumTemplate(template, group, out var templateText))
                 {
-                    value = CheckerEnumValue.FromString(templateText);
+                    value = CheckerEnumValue.FromString(templateText, isSyntacticallyString: true);
                     return true;
                 }
 
@@ -413,9 +488,27 @@ public sealed partial class Checker
                     break;
                 }
 
+                if (TryLookupValueIncludingGlobals(identifier.Value, out var constantVariable) &&
+                    TryEvaluateEnumConstantVariable(
+                        constantVariable,
+                        identifier,
+                        group,
+                        out value))
+                {
+                    return true;
+                }
+
                 if (IsUnshadowedGlobalNumberConstant(identifier.Value))
                 {
                     value = CheckerEnumValue.FromNumber(identifier.Value == "NaN" ? double.NaN : double.PositiveInfinity);
+                    return true;
+                }
+
+                break;
+            case PropertyAccessExpressionSyntax or ElementAccessExpressionSyntax:
+                if (TryEvaluateTemplateEnumMember(expression, out value) ||
+                    TryEvaluateEnumNamespaceMember(expression, group, out value))
+                {
                     return true;
                 }
 
@@ -428,10 +521,10 @@ public sealed partial class Checker
                         value = operand;
                         return true;
                     case SyntaxKind.MinusToken:
-                        value = CheckerEnumValue.FromNumber(-operand.Number);
+                        value = CheckerEnumValue.FromNumber(-operand.Number, operand.ResolvedOtherFiles);
                         return true;
                     case SyntaxKind.TildeToken:
-                        value = CheckerEnumValue.FromNumber(~ToEnumInt32(operand.Number));
+                        value = CheckerEnumValue.FromNumber(~ToEnumInt32(operand.Number), operand.ResolvedOtherFiles);
                         return true;
                 }
 
@@ -443,20 +536,125 @@ public sealed partial class Checker
                 }
 
                 break;
-            case ConditionalExpressionSyntax conditional:
-                if (TryEvaluateEnumConstant(conditional.Condition, group, out var condition) && condition.IsKnown)
-                {
-                    var isTruthy = condition.IsString
-                        ? condition.Text.Length != 0
-                        : condition.Number != 0 && !double.IsNaN(condition.Number);
-                    return TryEvaluateEnumConstant(isTruthy ? conditional.WhenTrue : conditional.WhenFalse, group, out value);
-                }
-
-                break;
         }
 
         value = CheckerEnumValue.Unknown;
         return false;
+    }
+
+    private bool TryEvaluateEnumConstantVariable(
+        ValueSymbol symbol,
+        ExpressionSyntax reference,
+        EnumEvaluationGroup group,
+        out CheckerEnumValue value)
+    {
+        value = CheckerEnumValue.Unknown;
+        if (symbol is ImportedValueSymbol imported)
+        {
+            if (imported.Target is null)
+            {
+                return false;
+            }
+
+            var resolution = imported.Target.ResolveExportCore(
+                imported.ExportName,
+                new HashSet<ExportLookupKey>());
+            if (resolution.Status != ExportLookupStatus.Found ||
+                resolution.Binding?.ValueSymbol is not { } targetSymbol)
+            {
+                return false;
+            }
+
+            return TryEvaluateEnumConstantVariable(targetSymbol, reference, group, out value);
+        }
+
+        if (!symbol.IsConst ||
+            symbol.VariableDeclaration is not
+            {
+                Type: null,
+                Initializer: { } constantInitializer,
+            } constantDeclaration ||
+            (ReferenceEquals(constantDeclaration.Source, reference.Source) &&
+             constantDeclaration.Span.Start >= reference.Span.Start) ||
+            !_evaluatingEnumConstantVariables.Add(symbol))
+        {
+            return false;
+        }
+
+        try
+        {
+            if (!TryEvaluateEnumConstant(constantInitializer, group, out value))
+            {
+                return false;
+            }
+
+            var crossesFiles = !string.Equals(
+                constantDeclaration.Source.FilePath,
+                reference.Source.FilePath,
+                OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+            if (crossesFiles)
+            {
+                value = value with
+                {
+                    ResolvedOtherFiles = true,
+                    IsSyntacticallyString = false,
+                };
+            }
+
+            return true;
+        }
+        finally
+        {
+            _evaluatingEnumConstantVariables.Remove(symbol);
+        }
+    }
+
+    private bool TryEvaluateEnumNamespaceMember(
+        ExpressionSyntax expression,
+        EnumEvaluationGroup group,
+        out CheckerEnumValue value)
+    {
+        value = CheckerEnumValue.Unknown;
+        string memberName;
+        ExpressionSyntax receiver;
+        switch (expression)
+        {
+            case PropertyAccessExpressionSyntax property:
+                memberName = property.Name.Value;
+                receiver = UnwrapParentheses(property.Expression);
+                break;
+            case ElementAccessExpressionSyntax element when
+                UnwrapParentheses(element.ArgumentExpression) is LiteralExpressionSyntax
+                {
+                    Kind: SyntaxKind.StringLiteralExpression or SyntaxKind.NoSubstitutionTemplateLiteral,
+                } argument:
+                memberName = argument.CookedValue;
+                receiver = UnwrapParentheses(element.Expression);
+                break;
+            default:
+                return false;
+        }
+
+        if (receiver is not IdentifierExpressionSyntax identifier ||
+            !TryLookupValueIncludingGlobals(identifier.Value, out var namespaceSymbol) ||
+            TypeRelations.Materialize(namespaceSymbol.Type) is not ModuleNamespaceType
+            {
+                Target: { } targetBinder,
+            })
+        {
+            return false;
+        }
+
+        var resolution = targetBinder.ResolveExportCore(
+            memberName,
+            new HashSet<ExportLookupKey>());
+        if (resolution.Status != ExportLookupStatus.Found ||
+            resolution.Binding?.ValueSymbol is not { } targetSymbol)
+        {
+            return false;
+        }
+
+        return TryEvaluateEnumConstantVariable(targetSymbol, expression, group, out value);
     }
 
     private bool TryEvaluateEnumBinary(
@@ -477,7 +675,10 @@ public sealed partial class Checker
         {
             var leftText = left.IsString ? left.Text : FormatEnumNumber(left.Number);
             var rightText = right.IsString ? right.Text : FormatEnumNumber(right.Number);
-            value = CheckerEnumValue.FromString(leftText + rightText);
+            value = CheckerEnumValue.FromString(
+                leftText + rightText,
+                left.ResolvedOtherFiles || right.ResolvedOtherFiles,
+                isSyntacticallyString: false);
             return true;
         }
 
@@ -502,7 +703,7 @@ public sealed partial class Checker
                 result = leftNumber * rightNumber;
                 break;
             case SyntaxKind.AsteriskAsteriskToken:
-                result = Math.Pow(leftNumber, rightNumber);
+                result = TemplateLiteralFormatting.Exponentiate(leftNumber, rightNumber);
                 break;
             case SyntaxKind.SlashToken:
                 result = leftNumber / rightNumber;
@@ -533,7 +734,7 @@ public sealed partial class Checker
                 return false;
         }
 
-        value = CheckerEnumValue.FromNumber(result);
+        value = CheckerEnumValue.FromNumber(result, left.ResolvedOtherFiles || right.ResolvedOtherFiles);
         return true;
     }
 
@@ -575,55 +776,20 @@ public sealed partial class Checker
         return _linkContext is null || !TryLookupProgramGlobalValue(name, out _);
     }
 
-    private static string GetEnumMemberName(NameSyntax name) =>
-        name is LiteralNameSyntax && name.Kind == SyntaxKind.StringLiteral ? Unquote(name.Value) : name.Value;
+    private static string GetEnumMemberName(NameSyntax name)
+    {
+        if (name is LiteralNameSyntax && name.Kind == SyntaxKind.StringLiteral)
+        {
+            var decoded = JsStringLiteralDecoder.DecodeQuoted(name.Source.Slice(name.Span));
+            return decoded.IsValid ? decoded.Value : Unquote(name.Value);
+        }
+
+        return name.Value;
+    }
 
     private static bool TryParseEnumNumber(string raw, out double value)
     {
-        var text = raw.Replace("_", string.Empty, StringComparison.Ordinal);
-        if (text.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
-        {
-            if (ulong.TryParse(text[2..], NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out var hex))
-            {
-                value = hex;
-                return true;
-            }
-        }
-        else if (text.StartsWith("0b", StringComparison.OrdinalIgnoreCase))
-        {
-            try
-            {
-                value = Convert.ToUInt64(text[2..], 2);
-                return true;
-            }
-            catch (FormatException)
-            {
-            }
-            catch (OverflowException)
-            {
-            }
-        }
-        else if (text.StartsWith("0o", StringComparison.OrdinalIgnoreCase))
-        {
-            try
-            {
-                value = Convert.ToUInt64(text[2..], 8);
-                return true;
-            }
-            catch (FormatException)
-            {
-            }
-            catch (OverflowException)
-            {
-            }
-        }
-        else if (double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out value))
-        {
-            return true;
-        }
-
-        value = 0;
-        return false;
+        return TemplateLiteralFormatting.TryParseNumberLiteral(raw, out value);
     }
 
     private static string DecodeEnumTemplateSegment(string raw)
@@ -638,34 +804,40 @@ public sealed partial class Checker
         return decoded.IsValid ? decoded.Value : raw.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
     }
 
-    private static string FormatEnumNumber(double value)
+    private static string FormatEnumNumber(double value) =>
+        TemplateLiteralFormatting.FormatJsNumber(value);
+
+    private void ReportSimplifiableEnumShift(ExpressionSyntax initializer, EnumEvaluationGroup group)
     {
-        if (double.IsNaN(value))
+        var shift = UnwrapParentheses(initializer);
+        if (shift is not BinaryExpressionSyntax binary ||
+            binary.OperatorToken is not (
+                SyntaxKind.LessThanLessThanToken or
+                SyntaxKind.GreaterThanGreaterThanToken or
+                SyntaxKind.GreaterThanGreaterThanGreaterThanToken) ||
+            !TryEvaluateEnumConstant(binary.Right, group, out var right) ||
+            !right.IsNumber ||
+            !(Math.Abs(right.Number) >= 32))
         {
-            return "NaN";
+            return;
         }
 
-        if (double.IsPositiveInfinity(value))
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // checkBinaryLikeExpression elevates TS6807 when an integer shift appears
+        // directly as an enum member initializer and the evaluated right operand has
+        // magnitude at least 32.
+        var effectiveCount = right.Number % 32;
+        var operatorText = binary.OperatorToken switch
         {
-            return "Infinity";
-        }
-
-        if (double.IsNegativeInfinity(value))
-        {
-            return "-Infinity";
-        }
-
-        if (value == 0)
-        {
-            return "0";
-        }
-
-        if (Math.Truncate(value) == value && value >= long.MinValue && value <= long.MaxValue)
-        {
-            return ((long)value).ToString(CultureInfo.InvariantCulture);
-        }
-
-        return value.ToString("R", CultureInfo.InvariantCulture);
+            SyntaxKind.LessThanLessThanToken => "<<",
+            SyntaxKind.GreaterThanGreaterThanToken => ">>",
+            _ => ">>>",
+        };
+        var leftText = binary.Left.Source.ToString(binary.Left.Span);
+        Report(
+            binary.Span,
+            6807,
+            DiagnosticMessages.Format(6807, leftText, operatorText, FormatEnumNumber(effectiveCount)));
     }
 
     private static int ToEnumInt32(double value)

@@ -81,9 +81,11 @@ public sealed class SonnerRegressionWaveTests
             void getToastId;
             """;
 
-        var diagnostic = Assert.Single(TestCompiler.CompileDiagnostics(source));
-        Assert.Equal(18048, diagnostic.Code);
-        Assert.Contains("'data.id.length' is possibly 'undefined'.", diagnostic.Message, StringComparison.Ordinal);
+        var diagnostics = TestCompiler.CompileDiagnostics(source);
+        Assert.Equal(2, diagnostics.Count);
+        Assert.All(diagnostics, static diagnostic => Assert.Equal(18048, diagnostic.Code));
+        Assert.Contains("'data.id.length' is possibly 'undefined'.", diagnostics[0].Message, StringComparison.Ordinal);
+        Assert.Equal("'data' is possibly 'undefined'.", diagnostics[1].Message);
     }
 
     [Fact]

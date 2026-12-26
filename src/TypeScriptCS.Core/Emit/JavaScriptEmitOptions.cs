@@ -44,6 +44,14 @@ public sealed record JavaScriptEmitOptions(string ModuleKind = "esnext", string 
 
     public bool PreserveConstEnums { get; init; }
 
+    public bool InlineConstEnums { get; init; } = true;
+
+    public bool InlineSourceMap { get; init; }
+
+    public bool RemoveComments { get; init; }
+
+    public string NewLine { get; init; } = "\n";
+
     public bool NoEmitHelpers { get; init; }
 
     public bool ImportHelpers { get; init; }

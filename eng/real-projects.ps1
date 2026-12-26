@@ -5,13 +5,13 @@ param(
     [ValidateSet('20261223', '20261224', '20261224-r2', '20261224-r3', '20261224-r4', '20261225-r5', '20261225-r6')]
     [string]$Batch = '20261223',
     [string]$ProjectRoot = 'C:\Users\sdfly\scratch\tsc-cs-real-projects',
-    [string]$Oracle = 'C:\Users\sdfly\scratch\tsc-cs-tools-scripttest\tsgo.exe',
-    [string]$Candidate = (Join-Path $PSScriptRoot '..\artifacts\publish\win-x64-aot\tscs.exe'),
+    [string]$Oracle = (Join-Path $PSScriptRoot '..\artifacts\tools\tsgo.exe'),
+    [string]$Candidate = (Join-Path $PSScriptRoot '..\src\TypeScriptCS.Cli\bin\Release\net11.0\tscs.exe'),
     [ValidateSet('check', 'emit')]
     [string]$Variant = 'check',
     [string[]]$Filter = @(),
     [string]$OutputDirectory = (Join-Path $PSScriptRoot '..\artifacts\real-projects\latest'),
-    [string]$Upstream = (Join-Path $PSScriptRoot '..\..\..\..\scratch\tsc-cs-upstream\typescript-go'),
+    [string]$Upstream = (Join-Path $PSScriptRoot '..\.reference\typescript-go'),
     [switch]$Force,
     [switch]$FailOnDifference,
     [int]$TimeoutSeconds = 90
@@ -27,9 +27,59 @@ $frozenRoot = Join-Path $repoRoot "benchmarks\real-projects\$Batch"
 $manifestPath = Join-Path $frozenRoot 'manifest.json'
 $projectArtifactsRoot = Join-Path $repoRoot 'artifacts\real-projects'
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+$expectedCandidateVersion = 'Version 0.3.1'
 
 function Get-FileSha256([string]$Path) {
     return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToUpperInvariant()
+}
+
+function Get-ToolIdentity([string]$Path) {
+    $fullPath = [IO.Path]::GetFullPath($Path)
+    $directory = Split-Path -Parent $fullPath
+    $fileName = Split-Path -Leaf $fullPath
+    $isManagedTscs = $fileName -ieq 'tscs.exe' -or $fileName -ieq 'tscs.dll'
+    $candidateNames = if ($isManagedTscs) {
+        @('tscs.exe', 'tscs.dll', 'TypeScriptCS.Core.dll', 'tscs.deps.json', 'tscs.runtimeconfig.json')
+    }
+    else {
+        @($fileName)
+    }
+
+    $entries = @()
+    foreach ($name in ($candidateNames | Sort-Object -Unique)) {
+        $entryPath = Join-Path $directory $name
+        if (-not (Test-Path -LiteralPath $entryPath -PathType Leaf)) { continue }
+        $entryInfo = Get-Item -LiteralPath $entryPath
+        $entries += [ordered]@{
+            name = $name
+            sizeBytes = [long]$entryInfo.Length
+            sha256 = Get-FileSha256 $entryPath
+        }
+    }
+
+    $orderedNames = [string[]]@($entries | ForEach-Object { $_.name })
+    [Array]::Sort($orderedNames, [StringComparer]::Ordinal)
+    $orderedEntries = @()
+    $builder = New-Object System.Text.StringBuilder
+    foreach ($name in $orderedNames) {
+        $entry = $entries | Where-Object { $_.name -ceq $name } | Select-Object -First 1
+        $orderedEntries += $entry
+        [void]$builder.Append($entry.name)
+        [void]$builder.Append([char]0)
+        [void]$builder.Append(([long]$entry.sizeBytes).ToString([Globalization.CultureInfo]::InvariantCulture))
+        [void]$builder.Append([char]0)
+        [void]$builder.Append($entry.sha256)
+        [void]$builder.Append("`n")
+    }
+
+    $info = Get-Item -LiteralPath $fullPath
+    return [ordered]@{
+        path = $fullPath
+        bytes = [long]$info.Length
+        sha256 = Get-FileSha256 $fullPath
+        payloadDigest = Get-StringSha256 $builder.ToString()
+        payload = $orderedEntries
+    }
 }
 
 function Get-StringSha256([string]$Text) {
@@ -827,6 +877,18 @@ function Read-FrozenManifest {
 }
 
 function Assert-FrozenManifestIntegrity($Manifest) {
+    $lockPath = Join-Path $repoRoot 'upstream.lock.json'
+    if (-not (Test-Path -LiteralPath $lockPath -PathType Leaf)) {
+        throw "Upstream lock not found: $lockPath"
+    }
+    $lock = Get-Content -LiteralPath $lockPath -Raw | ConvertFrom-Json -Depth 12
+    if ([string]$Manifest.toolchain.typescriptGoCommit -ne [string]$lock.upstream.commit) {
+        throw "Frozen manifest typescript-go commit does not match upstream.lock.json."
+    }
+    if ([string]$Manifest.toolchain.typescriptSubmoduleCommit -ne [string]$lock.upstream.submodule.commit) {
+        throw "Frozen manifest TypeScript submodule commit does not match upstream.lock.json."
+    }
+
     foreach ($project in $Manifest.projects) {
         $checkout = Join-Path $ProjectRoot $project.checkoutDirectory
         if (-not (Test-Path -LiteralPath (Join-Path $checkout '.git'))) {
@@ -895,6 +957,68 @@ function Assert-FrozenManifestIntegrity($Manifest) {
         }
 
         Write-Output "[VERIFIED] $($project.id) commit=$($project.commit) files=$($project.fileCount) bytes=$($project.totalBytes)"
+    }
+}
+
+function Assert-ToolProvenance {
+    $lockPath = Join-Path $repoRoot 'upstream.lock.json'
+    if (-not (Test-Path -LiteralPath $lockPath -PathType Leaf)) {
+        throw "Upstream lock not found: $lockPath"
+    }
+    $lock = Get-Content -LiteralPath $lockPath -Raw | ConvertFrom-Json -Depth 12
+
+    if (-not (Test-Path -LiteralPath $Oracle -PathType Leaf)) {
+        throw "Pinned oracle not found: $Oracle"
+    }
+    $oracleIdentity = Get-ToolIdentity $Oracle
+    $expectedOracleSha256 = ([string]$lock.oracle.observedSha256).ToUpperInvariant()
+    if ($oracleIdentity.sha256 -ne $expectedOracleSha256) {
+        throw "Oracle SHA-256 $($oracleIdentity.sha256) does not match upstream.lock.json $expectedOracleSha256."
+    }
+    if ($lock.oracle.observedSizeBytes -and [long]$oracleIdentity.bytes -ne [long]$lock.oracle.observedSizeBytes) {
+        throw "Oracle size $($oracleIdentity.bytes) does not match upstream.lock.json $($lock.oracle.observedSizeBytes)."
+    }
+    $expectedOracleVersion = "Version $($lock.upstream.reportedVersion)"
+    $oracleVersion = ((& $Oracle --version) | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $oracleVersion -ne $expectedOracleVersion) {
+        throw "Unexpected oracle version '$oracleVersion'; expected '$expectedOracleVersion'."
+    }
+
+    if (-not (Test-Path -LiteralPath (Join-Path $Upstream '.git'))) {
+        throw "Pinned upstream checkout not found: $Upstream"
+    }
+    $upstreamHead = ((& git -C $Upstream rev-parse HEAD) | Select-Object -First 1).Trim()
+    if ($LASTEXITCODE -ne 0 -or $upstreamHead -ne [string]$lock.upstream.commit) {
+        throw "Upstream checkout $upstreamHead does not match upstream.lock.json $($lock.upstream.commit)."
+    }
+    $submoduleRelative = if ($lock.upstream.submodule.path) { [string]$lock.upstream.submodule.path } else { '_submodules/TypeScript' }
+    $submoduleRoot = Join-Path $Upstream $submoduleRelative
+    if (-not (Test-Path -LiteralPath (Join-Path $submoduleRoot '.git'))) {
+        throw "Pinned TypeScript submodule checkout not found: $submoduleRoot"
+    }
+    $submoduleHead = ((& git -C $submoduleRoot rev-parse HEAD) | Select-Object -First 1).Trim()
+    if ($LASTEXITCODE -ne 0 -or $submoduleHead -ne [string]$lock.upstream.submodule.commit) {
+        throw "TypeScript submodule $submoduleHead does not match upstream.lock.json $($lock.upstream.submodule.commit)."
+    }
+
+    if (-not (Test-Path -LiteralPath $Candidate -PathType Leaf)) {
+        throw "Candidate not found: $Candidate"
+    }
+    $candidateVersion = ((& $Candidate --version) | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $candidateVersion -ne $expectedCandidateVersion) {
+        throw "Unexpected candidate version '$candidateVersion'; expected '$expectedCandidateVersion'."
+    }
+    $candidateIdentity = Get-ToolIdentity $Candidate
+    $candidateLeaf = Split-Path -Leaf $Candidate
+    if ($candidateLeaf -ieq 'tscs.exe' -and (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $Candidate) 'tscs.dll'))) {
+        if (-not ($candidateIdentity.payload | Where-Object { $_.name -ieq 'TypeScriptCS.Core.dll' })) {
+            throw 'Framework-dependent candidate payload is missing TypeScriptCS.Core.dll.'
+        }
+    }
+
+    return [ordered]@{
+        oracle = $oracleIdentity
+        candidate = $candidateIdentity
     }
 }
 
@@ -1007,13 +1131,13 @@ function Parse-Diagnostics([string]$Text) {
 }
 
 function Compare-DiagnosticSets($OracleDiagnostics, $CandidateDiagnostics) {
-    $oracleCounts = @{}
+    $oracleCounts = [System.Collections.Generic.Dictionary[string, int]]::new([System.StringComparer]::Ordinal)
     foreach ($line in $OracleDiagnostics.canonical) {
         if (-not $oracleCounts.ContainsKey($line)) { $oracleCounts[$line] = 0 }
         $oracleCounts[$line]++
     }
 
-    $candidateCounts = @{}
+    $candidateCounts = [System.Collections.Generic.Dictionary[string, int]]::new([System.StringComparer]::Ordinal)
     foreach ($line in $CandidateDiagnostics.canonical) {
         if (-not $candidateCounts.ContainsKey($line)) { $candidateCounts[$line] = 0 }
         $candidateCounts[$line]++
@@ -1031,13 +1155,41 @@ function Compare-DiagnosticSets($OracleDiagnostics, $CandidateDiagnostics) {
         }
     }
 
+    $oracleGlobalCounts = [System.Collections.Generic.Dictionary[string, int]]::new([System.StringComparer]::Ordinal)
+    foreach ($line in $OracleDiagnostics.globalLines) {
+        if (-not $oracleGlobalCounts.ContainsKey($line)) { $oracleGlobalCounts[$line] = 0 }
+        $oracleGlobalCounts[$line]++
+    }
+
+    $candidateGlobalCounts = [System.Collections.Generic.Dictionary[string, int]]::new([System.StringComparer]::Ordinal)
+    foreach ($line in $CandidateDiagnostics.globalLines) {
+        if (-not $candidateGlobalCounts.ContainsKey($line)) { $candidateGlobalCounts[$line] = 0 }
+        $candidateGlobalCounts[$line]++
+    }
+
+    $missingGlobal = New-Object System.Collections.Generic.List[string]
+    $extraGlobal = New-Object System.Collections.Generic.List[string]
+    $allGlobalKeys = @($oracleGlobalCounts.Keys + $candidateGlobalCounts.Keys | Sort-Object -Unique -CaseSensitive)
+    foreach ($key in $allGlobalKeys) {
+        $o = if ($oracleGlobalCounts.ContainsKey($key)) { [int]$oracleGlobalCounts[$key] } else { 0 }
+        $c = if ($candidateGlobalCounts.ContainsKey($key)) { [int]$candidateGlobalCounts[$key] } else { 0 }
+        for ($i = 0; $i -lt [Math]::Max($o, $c); $i++) {
+            if ($i -ge $c) { $missingGlobal.Add($key) }
+            elseif ($i -ge $o) { $extraGlobal.Add($key) }
+        }
+    }
+
     return [ordered]@{
         match = ($missing.Count -eq 0 -and $extra.Count -eq 0 -and
-                 (@($OracleDiagnostics.globalLines).Count -eq @($CandidateDiagnostics.globalLines).Count))
+                 $missingGlobal.Count -eq 0 -and $extraGlobal.Count -eq 0)
         missingCount = $missing.Count
         extraCount = $extra.Count
         missing = @($missing | Select-Object -First 25)
         extra = @($extra | Select-Object -First 25)
+        missingGlobalCount = $missingGlobal.Count
+        extraGlobalCount = $extraGlobal.Count
+        missingGlobal = @($missingGlobal | Select-Object -First 25)
+        extraGlobal = @($extraGlobal | Select-Object -First 25)
     }
 }
 
@@ -1131,9 +1283,9 @@ function Copy-EmittedTree([string]$WorkDirectory, [string]$Destination) {
 }
 
 function Compare-Artifacts([object[]]$OracleArtifacts, [object[]]$CandidateArtifacts) {
-    $oracleMap = @{}
+    $oracleMap = [System.Collections.Generic.Dictionary[string,string]]::new([System.StringComparer]::Ordinal)
     foreach ($a in $OracleArtifacts) { $oracleMap[$a.path] = $a.sha256 }
-    $candidateMap = @{}
+    $candidateMap = [System.Collections.Generic.Dictionary[string,string]]::new([System.StringComparer]::Ordinal)
     foreach ($a in $CandidateArtifacts) { $candidateMap[$a.path] = $a.sha256 }
     $missing = New-Object System.Collections.Generic.List[string]
     $extra = New-Object System.Collections.Generic.List[string]
@@ -1157,11 +1309,28 @@ function Compare-Artifacts([object[]]$OracleArtifacts, [object[]]$CandidateArtif
 }
 
 function Run-FrozenProjects {
-    Assert-FrozenManifestIntegrity (Read-FrozenManifest)
-    if (-not (Test-Path -LiteralPath $Oracle -PathType Leaf)) { throw "Oracle not found: $Oracle" }
-    if (-not (Test-Path -LiteralPath $Candidate -PathType Leaf)) { throw "Candidate not found: $Candidate" }
-
     $manifest = Read-FrozenManifest
+    Assert-FrozenManifestIntegrity $manifest
+    $defaultCandidate = [IO.Path]::GetFullPath((Join-Path $repoRoot 'src\TypeScriptCS.Cli\bin\Release\net11.0\tscs.exe'))
+    $candidateFull = [IO.Path]::GetFullPath($Candidate)
+    $candidateIsDefault = $candidateFull -eq $defaultCandidate
+    $candidateIsManaged = Test-Path -LiteralPath (Join-Path (Split-Path -Parent $candidateFull) 'tscs.dll') -PathType Leaf
+    if ($candidateIsDefault -or $candidateIsManaged) {
+        dotnet build (Join-Path $repoRoot 'src\TypeScriptCS.Cli\TypeScriptCS.Cli.csproj') -c Release --nologo
+        if ($LASTEXITCODE -ne 0) { throw 'Release CLI candidate build failed.' }
+    }
+    elseif (-not (Test-Path -LiteralPath $candidateFull -PathType Leaf)) {
+        throw "Candidate not found: $Candidate"
+    }
+    $toolIdentity = Assert-ToolProvenance
+    if (-not $candidateIsDefault -and $candidateIsManaged) {
+        $freshIdentity = Get-ToolIdentity $defaultCandidate
+        $candidateCore = $toolIdentity.candidate.payload | Where-Object { $_.name -ieq 'TypeScriptCS.Core.dll' } | Select-Object -First 1
+        $freshCore = $freshIdentity.payload | Where-Object { $_.name -ieq 'TypeScriptCS.Core.dll' } | Select-Object -First 1
+        if ($null -eq $candidateCore -or $null -eq $freshCore -or $candidateCore.sha256 -ne $freshCore.sha256) {
+            throw 'Explicit framework-dependent candidate payload does not match a fresh Release build of the current source.'
+        }
+    }
     $outputRoot = [IO.Path]::GetFullPath($OutputDirectory)
     if (-not $outputRoot.StartsWith($repoRoot, [StringComparison]::OrdinalIgnoreCase)) {
         throw "Output directory must stay inside the repository for this harness: $outputRoot"
@@ -1203,6 +1372,8 @@ function Run-FrozenProjects {
         $oracleDiagnostics = Parse-Diagnostics $oracleRun.stdout
         $candidateDiagnostics = Parse-Diagnostics $candidateRun.stdout
         $diagnosticComparison = Compare-DiagnosticSets $oracleDiagnostics $candidateDiagnostics
+        $stderrMatch = (($oracleRun.stderr.Replace("`r`n", "`n").TrimEnd()) -ceq
+                        ($candidateRun.stderr.Replace("`r`n", "`n").TrimEnd()))
         $artifactComparison = if ($Variant -eq 'emit') {
             Compare-Artifacts $oracleRun.artifacts $candidateRun.artifacts
         } else {
@@ -1211,7 +1382,7 @@ function Run-FrozenProjects {
 
         $pass = (-not $oracleRun.timedOut) -and (-not $candidateRun.timedOut) -and
                 ($oracleRun.exitCode -eq $candidateRun.exitCode) -and
-                $diagnosticComparison.match -and $artifactComparison.match
+                $diagnosticComparison.match -and $stderrMatch -and $artifactComparison.match
         $result = [ordered]@{
             id = $project.id
             variant = $Variant
@@ -1249,6 +1420,7 @@ function Run-FrozenProjects {
             }
             comparison = [ordered]@{
                 exitCodeMatch = ($oracleRun.exitCode -eq $candidateRun.exitCode)
+                stderrMatch = $stderrMatch
                 oracleTimedOut = $oracleRun.timedOut
                 candidateTimedOut = $candidateRun.timedOut
                 diagnostics = $diagnosticComparison
@@ -1271,20 +1443,11 @@ function Run-FrozenProjects {
             $artifactComparison.oracleFileCount, $artifactComparison.candidateFileCount)
     }
 
-    $candidateInfo = Get-Item -LiteralPath $Candidate
     $summary = [ordered]@{
         schemaVersion = 1
         generatedAtUtc = [DateTimeOffset]::UtcNow.ToString('O')
-        candidate = [ordered]@{
-            path = [IO.Path]::GetFullPath($Candidate)
-            bytes = $candidateInfo.Length
-            sha256 = Get-FileSha256 $Candidate
-        }
-        oracle = [ordered]@{
-            path = [IO.Path]::GetFullPath($Oracle)
-            bytes = (Get-Item -LiteralPath $Oracle).Length
-            sha256 = Get-FileSha256 $Oracle
-        }
+        candidate = $toolIdentity.candidate
+        oracle = $toolIdentity.oracle
         variant = $Variant
         projects = $results.ToArray()
     }

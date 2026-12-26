@@ -170,6 +170,15 @@ internal sealed class ToolInfo
     public required long SizeBytes { get; init; }
     public required string Sha256 { get; init; }
     public string? Version { get; init; }
+    public string? PayloadDigest { get; init; }
+    public List<ToolPayloadEntry> Payload { get; init; } = [];
+}
+
+internal sealed class ToolPayloadEntry
+{
+    public required string Name { get; init; }
+    public required long SizeBytes { get; init; }
+    public required string Sha256 { get; init; }
 }
 
 internal sealed class ScopeInfo

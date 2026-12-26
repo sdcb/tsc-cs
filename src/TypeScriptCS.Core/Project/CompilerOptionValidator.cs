@@ -49,6 +49,72 @@ public static class CompilerOptionValidator
             }
         }
 
+        if (!options.NoEmit &&
+            options.Composite != true &&
+            string.IsNullOrEmpty(options.RootDir) &&
+            !string.IsNullOrEmpty(project.ConfigPath) &&
+            (!string.IsNullOrEmpty(options.OutDir) ||
+             options.HasCompositeOrDeclaration && !string.IsNullOrEmpty(options.DeclarationDir)))
+        {
+            var emittedDirectories = project.SourceFiles
+                .Where(static file =>
+                    !file.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase) &&
+                    !file.EndsWith(".d.mts", StringComparison.OrdinalIgnoreCase) &&
+                    !file.EndsWith(".d.cts", StringComparison.OrdinalIgnoreCase) &&
+                    !file.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+                .Select(Path.GetDirectoryName)
+                .Where(static directory => !string.IsNullOrEmpty(directory))
+                .Select(static directory => Path.GetFullPath(directory!))
+                .ToArray();
+            if (emittedDirectories.Length > 0)
+            {
+                var commonDirectory = GetCommonDirectory(emittedDirectories);
+                var configDirectory = Path.GetFullPath(project.Directory);
+                var comparison = OperatingSystem.IsWindows()
+                    ? StringComparison.OrdinalIgnoreCase
+                    : StringComparison.Ordinal;
+                var normalizedCommon = commonDirectory.TrimEnd(
+                    Path.DirectorySeparatorChar,
+                    Path.AltDirectorySeparatorChar);
+                var normalizedConfig = configDirectory.TrimEnd(
+                    Path.DirectorySeparatorChar,
+                    Path.AltDirectorySeparatorChar);
+                if (!string.Equals(normalizedCommon, normalizedConfig, comparison))
+                {
+                    var primaryOption = !string.IsNullOrEmpty(options.OutDir)
+                        ? "outDir"
+                        : "declarationDir";
+                    var relativeDirectory = Path.GetRelativePath(configDirectory, commonDirectory)
+                        .Replace('\\', '/');
+                    if (!relativeDirectory.StartsWith(".", StringComparison.Ordinal))
+                    {
+                        relativeDirectory = "./" + relativeDirectory;
+                    }
+
+                    var configName = Path.GetFileName(project.ConfigPath);
+                    if (GetLocator().HasOptionLocation(primaryOption))
+                    {
+                        ReportOption(5011, primaryOption, configName, relativeDirectory);
+                        diagnostics[^1] = diagnostics[^1] with
+                        {
+                            Message = diagnostics[^1].Message +
+                                "\n  " + DiagnosticMessages.Format(5111),
+                        };
+                    }
+                    else
+                    {
+                        diagnostics.Add(new Diagnostic(
+                            string.Empty,
+                            default,
+                            DiagnosticSeverity.Error,
+                            5011,
+                            DiagnosticMessages.Format(5011, configName, relativeDirectory) +
+                            "\n  " + DiagnosticMessages.Format(5111)));
+                    }
+                }
+            }
+        }
+
         var target = options.Target;
         if (options.HasExplicitTarget && target is "es3" or "es5")
         {
@@ -91,6 +157,15 @@ public static class CompilerOptionValidator
         if (options.ExactOptionalPropertyTypes == true && !options.EffectiveStrictNullChecks)
         {
             ReportOption(5052, "exactOptionalPropertyTypes", "exactOptionalPropertyTypes", "strictNullChecks");
+        }
+
+        if (options.StrictPropertyInitialization == true && !options.EffectiveStrictNullChecks)
+        {
+            ReportOption(
+                5052,
+                "strictPropertyInitialization",
+                "strictPropertyInitialization",
+                "strictNullChecks");
         }
 
         if (options.EmitDecoratorMetadata == true && !options.EffectiveExperimentalDecorators)
@@ -252,6 +327,30 @@ public static class CompilerOptionValidator
     private static bool IsIdentifierPart(char character) =>
         IsIdentifierStart(character) || char.IsDigit(character);
 
+    private static string GetCommonDirectory(IReadOnlyList<string> directories)
+    {
+        var parts = directories
+            .Select(static directory => directory.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar))
+            .ToArray();
+        var common = new List<string>();
+        var minimumLength = parts.Min(static part => part.Length);
+        for (var i = 0; i < minimumLength; i++)
+        {
+            var candidate = parts[0][i];
+            if (parts.All(part => string.Equals(part[i], candidate, StringComparison.OrdinalIgnoreCase)))
+            {
+                common.Add(candidate);
+            }
+            else
+            {
+                break;
+            }
+        }
+
+        var result = string.Join(Path.DirectorySeparatorChar, common);
+        return result.Length == 0 ? Path.DirectorySeparatorChar.ToString() : result;
+    }
+
     private sealed class OptionSpanLocator
     {
         private readonly byte[]? _bytes;
@@ -260,7 +359,7 @@ public static class CompilerOptionValidator
         {
             FilePath = !string.IsNullOrEmpty(project.ConfigPath)
                 ? project.ConfigPath
-                : project.SourceFiles.FirstOrDefault() ?? string.Empty;
+                : string.Empty;
             if (!string.IsNullOrEmpty(project.ConfigPath) && File.Exists(project.ConfigPath))
             {
                 try
@@ -275,6 +374,10 @@ public static class CompilerOptionValidator
         }
 
         public string FilePath { get; }
+
+        public bool HasOptionLocation(string optionName) =>
+            _bytes is not null &&
+            (FindProperty(_bytes, optionName) >= 0 || FindProperty(_bytes, "compilerOptions") >= 0);
 
         public TextSpan GetKeySpan(string optionName)
         {

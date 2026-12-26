@@ -1,4 +1,6 @@
 using System.Text.Json;
+using TypeScriptCS.Diagnostics;
+using TypeScriptCS.Text;
 
 namespace TypeScriptCS.Project;
 
@@ -12,8 +14,14 @@ public static partial class ProjectLoader
         public required CompilerOptions Options { get; init; }
         public required IReadOnlyList<ConfigOptionLayer> OptionLayers { get; init; }
         public IReadOnlyList<string>? Files { get; init; }
+        public bool HasFiles { get; init; }
         public IReadOnlyList<string>? Include { get; init; }
         public IReadOnlyList<string>? Exclude { get; init; }
+        public IReadOnlyList<string>? DiscoveryInclude { get; init; }
+        public IReadOnlyList<string>? DiscoveryExclude { get; init; }
+        public bool HasReferences { get; init; }
+        public bool ConfigParseFailed { get; init; }
+        public IReadOnlyList<Diagnostic> Diagnostics { get; init; } = [];
     }
 
     private static EffectiveConfig LoadEffectiveConfig(
@@ -25,18 +33,68 @@ public static partial class ProjectLoader
         var canonical = Path.GetFullPath(fullPath);
         if (resolutionStack.Contains(canonical, StringComparer.OrdinalIgnoreCase))
         {
-            var chain = string.Join(" -> ", resolutionStack.Append(canonical));
-            throw new IOException($"Circularity detected while resolving configuration: {chain}");
+            return new EffectiveConfig
+            {
+                Directory = Path.GetDirectoryName(fullPath)!,
+                Options = new CompilerOptions(),
+                OptionLayers = [],
+                Diagnostics =
+                [
+                    new Diagnostic(
+                        string.Empty,
+                        default,
+                        DiagnosticSeverity.Error,
+                        18000,
+                        DiagnosticMessages.Format(18000, "{0}")),
+                ],
+            };
         }
 
         JsonDocument document;
+        byte[] sourceBytes;
         try
         {
-            document = JsonDocument.Parse(File.ReadAllBytes(fullPath), JsonOptions);
+            sourceBytes = SourceTextDecoder.DecodeBytes(File.ReadAllBytes(fullPath));
         }
-        catch (Exception exception) when (exception is JsonException or IOException)
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
             throw new IOException($"Unable to read tsconfig '{fullPath}': {exception.Message}", exception);
+        }
+
+        if (IsWhitespaceOnly(sourceBytes))
+        {
+            return new EffectiveConfig
+            {
+                Directory = Path.GetDirectoryName(fullPath)!,
+                Options = new CompilerOptions(),
+                OptionLayers = [],
+                ConfigParseFailed = true,
+            };
+        }
+
+        try
+        {
+            document = JsonDocument.Parse(sourceBytes, JsonOptions);
+        }
+        catch (JsonException)
+        {
+            var position = sourceBytes.Length;
+            return new EffectiveConfig
+            {
+                Directory = Path.GetDirectoryName(fullPath)!,
+                Options = new CompilerOptions(),
+                OptionLayers = [],
+                ConfigParseFailed = true,
+                Diagnostics =
+                [
+                    new Diagnostic(
+                        fullPath,
+                        new TextSpan(position, 0),
+                        DiagnosticSeverity.Error,
+                        1005,
+                        DiagnosticMessages.Format(1005, "}")),
+                ],
+            };
         }
 
         using (document)
@@ -44,35 +102,127 @@ public static partial class ProjectLoader
             var root = document.RootElement;
             if (root.ValueKind != JsonValueKind.Object)
             {
-                throw new IOException($"Configuration '{fullPath}' must contain a JSON object.");
+                var start = 0;
+                while (start < sourceBytes.Length && IsJsonWhitespace(sourceBytes[start]))
+                {
+                    start++;
+                }
+
+                return new EffectiveConfig
+                {
+                    Directory = Path.GetDirectoryName(fullPath)!,
+                    Options = new CompilerOptions(),
+                    OptionLayers = [],
+                    ConfigParseFailed = true,
+                    Diagnostics =
+                    [
+                        new Diagnostic(
+                            fullPath,
+                            new TextSpan(start, 0),
+                            DiagnosticSeverity.Error,
+                            5092,
+                            DiagnosticMessages.Format(5092, "tsconfig.json")),
+                    ],
+                };
             }
+
+            var diagnostics = new List<Diagnostic>();
+            CompilerOptionSchema.ValidateConfig(root, sourceBytes, fullPath, diagnostics);
+            if (root.TryGetProperty("files", out var filesElement) &&
+                filesElement.ValueKind == JsonValueKind.Array &&
+                filesElement.GetArrayLength() == 0 &&
+                !(root.TryGetProperty("extends", out var extendsElement) &&
+                  extendsElement.ValueKind != JsonValueKind.Null) &&
+                !(root.TryGetProperty("references", out var referencesElement) &&
+                  referencesElement.ValueKind == JsonValueKind.Array &&
+                  referencesElement.GetArrayLength() > 0))
+            {
+                var span = TryFindTopLevelPropertyValueSpan(sourceBytes, "files", out var valueSpan)
+                    ? valueSpan
+                    : new TextSpan(0, 0);
+                diagnostics.Add(new Diagnostic(
+                    fullPath,
+                    span,
+                    DiagnosticSeverity.Error,
+                    18002,
+                    DiagnosticMessages.Format(18002, fullPath.Replace('\\', '/'))));
+            }
+
+            var ownInclude = ValidateFileSpecs(
+                root,
+                sourceBytes,
+                fullPath,
+                "include",
+                disallowTrailingRecursion: true,
+                diagnostics);
+            var ownExclude = ValidateFileSpecs(
+                root,
+                sourceBytes,
+                fullPath,
+                "exclude",
+                disallowTrailingRecursion: false,
+                diagnostics);
 
             var directory = Path.GetDirectoryName(fullPath)!;
             var layers = new List<ConfigOptionLayer>();
             IReadOnlyList<string>? inheritedFiles = null;
+            var hasFiles = false;
             IReadOnlyList<string>? inheritedInclude = null;
             IReadOnlyList<string>? inheritedExclude = null;
+            IReadOnlyList<string>? inheritedDiscoveryInclude = null;
+            IReadOnlyList<string>? inheritedDiscoveryExclude = null;
+            var hasReferences = false;
 
             var nextStack = new List<string>(resolutionStack) { canonical };
             foreach (var extendsSpec in ReadExtends(root))
             {
-                var extendedPath = ResolveExtendsPath(extendsSpec, directory)
-                    ?? throw new IOException($"File '{extendsSpec}' not found while extending '{fullPath}'.");
+                var extendedPath = ResolveExtendsPath(extendsSpec, directory);
+                if (extendedPath is null)
+                {
+                    var missingPath = ResolveMissingExtendsPath(extendsSpec, directory);
+                    diagnostics.Add(new Diagnostic(
+                        string.Empty,
+                        default,
+                        DiagnosticSeverity.Error,
+                        5083,
+                        DiagnosticMessages.Format(5083, missingPath.Replace('\\', '/'))));
+                    continue;
+                }
+
                 var extended = LoadEffectiveConfig(extendedPath, projectDirectory, nextStack);
+                diagnostics.AddRange(extended.Diagnostics);
                 layers.AddRange(extended.OptionLayers);
+                hasReferences |= extended.HasReferences;
                 if (extended.Files is not null)
                 {
                     inheritedFiles = RebasePatterns(extended.Files, extended.Directory, directory);
                 }
+                hasFiles |= extended.HasFiles;
 
                 if (extended.Include is not null)
                 {
                     inheritedInclude = RebasePatterns(extended.Include, extended.Directory, directory);
                 }
 
+                if (extended.DiscoveryInclude is not null)
+                {
+                    inheritedDiscoveryInclude = RebasePatterns(
+                        extended.DiscoveryInclude,
+                        extended.Directory,
+                        directory);
+                }
+
                 if (extended.Exclude is not null)
                 {
                     inheritedExclude = RebasePatterns(extended.Exclude, extended.Directory, directory);
+                }
+
+                if (extended.DiscoveryExclude is not null)
+                {
+                    inheritedDiscoveryExclude = RebasePatterns(
+                        extended.DiscoveryExclude,
+                        extended.Directory,
+                        directory);
                 }
             }
 
@@ -85,21 +235,40 @@ public static partial class ProjectLoader
             }
 
             var ownFiles = ReadNullableStringArray(root, "files");
+            if (root.TryGetProperty("files", out _))
+            {
+                hasFiles = true;
+            }
             if (ownFiles is not null)
             {
                 inheritedFiles = ownFiles;
             }
 
-            var ownInclude = ReadNullableStringArray(root, "include");
-            if (ownInclude is not null)
+            var rawOwnInclude = ReadNullableStringArray(root, "include");
+            if (rawOwnInclude is not null)
             {
-                inheritedInclude = ownInclude;
+                inheritedInclude = rawOwnInclude;
             }
 
-            var ownExclude = ReadNullableStringArray(root, "exclude");
+            if (ownInclude is not null)
+            {
+                inheritedDiscoveryInclude = ownInclude;
+            }
+
+            var rawOwnExclude = ReadNullableStringArray(root, "exclude");
+            if (rawOwnExclude is not null)
+            {
+                inheritedExclude = rawOwnExclude;
+            }
+
             if (ownExclude is not null)
             {
-                inheritedExclude = ownExclude;
+                inheritedDiscoveryExclude = ownExclude;
+            }
+
+            if (root.TryGetProperty("references", out _))
+            {
+                hasReferences = true;
             }
 
             var options = new CompilerOptions();
@@ -117,10 +286,36 @@ public static partial class ProjectLoader
                 Options = options,
                 OptionLayers = layers,
                 Files = inheritedFiles,
+                HasFiles = hasFiles,
                 Include = inheritedInclude,
                 Exclude = inheritedExclude,
+                DiscoveryInclude = inheritedDiscoveryInclude,
+                DiscoveryExclude = inheritedDiscoveryExclude,
+                HasReferences = hasReferences,
+                Diagnostics = diagnostics,
             };
         }
+    }
+
+    private static string ResolveMissingExtendsPath(string spec, string configDirectory)
+    {
+        var normalized = spec.Replace('/', Path.DirectorySeparatorChar).Replace('\\', Path.DirectorySeparatorChar);
+        if (Path.IsPathRooted(normalized) ||
+            normalized.StartsWith("." + Path.DirectorySeparatorChar, StringComparison.Ordinal) ||
+            normalized.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+        {
+            try
+            {
+                return Path.GetFullPath(Path.Combine(configDirectory, normalized));
+            }
+            catch (Exception exception) when (
+                exception is ArgumentException or NotSupportedException or PathTooLongException)
+            {
+                return spec;
+            }
+        }
+
+        return spec;
     }
 
     private static IReadOnlyList<string> ReadExtends(JsonElement root)
@@ -312,15 +507,23 @@ public static partial class ProjectLoader
         string directory,
         string projectDirectory)
     {
-        ApplyString(compilerOptions, "target", value => options.Target = value);
-        ApplyString(compilerOptions, "module", value => options.Module = value);
-        ApplyString(compilerOptions, "moduleResolution", value => options.ModuleResolution = value);
-        ApplyString(compilerOptions, "jsx", value => options.Jsx = value.ToLowerInvariant());
+        ApplyEnumString(compilerOptions, "target", value => options.Target = value);
+        ApplyEnumString(compilerOptions, "module", value => options.Module = value);
+        ApplyEnumString(compilerOptions, "moduleResolution", value => options.ModuleResolution = value);
+        ApplyEnumString(compilerOptions, "jsx", value => options.Jsx = value.ToLowerInvariant());
         ApplyNullableBoolean(compilerOptions, "strict", value => options.Strict = value);
         ApplyNullableBoolean(compilerOptions, "strictNullChecks", value => options.StrictNullChecks = value);
+        ApplyNullableBoolean(
+            compilerOptions,
+            "strictPropertyInitialization",
+            value => options.StrictPropertyInitialization = value);
         ApplyNullableBoolean(compilerOptions, "noUncheckedIndexedAccess", value => options.NoUncheckedIndexedAccess = value);
         ApplyNullableBoolean(compilerOptions, "exactOptionalPropertyTypes", value => options.ExactOptionalPropertyTypes = value);
         ApplyNullableBoolean(compilerOptions, "noUncheckedSideEffectImports", value => options.NoUncheckedSideEffectImports = value);
+        ApplyNullableBoolean(compilerOptions, "allowUnusedLabels", value => options.AllowUnusedLabels = value);
+        ApplyNullableBoolean(compilerOptions, "allowUnreachableCode", value => options.AllowUnreachableCode = value);
+        ApplyBoolean(compilerOptions, "noFallthroughCasesInSwitch", value => options.NoFallthroughCasesInSwitch = value);
+        ApplyBoolean(compilerOptions, "erasableSyntaxOnly", value => options.ErasableSyntaxOnly = value);
         ApplyNullableBoolean(compilerOptions, "isolatedModules", value => options.IsolatedModules = value);
         ApplyNullableBoolean(compilerOptions, "verbatimModuleSyntax", value => options.VerbatimModuleSyntax = value);
         ApplyNullableBoolean(compilerOptions, "allowSyntheticDefaultImports", value => options.AllowSyntheticDefaultImports = value);
@@ -334,6 +537,8 @@ public static partial class ProjectLoader
         ApplyNullableBoolean(compilerOptions, "preserveConstEnums", value => options.PreserveConstEnums = value);
         ApplyNullableBoolean(compilerOptions, "composite", value => options.Composite = value);
         ApplyBoolean(compilerOptions, "skipLibCheck", value => options.SkipLibCheck = value);
+        ApplyBoolean(compilerOptions, "skipDefaultLibCheck", value => options.SkipDefaultLibCheck = value);
+        ApplyBoolean(compilerOptions, "allowJs", value => options.AllowJs = value);
         ApplyBoolean(compilerOptions, "noLib", value => options.NoLib = value);
         ApplyBoolean(compilerOptions, "declaration", value => options.Declaration = value);
         ApplyBoolean(compilerOptions, "declarationMap", value => options.DeclarationMap = value);
@@ -341,8 +546,12 @@ public static partial class ProjectLoader
         ApplyBoolean(compilerOptions, "sourceMap", value => options.SourceMap = value);
         ApplyBoolean(compilerOptions, "inlineSourceMap", value => options.InlineSourceMap = value);
         ApplyBoolean(compilerOptions, "inlineSources", value => options.InlineSources = value);
+        ApplyBoolean(compilerOptions, "removeComments", value => options.RemoveComments = value);
+        ApplyBoolean(compilerOptions, "emitBOM", value => options.EmitBOM = value);
         ApplyBoolean(compilerOptions, "noEmit", value => options.NoEmit = value);
         ApplyBoolean(compilerOptions, "noEmitOnError", value => options.NoEmitOnError = value);
+        ApplyBoolean(compilerOptions, "noCheck", value => options.NoCheck = value);
+        ApplyBoolean(compilerOptions, "noResolve", value => options.NoResolve = value);
         ApplyBoolean(compilerOptions, "noEmitHelpers", value => options.NoEmitHelpers = value);
         ApplyBoolean(compilerOptions, "noImplicitReturns", value => options.NoImplicitReturns = value);
         ApplyBoolean(compilerOptions, "noUnusedLocals", value => options.NoUnusedLocals = value);
@@ -355,13 +564,16 @@ public static partial class ProjectLoader
         ApplyString(compilerOptions, "reactNamespace", value => options.ReactNamespace = value);
         ApplyString(compilerOptions, "sourceRoot", value => options.SourceRoot = value);
         ApplyString(compilerOptions, "mapRoot", value => options.MapRoot = value);
+        ApplyEnumString(compilerOptions, "newLine", value => options.NewLine = value);
         ApplyStringArray(compilerOptions, "lib", value => options.Lib = value);
         ApplyStringArray(compilerOptions, "customConditions", value => options.CustomConditions = value);
+        ApplyStringArray(compilerOptions, "moduleSuffixes", value => options.ModuleSuffixes = value);
         ApplyStringArray(
             compilerOptions,
             "types",
             value => options.Types = value.Where(static item => !string.IsNullOrEmpty(item)).ToArray());
         ApplyPathStringArray(compilerOptions, "typeRoots", directory, projectDirectory, value => options.TypeRoots = value);
+        ApplyPathStringArray(compilerOptions, "rootDirs", directory, projectDirectory, value => options.RootDirs = value);
         ApplyPathString(compilerOptions, "rootDir", directory, projectDirectory, value => options.RootDir = value);
         ApplyPathString(compilerOptions, "outDir", directory, projectDirectory, value => options.OutDir = value);
         ApplyPathString(compilerOptions, "declarationDir", directory, projectDirectory, value => options.DeclarationDir = value);
@@ -369,12 +581,14 @@ public static partial class ProjectLoader
 
         if (compilerOptions.TryGetProperty("paths", out var paths) && paths.ValueKind == JsonValueKind.Object)
         {
-            options.Paths = ReadPaths(compilerOptions);
+            options.Paths = ReadPaths(compilerOptions, projectDirectory);
             options.PathsBasePath = directory;
         }
     }
 
-    private static IReadOnlyDictionary<string, IReadOnlyList<string>> ReadPaths(JsonElement compilerOptions)
+    private static IReadOnlyDictionary<string, IReadOnlyList<string>> ReadPaths(
+        JsonElement compilerOptions,
+        string projectDirectory)
     {
         var result = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
         if (!compilerOptions.TryGetProperty("paths", out var paths) || paths.ValueKind != JsonValueKind.Object)
@@ -391,7 +605,7 @@ public static partial class ProjectLoader
 
             var targets = property.Value.EnumerateArray()
                 .Where(static item => item.ValueKind == JsonValueKind.String)
-                .Select(static item => item.GetString()!)
+                .Select(item => ExpandConfigDirTemplate(item.GetString()!, projectDirectory))
                 .ToArray();
             if (targets.Length > 0)
             {
@@ -402,11 +616,37 @@ public static partial class ProjectLoader
         return result;
     }
 
+    private static string ExpandConfigDirTemplate(string value, string projectDirectory)
+    {
+        if (!value.StartsWith("${configDir}", StringComparison.OrdinalIgnoreCase))
+        {
+            return value;
+        }
+
+        var substituted = value.StartsWith("${configDir}", StringComparison.Ordinal)
+            ? "./" + value[12..]
+            : value;
+        return Path.Combine(projectDirectory, substituted.Replace('/', Path.DirectorySeparatorChar));
+    }
+
     private static void ApplyString(JsonElement element, string property, Action<string> apply)
     {
         if (element.TryGetProperty(property, out var value) && value.ValueKind == JsonValueKind.String)
         {
             apply(value.GetString()!);
+        }
+    }
+
+    private static void ApplyEnumString(JsonElement element, string property, Action<string> apply)
+    {
+        if (element.TryGetProperty(property, out var value) &&
+            value.ValueKind == JsonValueKind.String)
+        {
+            var text = value.GetString()!;
+            if (CompilerOptionSchema.IsAllowedEnumValue(property, text))
+            {
+                apply(text);
+            }
         }
     }
 
@@ -453,8 +693,11 @@ public static partial class ProjectLoader
     {
         if (raw.StartsWith("${configDir}", StringComparison.OrdinalIgnoreCase))
         {
-            var suffix = raw[12..].TrimStart('/', '\\').Replace('/', Path.DirectorySeparatorChar);
-            return Path.GetFullPath(Path.Combine(projectDirectory, suffix));
+            var substituted = raw.StartsWith("${configDir}", StringComparison.Ordinal)
+                ? "./" + raw[12..]
+                : raw;
+            return Path.GetFullPath(
+                Path.Combine(projectDirectory, substituted.Replace('/', Path.DirectorySeparatorChar)));
         }
 
         return Path.GetFullPath(Path.Combine(directory, raw.Replace('/', Path.DirectorySeparatorChar)));
@@ -477,5 +720,188 @@ public static partial class ProjectLoader
         {
             apply(ReadStringArray(element, property));
         }
+    }
+
+    private static bool IsWhitespaceOnly(ReadOnlySpan<byte> bytes)
+    {
+        foreach (var value in bytes)
+        {
+            if (!IsJsonWhitespace(value))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool IsJsonWhitespace(byte value) =>
+        value is (byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n';
+
+    private static bool TryFindTopLevelPropertyValueSpan(
+        ReadOnlySpan<byte> bytes,
+        string propertyName,
+        out TextSpan span)
+    {
+        var reader = new Utf8JsonReader(bytes, new JsonReaderOptions
+        {
+            AllowTrailingCommas = true,
+            CommentHandling = JsonCommentHandling.Skip,
+        });
+        var rootDepth = -1;
+        while (reader.Read())
+        {
+            if (rootDepth < 0 && reader.TokenType == JsonTokenType.StartObject)
+            {
+                rootDepth = reader.CurrentDepth;
+                continue;
+            }
+
+            if (rootDepth >= 0 &&
+                reader.CurrentDepth == rootDepth + 1 &&
+                reader.TokenType == JsonTokenType.PropertyName &&
+                reader.GetString() == propertyName &&
+                reader.Read())
+            {
+                span = new TextSpan((int)reader.TokenStartIndex, 1);
+                return true;
+            }
+        }
+
+        span = default;
+        return false;
+    }
+
+    private static IReadOnlyList<string>? ValidateFileSpecs(
+        JsonElement root,
+        ReadOnlySpan<byte> sourceBytes,
+        string configPath,
+        string propertyName,
+        bool disallowTrailingRecursion,
+        List<Diagnostic> diagnostics)
+    {
+        if (!root.TryGetProperty(propertyName, out var element) ||
+            element.ValueKind != JsonValueKind.Array)
+        {
+            return null;
+        }
+
+        // Provenance: pinned typescript-go internal/tsoptions/tsconfigparsing.go
+        // validateSpecs / specToDiagnostic. Invalid specs are diagnosed and removed before
+        // discovery so they cannot be normalized into valid recursive globs.
+        var spans = ReadTopLevelStringArrayElementSpans(sourceBytes, propertyName);
+        var spanIndex = 0;
+        var valid = new List<string>();
+        foreach (var item in element.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.String)
+            {
+                continue;
+            }
+
+            var spec = item.GetString() ?? string.Empty;
+            var span = spanIndex < spans.Count ? spans[spanIndex].Span : default;
+            spanIndex++;
+            int? diagnosticCode = null;
+            if (disallowTrailingRecursion && InvalidTrailingRecursion(spec))
+            {
+                diagnosticCode = 5010;
+            }
+            else if (InvalidDotDotAfterRecursiveWildcard(spec))
+            {
+                diagnosticCode = 5065;
+            }
+
+            if (diagnosticCode is { } code)
+            {
+                diagnostics.Add(new Diagnostic(
+                    configPath,
+                    span,
+                    DiagnosticSeverity.Error,
+                    code,
+                    DiagnosticMessages.Format(code, spec)));
+            }
+            else
+            {
+                valid.Add(spec);
+            }
+        }
+
+        return valid;
+    }
+
+    private static bool InvalidTrailingRecursion(string spec)
+    {
+        var trimmed = spec.EndsWith('/') ? spec[..^1] : spec;
+        return trimmed == "**" || trimmed.EndsWith("/**", StringComparison.Ordinal);
+    }
+
+    private static bool InvalidDotDotAfterRecursiveWildcard(string spec)
+    {
+        var wildcardIndex = spec.StartsWith("**/", StringComparison.Ordinal)
+            ? 0
+            : spec.IndexOf("/**/", StringComparison.Ordinal);
+        if (wildcardIndex < 0)
+        {
+            return false;
+        }
+
+        var lastDotIndex = spec.EndsWith("/..", StringComparison.Ordinal)
+            ? spec.Length
+            : spec.LastIndexOf("/../", StringComparison.Ordinal);
+        return lastDotIndex > wildcardIndex;
+    }
+
+    private static List<(string Value, TextSpan Span)> ReadTopLevelStringArrayElementSpans(
+        ReadOnlySpan<byte> bytes,
+        string propertyName)
+    {
+        var result = new List<(string Value, TextSpan Span)>();
+        var reader = new Utf8JsonReader(bytes, new JsonReaderOptions
+        {
+            AllowTrailingCommas = true,
+            CommentHandling = JsonCommentHandling.Skip,
+        });
+        var rootDepth = -1;
+        var inTargetArray = false;
+        var arrayDepth = -1;
+        while (reader.Read())
+        {
+            if (rootDepth < 0 && reader.TokenType == JsonTokenType.StartObject)
+            {
+                rootDepth = reader.CurrentDepth;
+                continue;
+            }
+
+            if (!inTargetArray)
+            {
+                if (rootDepth >= 0 &&
+                    reader.CurrentDepth == rootDepth + 1 &&
+                    reader.TokenType == JsonTokenType.PropertyName &&
+                    reader.GetString() == propertyName &&
+                    reader.Read() &&
+                    reader.TokenType == JsonTokenType.StartArray)
+                {
+                    inTargetArray = true;
+                    arrayDepth = reader.CurrentDepth;
+                }
+
+                continue;
+            }
+
+            if (reader.TokenType == JsonTokenType.EndArray && reader.CurrentDepth == arrayDepth)
+            {
+                break;
+            }
+
+            if (reader.TokenType == JsonTokenType.String && reader.CurrentDepth == arrayDepth + 1)
+            {
+                var start = (int)reader.TokenStartIndex;
+                var length = Math.Max(0, (int)reader.BytesConsumed - start);
+                result.Add((reader.GetString() ?? string.Empty, new TextSpan(start, length)));
+            }
+        }
+
+        return result;
     }
 }

@@ -38,7 +38,12 @@ public sealed class ContextualExpressionRegistrationStabilityWaveTests
             const formatted: string = settings.format("ok");
             """;
 
-        Assert.Empty(CompileCheck(source));
+        Assert.Equal(
+            new[]
+            {
+                (22, 13, 2871, "This expression is always nullish."),
+            },
+            CompileCheck(source));
     }
 
     [Fact]
@@ -77,6 +82,7 @@ public sealed class ContextualExpressionRegistrationStabilityWaveTests
                 (13, 43, 2339, "Property 'missing' does not exist on type 'string'."),
                 (15, 47, 2339, "Property 'missing' does not exist on type 'number'."),
                 (19, 26, 2339, "Property 'missing' does not exist on type 'string'."),
+                (21, 13, 2871, "This expression is always nullish."),
                 (21, 39, 2339, "Property 'missing' does not exist on type 'number'."),
             },
             diagnostics);
@@ -115,7 +121,7 @@ public sealed class ContextualExpressionRegistrationStabilityWaveTests
             new[]
             {
                 "Object literal may only specify known properties, and 'extra' does not exist in type 'Box<string>'.",
-                "Type '1' is not assignable to type 'string'.",
+                "Type 'number' is not assignable to type 'string'.",
             },
             diagnostics.Select(static diagnostic => diagnostic.Message).ToArray());
     }

@@ -173,6 +173,9 @@ public sealed partial class DeclarationEmitter
             case ArrayDeclaredType array:
                 CheckSerializedType(array.ElementType, span, depth + 1, exportedVariableName);
                 break;
+            case PromiseDeclaredType promise:
+                CheckSerializedType(promise.ElementType, span, depth + 1, exportedVariableName);
+                break;
             case TupleDeclaredType tuple:
                 foreach (var element in tuple.Types)
                 {

@@ -13,32 +13,85 @@ public sealed partial class Checker
         Label,
     }
 
-    private readonly record struct JumpContext(
-        JumpContextKind Kind,
-        string? Label = null,
-        bool LabelTargetsIteration = false);
+    private sealed class JumpContext(
+        JumpContextKind kind,
+        string? label = null,
+        bool labelTargetsIteration = false,
+        string[]? loopLabels = null)
+    {
+        public JumpContextKind Kind { get; } = kind;
+
+        public string? Label { get; } = label;
+
+        public bool LabelTargetsIteration { get; } = labelTargetsIteration;
+
+        public string[]? LoopLabels { get; } = loopLabels;
+
+        public bool Referenced { get; set; }
+    }
 
     private readonly Stack<JumpContext> _jumpContexts = new();
 
     private FlowResult CheckLabeledStatement(LabeledStatementSyntax statement)
     {
-        _jumpContexts.Push(new JumpContext(
+        var labelName = statement.Label.Value;
+        foreach (var context in _jumpContexts)
+        {
+            if (context.Kind == JumpContextKind.FunctionBoundary)
+            {
+                break;
+            }
+
+            if (context.Kind == JumpContextKind.Label &&
+                string.Equals(context.Label, labelName, StringComparison.Ordinal))
+            {
+                Report(statement.Label.Span, 1114, DiagnosticMessages.Format(1114, labelName));
+                break;
+            }
+        }
+
+        var labelContext = new JumpContext(
             JumpContextKind.Label,
-            statement.Label.Value,
-            IsIterationStatement(statement.Statement)));
+            labelName,
+            IsIterationStatement(statement.Statement));
+        _jumpContexts.Push(labelContext);
         try
         {
             var result = CheckStatement(statement.Statement);
+            var labelUsed =
+                result.Breaks.Any(breakState =>
+                    !breakState.IsUnreachable &&
+                    string.Equals(breakState.JumpLabel, labelName, StringComparison.Ordinal)) ||
+                result.Continues.Any(continueState =>
+                    !continueState.IsUnreachable &&
+                    string.Equals(continueState.JumpLabel, labelName, StringComparison.Ordinal));
             if (result.Breaks.Count > 0)
             {
                 // A break targeting this label resumes after the labeled statement.
+                var remainingBreaks = new List<FlowState>();
                 foreach (var breakState in result.Breaks)
                 {
+                    if (!string.Equals(
+                            breakState.JumpLabel,
+                            statement.Label.Value,
+                            StringComparison.Ordinal))
+                    {
+                        remainingBreaks.Add(breakState);
+                        continue;
+                    }
+
                     breakState.JumpKind = FlowJumpKind.None;
+                    breakState.JumpLabel = null;
+                    result.Normals.AddLoopExit(breakState);
                 }
 
-                result.Normals.AddRange(result.Breaks);
                 result.Breaks.Clear();
+                result.Breaks.AddRange(remainingBreaks);
+            }
+
+            if (!labelUsed && !labelContext.Referenced && Options?.AllowUnusedLabels == false)
+            {
+                Report(statement.Label.Span, 7028, DiagnosticMessages.Format(7028));
             }
 
             return result;
@@ -62,65 +115,101 @@ public sealed partial class Checker
         FlowState? fallthrough = null;
         var noMatchState = entryState.Clone();
         var hasDefault = false;
+        var allCaseTypesUnit = true;
+        var exhaustiveTypeofSwitch = IsExhaustiveTypeofSwitch(statement);
         _localScopes.Push(new Dictionary<string, ValueSymbol>(StringComparer.Ordinal));
         _jumpContexts.Push(new JumpContext(JumpContextKind.Switch));
         try
         {
-            foreach (var clause in statement.Clauses)
+            for (var clauseIndex = 0; clauseIndex < statement.Clauses.Count; clauseIndex++)
             {
+                var clause = statement.Clauses[clauseIndex];
                 var clauseEntry = noMatchState.Clone();
                 if (clause is CaseClauseSyntax caseClause)
                 {
                     _flow = entryState.Clone();
                     var checkedCaseType = CheckExpression(caseClause.Expression);
-                    if (!TypeRelations.AreComparable(switchType, checkedCaseType))
-                    {
-                        Report(
-                            caseClause.Expression.Span,
-                            2678,
-                            DiagnosticMessages.Format(2678, checkedCaseType.DisplayName, switchType.DisplayName));
-                    }
+                    ReportNonComparableSwitchCase(caseClause.Expression, checkedCaseType, switchType);
 
-                    var caseValue = TryEvalComparisonValue(caseClause.Expression, out var literalCaseValue)
-                        ? literalCaseValue
-                        : checkedCaseType;
-                    ApplySwitchCaseNarrowing(
-                        clauseEntry,
-                        statement.Expression,
-                        caseValue,
-                        equal: true,
-                        caseClause.Expression);
-                    ApplySwitchCaseNarrowing(
-                        noMatchState,
-                        statement.Expression,
-                        caseValue,
-                        equal: false,
-                        caseClause.Expression);
+                    var evaluatedConstant =
+                        TryEvalComparisonValue(caseClause.Expression, out var literalCaseValue);
+                    var caseTypeIsUnit = evaluatedConstant ||
+                        IsDiscriminantLiteralFlowType(checkedCaseType);
+                    allCaseTypesUnit &= caseTypeIsUnit;
+                    if (caseTypeIsUnit)
+                    {
+                        var caseValue = evaluatedConstant ? literalCaseValue : checkedCaseType;
+                        ApplySwitchCaseNarrowing(
+                            clauseEntry,
+                            statement.Expression,
+                            caseValue,
+                            equal: true,
+                            caseClause.Expression);
+                        ApplySwitchCaseNarrowing(
+                            noMatchState,
+                            statement.Expression,
+                            caseValue,
+                            equal: false,
+                            caseClause.Expression);
+                    }
                 }
-                else
+                else if (clause is DefaultClauseSyntax defaultClause)
                 {
-                    hasDefault = true;
+                    if (hasDefault)
+                    {
+                        Report(defaultClause.Span, 1113, DiagnosticMessages.Format(1113));
+                    }
+                    else
+                    {
+                        hasDefault = true;
+                    }
                 }
 
                 _flow = fallthrough is null
                     ? clauseEntry
                     : MergeStates([clauseEntry, fallthrough]) ?? fallthrough.Clone();
                 var clauseNormals = new List<FlowState> { _flow.Clone() };
+                var reportedUnreachable = false;
+                var preserveLabelReferences = clauseNormals.Any(static state =>
+                    state.IsUnreachable && state.PreserveLabelReferencesWhenUnreachable);
                 foreach (var child in clause.Statements)
                 {
+                    if (clauseNormals.Count == 0 || clauseNormals.All(static state => state.IsUnreachable))
+                    {
+                        var preserveForChild = clauseNormals.Count > 0
+                            ? clauseNormals.Any(static state =>
+                                state.IsUnreachable && state.PreserveLabelReferencesWhenUnreachable)
+                            : preserveLabelReferences;
+                        preserveLabelReferences = preserveForChild;
+                        CheckUnreachableStatement(child, ref reportedUnreachable, preserveForChild, _flow);
+                        clauseNormals.Clear();
+                        continue;
+                    }
+
+                    reportedUnreachable = false;
+
                     _flow = MergeStates(clauseNormals) ?? new FlowState { IsUnreachable = true };
                     var childResult = CheckStatement(child);
+                    var checkerOnlyTermination = childResult.Terminating.Any(static state =>
+                        state.PreserveLabelReferencesWhenUnreachable);
                     result.Terminating.AddRange(childResult.Terminating);
                     result.Breaks.AddRange(childResult.Breaks);
                     result.Continues.AddRange(childResult.Continues);
                     clauseNormals = childResult.Normals.ToList();
                     if (clauseNormals.Count == 0)
                     {
-                        break;
+                        preserveLabelReferences = checkerOnlyTermination;
                     }
                 }
 
                 fallthrough = MergeStates(clauseNormals);
+                if (Options?.NoFallthroughCasesInSwitch == true &&
+                    clauseIndex + 1 < statement.Clauses.Count &&
+                    clause.Statements.Count > 0 &&
+                    clauseNormals.Any(static state => !state.IsUnreachable))
+                {
+                    Report(clause.Span, 7029, DiagnosticMessages.Format(7029));
+                }
             }
 
             // Only normal completion of the final clause (including fallthrough from earlier
@@ -131,20 +220,39 @@ public sealed partial class Checker
                 result.Normals.Add(fallthrough);
             }
 
+            var passThroughBreaks = new List<FlowState>();
             foreach (var breakState in result.Breaks)
             {
-                breakState.JumpKind = FlowJumpKind.None;
+                if (breakState.JumpLabel is not null)
+                {
+                    passThroughBreaks.Add(breakState);
+                    continue;
+                }
+
+                ClearJumpTarget(breakState);
+                result.Normals.Add(breakState);
             }
 
-            result.Normals.AddRange(result.Breaks);
             result.Breaks.Clear();
+            result.Breaks.AddRange(passThroughBreaks);
             if (!hasDefault &&
-                !IsFlowExpressionUnreachable(noMatchState, statement.Expression))
+                !exhaustiveTypeofSwitch &&
+                (!allCaseTypesUnit ||
+                 !IsFlowExpressionUnreachable(noMatchState, statement.Expression)))
             {
                 result.Normals.Add(noMatchState);
             }
 
-            _flow = MergeStates(result.Normals) ?? new FlowState { IsUnreachable = true };
+            if (MergeStates(result.Normals) is { } mergedNormal)
+            {
+                _flow = mergedNormal;
+            }
+            else
+            {
+                _flow = noMatchState.Clone();
+                _flow.IsUnreachable = true;
+            }
+
             return result;
         }
         finally
@@ -164,6 +272,59 @@ public sealed partial class Checker
         return expression is LiteralExpressionSyntax { Kind: SyntaxKind.TrueLiteralExpression };
     }
 
+    // Provenance: pinned typescript-go internal/checker/checker.go
+    // getTypeFacts/checkSwitchStatement exhaustion for a top-type typeof discriminant:
+    // all eight distinct typeof witnesses exhaust any/unknown switch inputs.
+    private bool IsExhaustiveTypeofSwitch(SwitchStatementSyntax statement)
+    {
+        var switchExpression = UnwrapParentheses(statement.Expression);
+        if (switchExpression is not PrefixUnaryExpressionSyntax
+            {
+                OperatorToken: SyntaxKind.TypeOfKeyword,
+                Operand: var operand,
+            })
+        {
+            return false;
+        }
+
+        operand = UnwrapParentheses(operand);
+        if (operand is not IdentifierExpressionSyntax identifier ||
+            !TryLookupValueIncludingGlobals(identifier.Value, out var operandSymbol))
+        {
+            return false;
+        }
+
+        if (!operandSymbol.IsTypeResolved)
+        {
+            ResolveValueSymbolType(operandSymbol, topLevel: false);
+        }
+
+        var operandType = TypeRelations.Materialize(operandSymbol.Type);
+        if (!operandType.IsAny && operandType is not PrimitiveType { DisplayName: "unknown" })
+        {
+            return false;
+        }
+
+        var witnesses = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var clause in statement.Clauses)
+        {
+            if (clause is not CaseClauseSyntax { Expression: LiteralExpressionSyntax literal } ||
+                literal.Kind is not (SyntaxKind.StringLiteralExpression or SyntaxKind.NoSubstitutionTemplateLiteral))
+            {
+                continue;
+            }
+
+            var value = literal.CookedValue;
+            if (value is "undefined" or "object" or "boolean" or "number" or
+                "bigint" or "string" or "symbol" or "function")
+            {
+                witnesses.Add(value);
+            }
+        }
+
+        return witnesses.Count == 8;
+    }
+
     private FlowResult CheckTrueSwitchStatement(
         SwitchStatementSyntax statement,
         TsType switchType,
@@ -177,25 +338,41 @@ public sealed partial class Checker
             var caseEqualStates = new Dictionary<CaseClauseSyntax, FlowState>();
             var noMatchState = entryState.Clone();
             var hasDefault = false;
-            foreach (var clause in statement.Clauses)
+            var hasLiteralTrueCase = false;
+            for (var clauseIndex = 0; clauseIndex < statement.Clauses.Count; clauseIndex++)
             {
+                var clause = statement.Clauses[clauseIndex];
                 if (clause is not CaseClauseSyntax caseClause)
                 {
-                    hasDefault = true;
+                    if (clause is DefaultClauseSyntax defaultClause)
+                    {
+                        if (hasDefault)
+                        {
+                            Report(defaultClause.Span, 1113, DiagnosticMessages.Format(1113));
+                        }
+                        else
+                        {
+                            hasDefault = true;
+                        }
+                    }
+
                     continue;
                 }
 
-                _flow = noMatchState.Clone();
+                _flow = entryState.Clone();
                 var checkedCaseType = CheckExpression(caseClause.Expression);
-                if (!TypeRelations.AreComparable(switchType, checkedCaseType))
+                ReportNonComparableSwitchCase(caseClause.Expression, checkedCaseType, switchType);
+                if (TryEvalComparisonValue(caseClause.Expression, out var evaluatedLiteralCase) &&
+                    TypeRelations.Materialize(evaluatedLiteralCase) is LiteralType
+                    {
+                        BaseType.DisplayName: "boolean",
+                        Value: "true",
+                    })
                 {
-                    Report(
-                        caseClause.Expression.Span,
-                        2678,
-                        DiagnosticMessages.Format(2678, checkedCaseType.DisplayName, switchType.DisplayName));
+                    hasLiteralTrueCase = true;
                 }
 
-                var afterCaseExpression = _flow.Clone();
+                var afterCaseExpression = noMatchState.Clone();
                 caseEqualStates[caseClause] = NarrowCheckerStateForCondition(
                     afterCaseExpression,
                     caseClause.Expression,
@@ -208,8 +385,9 @@ public sealed partial class Checker
 
             var defaultEntry = noMatchState.Clone();
             FlowState? fallthrough = null;
-            foreach (var clause in statement.Clauses)
+            for (var clauseIndex = 0; clauseIndex < statement.Clauses.Count; clauseIndex++)
             {
+                var clause = statement.Clauses[clauseIndex];
                 var directEntry = clause is CaseClauseSyntax caseClause
                     ? caseEqualStates[caseClause]
                     : defaultEntry;
@@ -217,21 +395,47 @@ public sealed partial class Checker
                     ? directEntry.Clone()
                     : MergeStates([directEntry.Clone(), fallthrough]) ?? fallthrough.Clone();
                 var clauseNormals = new List<FlowState> { _flow.Clone() };
+                var reportedUnreachable = false;
+                var preserveLabelReferences = clauseNormals.Any(static state =>
+                    state.IsUnreachable && state.PreserveLabelReferencesWhenUnreachable);
                 foreach (var child in clause.Statements)
                 {
+                    if (clauseNormals.Count == 0 || clauseNormals.All(static state => state.IsUnreachable))
+                    {
+                        var preserveForChild = clauseNormals.Count > 0
+                            ? clauseNormals.Any(static state =>
+                                state.IsUnreachable && state.PreserveLabelReferencesWhenUnreachable)
+                            : preserveLabelReferences;
+                        preserveLabelReferences = preserveForChild;
+                        CheckUnreachableStatement(child, ref reportedUnreachable, preserveForChild, _flow);
+                        clauseNormals.Clear();
+                        continue;
+                    }
+
+                    reportedUnreachable = false;
+
                     _flow = MergeStates(clauseNormals) ?? new FlowState { IsUnreachable = true };
                     var childResult = CheckStatement(child);
+                    var checkerOnlyTermination = childResult.Terminating.Any(static state =>
+                        state.PreserveLabelReferencesWhenUnreachable);
                     result.Terminating.AddRange(childResult.Terminating);
                     result.Breaks.AddRange(childResult.Breaks);
                     result.Continues.AddRange(childResult.Continues);
                     clauseNormals = childResult.Normals.ToList();
                     if (clauseNormals.Count == 0)
                     {
-                        break;
+                        preserveLabelReferences = checkerOnlyTermination;
                     }
                 }
 
                 fallthrough = MergeStates(clauseNormals);
+                if (Options?.NoFallthroughCasesInSwitch == true &&
+                    clauseIndex + 1 < statement.Clauses.Count &&
+                    clause.Statements.Count > 0 &&
+                    clauseNormals.Any(static state => !state.IsUnreachable))
+                {
+                    Report(clause.Span, 7029, DiagnosticMessages.Format(7029));
+                }
             }
 
             if (fallthrough is not null)
@@ -239,14 +443,22 @@ public sealed partial class Checker
                 result.Normals.Add(fallthrough);
             }
 
+            var passThroughBreaks = new List<FlowState>();
             foreach (var breakState in result.Breaks)
             {
-                breakState.JumpKind = FlowJumpKind.None;
+                if (breakState.JumpLabel is not null)
+                {
+                    passThroughBreaks.Add(breakState);
+                    continue;
+                }
+
+                ClearJumpTarget(breakState);
+                result.Normals.Add(breakState);
             }
 
-            result.Normals.AddRange(result.Breaks);
             result.Breaks.Clear();
-            if (!hasDefault && !IsFlowStateImpossible(noMatchState))
+            result.Breaks.AddRange(passThroughBreaks);
+            if (!hasDefault && !hasLiteralTrueCase)
             {
                 result.Normals.Add(noMatchState);
             }
@@ -287,8 +499,46 @@ public sealed partial class Checker
         return false;
     }
 
+    private void ReportNonComparableSwitchCase(
+        ExpressionSyntax caseExpression,
+        TsType checkedCaseType,
+        TsType switchType)
+    {
+        if (TypeRelations.AreComparable(switchType, checkedCaseType))
+        {
+            return;
+        }
+
+        var message = DiagnosticMessages.Format(
+            2678,
+            checkedCaseType.DisplayName,
+            switchType.DisplayName);
+        if (TypeRelations.Materialize(checkedCaseType) is UnionType union)
+        {
+            for (var i = union.Types.Count - 1; i >= 0; i--)
+            {
+                var member = union.Types[i];
+                if (!TypeRelations.AreComparable(switchType, member))
+                {
+                    message += "\n  " + DiagnosticMessages.Format(
+                        2678,
+                        member.DisplayName,
+                        switchType.DisplayName);
+                    break;
+                }
+            }
+        }
+
+        Report(caseExpression.Span, 2678, message);
+    }
+
     private bool IsFlowExpressionUnreachable(FlowState state, ExpressionSyntax expression)
     {
+        if (TryUnwrapTypeof(expression, out var typeofOperand))
+        {
+            expression = typeofOperand;
+        }
+
         if (!TryGetFlowPath(expression, out var path) || path.Root is null)
         {
             return false;
@@ -308,6 +558,7 @@ public sealed partial class Checker
     private void ValidateJumpStatement(StatementSyntax statement, IdentifierNameSyntax? label, bool isContinue)
     {
         _flow.JumpKind = isContinue ? FlowJumpKind.Continue : FlowJumpKind.Break;
+        _flow.JumpLabel = label?.Value;
         // Mirrors checkGrammarBreakOrContinueStatement in the pinned typescript-go checker:
         // walk outward from the jump until a matching target is found or a function-like
         // boundary is crossed.
@@ -319,6 +570,11 @@ public sealed partial class Checker
                     Report(statement.Span, 1107, DiagnosticMessages.Format(1107));
                     return;
                 case JumpContextKind.Label when label is not null && context.Label == label.Value:
+                    if (!_flow.IsUnreachable || _flow.PreserveLabelReferencesWhenUnreachable)
+                    {
+                        context.Referenced = true;
+                    }
+
                     if (isContinue && !context.LabelTargetsIteration)
                     {
                         Report(statement.Span, 1115, DiagnosticMessages.Format(1115));
@@ -353,5 +609,44 @@ public sealed partial class Checker
 
         return statement is WhileStatementSyntax or DoStatementSyntax or ForStatementSyntax or
             ForInStatementSyntax or ForOfStatementSyntax;
+    }
+
+    private JumpContext PushIterationContext()
+    {
+        var labels = new List<string>();
+        foreach (var context in _jumpContexts)
+        {
+            if (context.Kind != JumpContextKind.Label ||
+                !context.LabelTargetsIteration ||
+                context.Label is null)
+            {
+                break;
+            }
+
+            labels.Add(context.Label);
+        }
+
+        var iteration = new JumpContext(
+            JumpContextKind.Iteration,
+            loopLabels: labels.Count == 0 ? null : labels.ToArray());
+        _jumpContexts.Push(iteration);
+        return iteration;
+    }
+
+    private bool IsContinueConsumedByCurrentIteration(FlowState state)
+    {
+        if (state.JumpLabel is null)
+        {
+            return true;
+        }
+
+        return _jumpContexts.Count > 0 &&
+            _jumpContexts.Peek().LoopLabels?.Contains(state.JumpLabel, StringComparer.Ordinal) == true;
+    }
+
+    private static void ClearJumpTarget(FlowState state)
+    {
+        state.JumpKind = FlowJumpKind.None;
+        state.JumpLabel = null;
     }
 }

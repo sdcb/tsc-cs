@@ -46,6 +46,13 @@ public sealed partial class JavaScriptEmitter
 
     private static bool ContainsDecorators(SyntaxNode node)
     {
+        // Decorators on class index signatures are invalid and are ignored by the pinned
+        // transform, so they do not require decorate helpers or legacy class aliases.
+        if (node is ClassIndexSignatureSyntax)
+        {
+            return false;
+        }
+
         if (node.HasDecorators)
         {
             return true;
@@ -342,10 +349,14 @@ public sealed partial class JavaScriptEmitter
     }
 
     private static bool HasMemberOrClassDecorators(ClassDeclarationSyntax declaration) =>
-        declaration.HasDecorators || declaration.Members.Any(static member => member.HasDecorators || ContainsParameterDecoratorsOnMember(member));
+        declaration.HasDecorators || declaration.Members.Any(static member =>
+            member is not ClassIndexSignatureSyntax &&
+            (member.HasDecorators || ContainsParameterDecoratorsOnMember(member)));
 
     private static bool HasMemberOrClassDecorators(ClassExpressionSyntax expression) =>
-        expression.HasDecorators || expression.Members.Any(static member => member.HasDecorators || ContainsParameterDecoratorsOnMember(member));
+        expression.HasDecorators || expression.Members.Any(static member =>
+            member is not ClassIndexSignatureSyntax &&
+            (member.HasDecorators || ContainsParameterDecoratorsOnMember(member)));
 
     private string AllocateLegacyDefaultName()
     {
@@ -480,6 +491,11 @@ public sealed partial class JavaScriptEmitter
 
     private void EmitLegacyMemberDecorators(ClassElementSyntax member, string localName)
     {
+        if (member is ClassIndexSignatureSyntax)
+        {
+            return;
+        }
+
         var expressions = new List<Action>();
         foreach (var decorator in member.Decorators)
         {
@@ -494,10 +510,11 @@ public sealed partial class JavaScriptEmitter
             SetAccessorDeclarationSyntax setter => setter.Parameters,
             _ => [],
         };
-        for (var i = 0; i < parameters.Count; i++)
+        var runtimeParameterOffset = GetDecoratorRuntimeParameterOffset(parameters);
+        for (var i = runtimeParameterOffset; i < parameters.Count; i++)
         {
             var parameter = parameters[i];
-            var index = i;
+            var index = i - runtimeParameterOffset;
             foreach (var decorator in parameter.Decorators)
             {
                 var expression = decorator.Expression;
@@ -573,7 +590,19 @@ public sealed partial class JavaScriptEmitter
         };
         if (name is ComputedPropertyNameSyntax computed)
         {
-            WriteExpression(computed.Expression);
+            var keyTempName = _currentClassPlan?.LegacyDecoratorKeyTemps.GetValueOrDefault(member) ??
+                (member is PropertyDeclarationSyntax propertyMember &&
+                 _currentClassPlan?.AutoAccessors.GetValueOrDefault(propertyMember)?.KeyTempName is { } autoKeyTemp
+                    ? autoKeyTemp
+                    : null);
+            if (keyTempName is not null)
+            {
+                _writer.Write(keyTempName);
+            }
+            else
+            {
+                WriteExpression(computed.Expression);
+            }
         }
         else if (name is not null)
         {
@@ -586,7 +615,9 @@ public sealed partial class JavaScriptEmitter
         }
 
         _writer.Write(", ");
-        _writer.Write(member is PropertyDeclarationSyntax ? "void 0" : "null");
+        var isDataField = member is PropertyDeclarationSyntax propertyDeclaration &&
+            (propertyDeclaration.Modifiers & SyntaxModifiers.Accessor) == 0;
+        _writer.Write(isDataField ? "void 0" : "null");
         _writer.Write(')');
         MapSourcePosition(SourceMapRanges.GetEnd(member));
         _writer.WriteLine(";");
@@ -609,10 +640,11 @@ public sealed partial class JavaScriptEmitter
             .FirstOrDefault(static candidate => candidate.Body is not null);
         if (constructor is not null)
         {
-            for (var i = 0; i < constructor.Parameters.Count; i++)
+            var constructorParameterOffset = GetDecoratorRuntimeParameterOffset(constructor.Parameters);
+            for (var i = constructorParameterOffset; i < constructor.Parameters.Count; i++)
             {
                 var parameter = constructor.Parameters[i];
-                var index = i;
+                var index = i - constructorParameterOffset;
                 foreach (var decorator in parameter.Decorators)
                 {
                     var expression = decorator.Expression;
@@ -639,9 +671,11 @@ public sealed partial class JavaScriptEmitter
                 _writer.Write("(\"design:paramtypes\", [");
                 if (constructor is not null)
                 {
-                    for (var i = 0; i < constructor.Parameters.Count; i++)
+                    var constructorParameterOffset = GetDecoratorRuntimeParameterOffset(constructor.Parameters);
+                    var emittedParameterIndex = 0;
+                    for (var i = constructorParameterOffset; i < constructor.Parameters.Count; i++)
                     {
-                        if (i > 0) _writer.Write(", ");
+                        if (emittedParameterIndex++ > 0) _writer.Write(", ");
                         WriteDecoratorMetadataType(constructor.Parameters[i].Type);
                     }
                 }
@@ -713,9 +747,11 @@ public sealed partial class JavaScriptEmitter
                 {
                     WriteHelperReference(EmitHelperKind.Metadata);
                     _writer.Write("(\"design:paramtypes\", [");
-                    for (var i = 0; i < method.Parameters.Count; i++)
+                    var runtimeParameterOffset = GetDecoratorRuntimeParameterOffset(method.Parameters);
+                    var emittedParameterIndex = 0;
+                    for (var i = runtimeParameterOffset; i < method.Parameters.Count; i++)
                     {
-                        if (i > 0) _writer.Write(", ");
+                        if (emittedParameterIndex++ > 0) _writer.Write(", ");
                         WriteDecoratorMetadataType(method.Parameters[i].Type);
                     }
 
@@ -837,6 +873,12 @@ public sealed partial class JavaScriptEmitter
                 break;
         }
     }
+
+    private static int GetDecoratorRuntimeParameterOffset(IReadOnlyList<ParameterSyntax> parameters) =>
+        parameters.Count > 0 &&
+        parameters[0].Name is IdentifierNameSyntax { Value: "this" or "new" }
+            ? 1
+            : 0;
 
     private bool TryWriteEnumDecoratorMetadataType(TypeReferenceSyntax reference)
     {

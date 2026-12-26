@@ -86,32 +86,42 @@ public sealed partial class Checker
 
             var slots = new List<ClassStaticMemberSlot>();
             var indexes = new Dictionary<string, int>(StringComparer.Ordinal);
+            var staticSetterNames = _declaration.Members
+                .OfType<SetAccessorDeclarationSyntax>()
+                .Where(static setter => (setter.Modifiers & SyntaxModifiers.Static) != 0)
+                .Select(static setter => Unquote(setter.Name.Value))
+                .ToHashSet(StringComparer.Ordinal);
             foreach (var member in _declaration.Members)
             {
                 string? name;
                 bool isOptional;
                 bool isReadonly;
+                CheckFlags checkFlags;
                 switch (member)
                 {
                     case PropertyDeclarationSyntax property when (property.Modifiers & SyntaxModifiers.Static) != 0:
                         name = Unquote(property.Name.Value);
                         isOptional = property.IsOptional;
                         isReadonly = (property.Modifiers & SyntaxModifiers.Readonly) != 0;
+                        checkFlags = TypeResolver.GetAccessibilityCheckFlags(property.Modifiers);
                         break;
                     case MethodDeclarationSyntax method when (method.Modifiers & SyntaxModifiers.Static) != 0:
                         name = Unquote(method.Name.Value);
                         isOptional = method.IsOptional;
                         isReadonly = (method.Modifiers & SyntaxModifiers.Readonly) != 0;
+                        checkFlags = TypeResolver.GetAccessibilityCheckFlags(method.Modifiers);
                         break;
                     case GetAccessorDeclarationSyntax getter when (getter.Modifiers & SyntaxModifiers.Static) != 0:
                         name = Unquote(getter.Name.Value);
                         isOptional = false;
-                        isReadonly = false;
+                        isReadonly = !staticSetterNames.Contains(name);
+                        checkFlags = TypeResolver.GetAccessibilityCheckFlags(getter.Modifiers);
                         break;
                     case SetAccessorDeclarationSyntax setter when (setter.Modifiers & SyntaxModifiers.Static) != 0:
                         name = Unquote(setter.Name.Value);
                         isOptional = false;
                         isReadonly = false;
+                        checkFlags = TypeResolver.GetAccessibilityCheckFlags(setter.Modifiers);
                         break;
                     default:
                         continue;
@@ -128,6 +138,7 @@ public sealed partial class Checker
                         new ClassStaticPropertyDeferredType(this, index),
                         isOptional,
                         isReadonly,
+                        CheckFlags: checkFlags,
                         Declaration: member);
                 }
                 else
@@ -136,6 +147,7 @@ public sealed partial class Checker
                     {
                         IsOptional = isOptional,
                         IsReadonly = isReadonly,
+                        CheckFlags = checkFlags,
                         Declaration = member,
                     };
                 }
@@ -369,6 +381,7 @@ public sealed partial class Checker
                         propertyType,
                         property.IsOptional,
                         (property.Modifiers & SyntaxModifiers.Readonly) != 0,
+                        CheckFlags: TypeResolver.GetAccessibilityCheckFlags(property.Modifiers),
                         Declaration: property);
 
                 case MethodDeclarationSyntax method:
@@ -418,9 +431,16 @@ public sealed partial class Checker
                             typePredicate: methodPredicate),
                         method.IsOptional,
                         (method.Modifiers & SyntaxModifiers.Readonly) != 0,
+                        CheckFlags: TypeResolver.GetAccessibilityCheckFlags(method.Modifiers),
                         Declaration: method);
 
                 case GetAccessorDeclarationSyntax getter:
+                    var getterName = Unquote(getter.Name.Value);
+                    var hasStaticSetter = _declaration.Members
+                        .OfType<SetAccessorDeclarationSyntax>()
+                        .Any(setter =>
+                            (setter.Modifiers & SyntaxModifiers.Static) != 0 &&
+                            Unquote(setter.Name.Value) == getterName);
                     var getterType = getter.ReturnType is not null
                         ? _checker._resolver.ResolveType(getter.ReturnType, environment)
                         : getter.Body is { Statements.Count: 1 } getterBody &&
@@ -428,10 +448,11 @@ public sealed partial class Checker
                             ? _checker._resolver.InferSimpleExpressionReturnType(getterExpression, environment)
                             : PrimitiveType.Any;
                     return new TsProperty(
-                        Unquote(getter.Name.Value),
+                        getterName,
                         getterType,
                         IsOptional: false,
-                        IsReadonly: false,
+                        IsReadonly: !hasStaticSetter,
+                        CheckFlags: TypeResolver.GetAccessibilityCheckFlags(getter.Modifiers),
                         Declaration: getter);
 
                 case SetAccessorDeclarationSyntax setter:
@@ -451,6 +472,7 @@ public sealed partial class Checker
                         setterType,
                         IsOptional: false,
                         IsReadonly: false,
+                        CheckFlags: TypeResolver.GetAccessibilityCheckFlags(setter.Modifiers),
                         Declaration: setter);
 
                 default:
@@ -654,6 +676,7 @@ public sealed partial class Checker
         var operand = current is PrefixUnaryExpressionSyntax inner
             ? CheckPrefixUnary(inner)
             : CheckExpression(current);
+        var operandExpression = current;
         for (var i = operators.Count - 1; i >= 0; i--)
         {
             var prefix = operators[i];
@@ -661,8 +684,17 @@ public sealed partial class Checker
             {
                 ReportVoidTruthiness(operand, prefix.Operand);
             }
+            else if (prefix.OperatorToken is SyntaxKind.PlusToken or SyntaxKind.MinusToken or SyntaxKind.TildeToken)
+            {
+                operand = CheckUnknownTypeWithReporter(operandExpression, operand);
+                if (prefix.OperatorToken == SyntaxKind.PlusToken)
+                {
+                    ReportUnaryPlusBigIntIfNeeded(operandExpression, operand);
+                }
+            }
 
             operand = ApplySimplePrefixUnary(prefix.OperatorToken, operand);
+            operandExpression = prefix;
         }
 
         return operand;
@@ -676,11 +708,20 @@ public sealed partial class Checker
             SyntaxKind.TypeOfKeyword or
             SyntaxKind.VoidKeyword;
 
-    private static TsType ApplySimplePrefixUnary(SyntaxKind operatorToken, TsType operand) =>
-        operatorToken switch
+    private static TsType ApplySimplePrefixUnary(SyntaxKind operatorToken, TsType operand)
+    {
+        if (operatorToken is SyntaxKind.MinusToken or SyntaxKind.TildeToken &&
+            MaybeTypeOfKind(operand, TypeFlags.BigIntLike))
+        {
+            return MaybeTypeOfKind(operand, TypeFlags.NumberLike)
+                ? NumberOrBigIntType
+                : PrimitiveType.BigInt;
+        }
+
+        return operatorToken switch
         {
             SyntaxKind.ExclamationToken => PrimitiveType.Boolean,
-            SyntaxKind.TypeOfKeyword => PrimitiveType.String,
+            SyntaxKind.TypeOfKeyword => TypeResolver.TypeOfType,
             SyntaxKind.VoidKeyword => PrimitiveType.Undefined,
             SyntaxKind.MinusToken when TypeRelations.Materialize(operand) is
                 LiteralType { BaseType.DisplayName: "number", Value: var numericValue } =>
@@ -690,4 +731,5 @@ public sealed partial class Checker
                     isFresh: true),
             _ => PrimitiveType.Number,
         };
+    }
 }

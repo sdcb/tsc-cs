@@ -14,8 +14,8 @@ public sealed class ObjectLiteralFastPathMatchingTests
         var diagnostics = TestCompiler.CompileDiagnosticsWithPositions(source);
 
         var diagnostic = Assert.Single(diagnostics, static item => item.Code == 2322);
-        Assert.Equal(3, diagnostic.Line);
-        Assert.Contains("名前", diagnostic.Message);
+        Assert.Equal((3, 23), (diagnostic.Line, diagnostic.Column));
+        Assert.Equal("Type 'number' is not assignable to type 'string'.", diagnostic.Message);
     }
 
     [Fact]
@@ -29,8 +29,8 @@ public sealed class ObjectLiteralFastPathMatchingTests
         var diagnostics = TestCompiler.CompileDiagnosticsWithPositions(source);
 
         var diagnostic = Assert.Single(diagnostics, static item => item.Code == 2322);
-        Assert.Equal(2, diagnostic.Line);
-        Assert.Contains("values", diagnostic.Message);
+        Assert.Equal((2, 48), (diagnostic.Line, diagnostic.Column));
+        Assert.Equal("Type 'string' is not assignable to type 'number'.", diagnostic.Message);
     }
 
     [Fact]

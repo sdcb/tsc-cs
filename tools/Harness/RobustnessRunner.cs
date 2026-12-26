@@ -487,13 +487,63 @@ internal static class RobustnessRunner
         }
     }
 
-    private static RobustnessToolInfo CreateToolInfo(string executable, bool usesDotnet) => new()
+    private static RobustnessToolInfo CreateToolInfo(string executable, bool usesDotnet)
     {
-        Executable = executable,
-        ExecutableBytes = new FileInfo(executable).Length,
-        ExecutableSha256 = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(executable))).ToLowerInvariant(),
-        UsesDotnet = usesDotnet,
-    };
+        var payload = BuildToolPayload(executable, usesDotnet);
+        return new RobustnessToolInfo
+        {
+            Executable = executable,
+            ExecutableBytes = new FileInfo(executable).Length,
+            ExecutableSha256 = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(executable))).ToLowerInvariant(),
+            UsesDotnet = usesDotnet,
+            Payload = payload.Entries,
+            PayloadDigest = payload.Digest,
+        };
+    }
+
+    private static (List<RobustnessPayloadEntry> Entries, string Digest) BuildToolPayload(
+        string executable,
+        bool usesDotnet)
+    {
+        var directory = Path.GetDirectoryName(executable)!;
+        var fileName = Path.GetFileName(executable);
+        var isManagedTscs = usesDotnet ||
+            fileName.Equals("tscs.exe", StringComparison.OrdinalIgnoreCase) ||
+            fileName.Equals("tscs.dll", StringComparison.OrdinalIgnoreCase);
+        var candidates = isManagedTscs
+            ? new[]
+            {
+                "tscs.exe",
+                "tscs.dll",
+                "TypeScriptCS.Core.dll",
+                "tscs.deps.json",
+                "tscs.runtimeconfig.json",
+            }
+            : new[] { fileName };
+        var entries = candidates
+            .Select(name => (Name: name, FullPath: Path.Combine(directory, name)))
+            .Where(static candidate => File.Exists(candidate.FullPath))
+            .OrderBy(static candidate => candidate.Name, StringComparer.Ordinal)
+            .Select(static candidate => new RobustnessPayloadEntry
+            {
+                Name = candidate.Name,
+                SizeBytes = new FileInfo(candidate.FullPath).Length,
+                Sha256 = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(candidate.FullPath))).ToLowerInvariant(),
+            })
+            .ToList();
+        var builder = new StringBuilder();
+        foreach (var entry in entries)
+        {
+            builder.Append(entry.Name)
+                .Append('\0')
+                .Append(entry.SizeBytes.ToString(CultureInfo.InvariantCulture))
+                .Append('\0')
+                .Append(entry.Sha256)
+                .Append('\n');
+        }
+
+        return (entries, Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(builder.ToString()))).ToLowerInvariant());
+    }
 
     private static string? DescribeFailure(RobustnessProcessResult oracle, RobustnessProcessResult candidate)
     {
@@ -771,6 +821,15 @@ internal sealed class RobustnessToolInfo
     public required long ExecutableBytes { get; init; }
     public required string ExecutableSha256 { get; init; }
     public required bool UsesDotnet { get; init; }
+    public required List<RobustnessPayloadEntry> Payload { get; init; }
+    public required string PayloadDigest { get; init; }
+}
+
+internal sealed class RobustnessPayloadEntry
+{
+    public required string Name { get; init; }
+    public required long SizeBytes { get; init; }
+    public required string Sha256 { get; init; }
 }
 
 internal sealed class RobustnessTotals

@@ -50,7 +50,7 @@ public sealed class CompilationTests
         Assert.True(result.HasErrors);
         var diagnostic = Assert.Single(result.Diagnostics);
         Assert.Equal(2322, diagnostic.Code);
-        Assert.Contains("not assignable to type 'Item'", diagnostic.Message);
+        Assert.Equal("Type 'string' is not assignable to type 'number'.", diagnostic.Message);
     }
 
     [Fact]

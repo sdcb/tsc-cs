@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Text;
 using System.Diagnostics;
 using System.Globalization;
+using System.Runtime.ExceptionServices;
 using TypeScriptCS.Diagnostics;
 using TypeScriptCS.Emit;
 using TypeScriptCS.Emit.SourceMap;
@@ -98,7 +99,7 @@ public sealed partial class Compiler
     {
         var source = SourceText.FromFile(filePath);
         var diagnostics = new DiagnosticBag();
-        var syntax = Parser.ParseSourceFile(source, diagnostics);
+        var syntax = ParseSourceFileRobust(source, diagnostics);
         var semantics = new Checker(syntax, diagnostics).Check();
         return new FileCompilation
         {
@@ -123,44 +124,72 @@ public sealed partial class Compiler
         var phaseStarted = totalStarted;
         var options = project.Options;
         var projectDiagnostics = CompilerOptionValidator.Validate(project);
-        var hasOptionErrors = projectDiagnostics.Any(static diagnostic => diagnostic.Severity == DiagnosticSeverity.Error);
-        var allProjectDiagnostics = projectDiagnostics.ToList();
+        var hasConfigFileProgramErrors = !string.IsNullOrEmpty(project.ConfigPath) &&
+            project.ConfigDiagnostics.Any(static diagnostic => diagnostic.Severity == DiagnosticSeverity.Error);
+        var hasOptionErrors =
+            projectDiagnostics.Any(static diagnostic => diagnostic.Severity == DiagnosticSeverity.Error) ||
+            hasConfigFileProgramErrors ||
+            project.ConfigDiagnostics.Any(static diagnostic =>
+                diagnostic.Severity == DiagnosticSeverity.Error &&
+                diagnostic.Code is 5023 or 5024 or 5025 or 6046);
+        var allProjectDiagnostics = project.ConfigDiagnostics
+            .Concat(projectDiagnostics)
+            .ToList();
         var validateOptionsElapsed = Stopwatch.GetElapsedTime(phaseStarted);
         // Checker resolves omitted/explicit values through the Effective* properties, keeping
         // CompilerProject.Options' raw omitted state intact.
         phaseStarted = Stopwatch.GetTimestamp();
         var moduleResolver = new ModuleResolver(options);
         var graph = ModuleGraph.Build(project, moduleResolver);
-        var typeReferenceDiagnostics = ExpandTripleSlashTypeReferences(graph, moduleResolver);
+        var rootDirDiagnostics = CollectRootDirDiagnostics(graph, project);
+        var deferredParseGrammarDiagnostics =
+            new Dictionary<SourceModule, List<Diagnostic>>(ReferenceEqualityComparer.Instance);
+        foreach (var module in graph.Modules)
+        {
+            var deferred = module.Diagnostics.ExtractParseGrammarDiagnostics();
+            if (deferred.Count > 0)
+            {
+                deferredParseGrammarDiagnostics[module] = deferred;
+            }
+
+            module.Diagnostics.MarkParseDiagnosticBoundary();
+        }
+
+        var typeReferenceDiagnostics = ExpandTripleSlashTypeReferences(graph, moduleResolver, options);
         var buildModuleGraphElapsed = Stopwatch.GetElapsedTime(phaseStarted);
         phaseStarted = Stopwatch.GetTimestamp();
         IReadOnlyList<string> referencedLibraries = options.NoLib
             ? Array.Empty<string>()
             : ModuleGraph.GetReferencedLibraries(graph.Modules);
+        var referenceLibraryDiagnostics = options.NoLib
+            ? new List<PendingReferenceTypeDiagnostic>()
+            : CollectReferenceLibraryDiagnostics(graph.Modules);
         var libraries = new BundledLibraryLoader(options, referencedLibraries);
         var resolveLibrariesElapsed = Stopwatch.GetElapsedTime(phaseStarted);
 
-        // `@ts-expect-error`/`@ts-ignore` can suppress grammar diagnostics (for example Lit's
-        // expected `accessor`/`declare` conflict). Strip those before classifying syntax-error
-        // modules or capturing ProgramDiagnosticState during BindModules; otherwise one expected
-        // parser error would disable semantic checking and runtime export elision for every file
-        // in the program. A final pass after checking still suppresses binder/checker diagnostics.
-        foreach (var module in graph.Modules)
-        {
-            module.Diagnostics.RemoveSuppressedByComments(module.Source);
-        }
-
-        var parseDiagnosticCounts = graph.Modules.ToDictionary(static module => module, static module => module.Diagnostics.Count);
+        var parseDiagnostics = graph.Modules.ToDictionary(
+            static module => module,
+            static module => module.Diagnostics.Diagnostics.ToArray());
+        var parseDiagnosticCounts = parseDiagnostics.ToDictionary(
+            static pair => pair.Key,
+            static pair => pair.Value.Length);
         var syntaxErrorModules = graph.Modules
             .Where(module => module.Diagnostics.Diagnostics.Any(static diagnostic =>
                 diagnostic.Severity == DiagnosticSeverity.Error &&
                 // TS1071 is a grammar modifier diagnostic emitted by the parser here;
                 // the pinned typescript-go reports it from the checker and continues semantic
                 // checking, so it must not discard read-only index signature write checks.
-                diagnostic.Code is not (1071 or 1319 or 2404 or 2483)))
+                // TS1024/1172/1175 are parser-emitted grammar diagnostics that pinned
+                // typescript-go reports from the checker while continuing semantic checks.
+                diagnostic.Code is not (1024 or 1071 or 1172 or 1175 or 1235 or 1243 or 1244 or 1253 or 1319 or 2404 or 2483)))
             .ToHashSet();
         ReportTypeReferenceDiagnostics(typeReferenceDiagnostics);
-        var moduleResolutionCodes = new HashSet<int> { 2306, 2307, 2732, 2834, 2835, 2882 };
+        ReportTypeReferenceDiagnostics(referenceLibraryDiagnostics);
+        ReportTypeReferenceDiagnostics(rootDirDiagnostics.Located);
+        allProjectDiagnostics.AddRange(rootDirDiagnostics.Global);
+        var preBindDiagnosticCounts = graph.Modules.ToDictionary(
+            static module => module,
+            static module => module.Diagnostics.Count);
         phaseStarted = Stopwatch.GetTimestamp();
         if (!hasOptionErrors)
         {
@@ -261,11 +290,39 @@ public sealed partial class Compiler
             hasOptionErrors,
             hasMissingCoreGlobals,
             syntaxErrorModules,
-            allProjectDiagnostics.Count);
+            allProjectDiagnostics.Count,
+            deferredParseGrammarDiagnostics.Count > 0);
         foreach (var module in graph.Modules)
         {
+            deferredParseGrammarDiagnostics.TryGetValue(module, out var deferredGrammarDiagnostics);
+            var checkerRunsForModule =
+                !hasOptionErrors &&
+                !(options.NoCheck || module.Syntax.IsNoCheck) &&
+                !(options.SkipLibCheck && module.IsDeclarationFile) &&
+                !hasMissingCoreGlobals &&
+                syntaxErrorModules.Count == 0;
             if (parallelModuleResults.TryGetValue(module, out var completedParallelModule))
             {
+                if (checkerRunsForModule && deferredGrammarDiagnostics is not null)
+                {
+                    completedParallelModule.Diagnostics.AppendRange(deferredGrammarDiagnostics);
+                }
+
+                if (options.NoCheck || module.Syntax.IsNoCheck)
+                {
+                    completedParallelModule.Diagnostics.ReplaceWith(parseDiagnostics[module]);
+                }
+
+                if (checkerRunsForModule && deferredGrammarDiagnostics is not null)
+                {
+                    completedParallelModule.Diagnostics.RemoveSuppressedByComments(
+                        module.Source,
+                        module.Syntax.CommentDirectives,
+                        reportUnused: false);
+                }
+
+                completedParallelModule.Diagnostics.SortAndDeduplicate();
+
                 checkedModules.Add(completedParallelModule);
                 continue;
             }
@@ -274,33 +331,67 @@ public sealed partial class Compiler
             {
                 // tsgo suppresses semantic diagnostics when configuration validation fails, but
                 // still parses files and emits JavaScript for valid source files.
+                if (checkerRunsForModule && deferredGrammarDiagnostics is not null)
+                {
+                    module.Diagnostics.AppendRange(deferredGrammarDiagnostics);
+                    module.Diagnostics.RemoveSuppressedByComments(
+                        module.Source,
+                        module.Syntax.CommentDirectives,
+                        reportUnused: false);
+                }
+
                 module.Diagnostics.SortAndDeduplicate();
                 var parseOnlySemantics = new SemanticModel(module.Syntax, module.Types, module.Values, module.Diagnostics, module.Imports);
                 checkedModules.Add((module, parseOnlySemantics, module.Diagnostics));
                 continue;
             }
 
+            if (options.NoCheck || module.Syntax.IsNoCheck)
+            {
+                // Provenance: pinned typescript-go internal/compiler/program.go
+                // getBindAndCheckDiagnosticsWithChecker skips diagnostics when a
+                // leading @ts-nocheck pragma disables checking for the file. Syntax
+                // diagnostics remain; checking still runs to populate symbols for
+                // emitted declarations and importers, then its diagnostics are dropped.
+                if (syntaxErrorModules.Contains(module))
+                {
+                    module.Diagnostics.ReplaceWith(parseDiagnostics[module]);
+                    module.Diagnostics.SortAndDeduplicate();
+                    var parseOnlySemantics = new SemanticModel(
+                        module.Syntax,
+                        module.Types,
+                        module.Values,
+                        module.Diagnostics,
+                        module.Imports);
+                    checkedModules.Add((module, parseOnlySemantics, module.Diagnostics));
+                    continue;
+                }
+
+                var noCheckSemantics = module.Checker.Check();
+                module.Diagnostics.ReplaceWith(parseDiagnostics[module]);
+                if (checkerRunsForModule && deferredGrammarDiagnostics is not null)
+                {
+                    module.Diagnostics.AppendRange(deferredGrammarDiagnostics);
+                    module.Diagnostics.RemoveSuppressedByComments(
+                        module.Source,
+                        module.Syntax.CommentDirectives,
+                        reportUnused: false);
+                }
+
+                module.Diagnostics.SortAndDeduplicate();
+                checkedModules.Add((module, noCheckSemantics, module.Diagnostics));
+                continue;
+            }
+
             SemanticModel semantics;
             if (syntaxErrorModules.Contains(module))
             {
-                // tsgo does not run semantic checking after syntax errors; discard diagnostics
-                // that binding may have added and expose the partial symbol model without checking.
-                // Module resolution diagnostics are produced by the program's import linking even
-                // when parsing failed, so retain those edge diagnostics.
-                var moduleResolutionDiagnostics = module.Diagnostics.Diagnostics
-                    .Skip(parseDiagnosticCounts[module])
-                    .Where(diagnostic => moduleResolutionCodes.Contains(diagnostic.Code))
-                    .ToArray();
-                module.Diagnostics.Truncate(parseDiagnosticCounts[module]);
-                foreach (var diagnostic in moduleResolutionDiagnostics)
-                {
-                    module.Diagnostics.Report(
-                        module.Source,
-                        diagnostic.Span,
-                        diagnostic.Severity,
-                        diagnostic.Code,
-                        diagnostic.Message);
-                }
+                // Provenance: pinned typescript-go internal/compiler/program.go
+                // GetDiagnosticsOfAnyProgram returns program syntax diagnostics without running
+                // binding, module linkage, or semantic checking when any file has a blocking
+                // syntax error. Discard binder/module-resolution diagnostics while preserving
+                // parser and program-level triple-slash diagnostics captured before binding.
+                module.Diagnostics.Truncate(preBindDiagnosticCounts[module]);
 
                 semantics = new SemanticModel(module.Syntax, module.Types, module.Values, module.Diagnostics, module.Imports);
             }
@@ -324,11 +415,20 @@ public sealed partial class Compiler
                     project,
                     graph,
                     moduleResolver,
-                    externalHelperModuleCache));
+                    externalHelperModuleCache,
+                    checkerRunsForModule ? deferredGrammarDiagnostics : null));
                 continue;
             }
+            if (checkerRunsForModule && deferredGrammarDiagnostics is not null)
+            {
+                module.Diagnostics.AppendRange(deferredGrammarDiagnostics);
+            }
+
             module.Diagnostics.SortAndDeduplicate();
-            module.Diagnostics.RemoveSuppressedByComments(module.Source);
+            module.Diagnostics.RemoveSuppressedByComments(
+                module.Source,
+                module.Syntax.CommentDirectives,
+                reportUnused: !syntaxErrorModules.Contains(module));
             checkedModules.Add((module, semantics, module.Diagnostics));
         }
         var checkModulesElapsed = Stopwatch.GetElapsedTime(phaseStarted);
@@ -352,20 +452,19 @@ public sealed partial class Compiler
             });
         }
 
-        var hasErrors = hasOptionErrors ||
-                        allProjectDiagnostics.Any(static diagnostic => diagnostic.Severity == DiagnosticSeverity.Error) ||
-                        files.Any(static file => file.Diagnostics.HasErrors);
+        var hasAnyDiagnostics = allProjectDiagnostics.Count > 0 ||
+            files.Any(static file => file.Diagnostics.Count > 0);
         var emitted = new List<string>();
         var emitSkipped = false;
         if (emit && !project.Options.NoEmit)
         {
-            if (hasErrors && project.Options.NoEmitOnError)
+            if (hasAnyDiagnostics && project.Options.NoEmitOnError)
             {
                 emitSkipped = true;
             }
             else
             {
-                emitSkipped = EmitFiles(project, files, emitted);
+                emitSkipped = EmitFiles(project, files, emitted, allProjectDiagnostics);
             }
         }
         var emitElapsed = Stopwatch.GetElapsedTime(phaseStarted);
@@ -415,9 +514,15 @@ public sealed partial class Compiler
     /// </summary>
     private static List<PendingReferenceTypeDiagnostic> ExpandTripleSlashTypeReferences(
         ModuleGraph graph,
-        ModuleResolver resolver)
+        ModuleResolver resolver,
+        CompilerOptions options)
     {
         var pendingDiagnostics = new List<PendingReferenceTypeDiagnostic>();
+        if (options.NoResolve)
+        {
+            return pendingDiagnostics;
+        }
+
         var context = graph.Context;
 
         for (var moduleIndex = 0; moduleIndex < context.Modules.Count; moduleIndex++)
@@ -455,7 +560,7 @@ public sealed partial class Compiler
                     continue;
                 }
 
-                EnsureGraphModule(context, resolved.FilePath, resolver);
+                EnsureGraphModule(context, resolved.FilePath, resolver, options);
             }
         }
 
@@ -475,7 +580,179 @@ public sealed partial class Compiler
         }
     }
 
-    private static void EnsureGraphModule(ModuleLinkContext context, string filePath, ModuleResolver resolver)
+    private static List<PendingReferenceTypeDiagnostic> CollectReferenceLibraryDiagnostics(
+        IReadOnlyList<SourceModule> modules)
+    {
+        var diagnostics = new List<PendingReferenceTypeDiagnostic>();
+        foreach (var module in modules)
+        {
+            foreach (var directive in ModuleGraph.GetReferencedLibraryDirectives(module))
+            {
+                if (BundledLibraryLoader.TryResolveReferenceLibrary(directive.Name, out _))
+                {
+                    continue;
+                }
+
+                // Provenance: pinned typescript-go internal/compiler/processingDiagnostic.go.
+                var libName = directive.Name.ToLowerInvariant();
+                var unqualifiedLibName = libName;
+                if (unqualifiedLibName.StartsWith("lib.", StringComparison.Ordinal))
+                {
+                    unqualifiedLibName = unqualifiedLibName[4..];
+                }
+
+                if (unqualifiedLibName.EndsWith(".d.ts", StringComparison.Ordinal))
+                {
+                    unqualifiedLibName = unqualifiedLibName[..^5];
+                }
+
+                var suggestion = BundledLibraryLoader.IsReferenceLibraryKey(unqualifiedLibName)
+                    ? string.Empty
+                    : BundledLibraryLoader.GetReferenceLibrarySpellingSuggestion(unqualifiedLibName);
+                diagnostics.Add(suggestion.Length > 0
+                    ? new PendingReferenceTypeDiagnostic(
+                        module,
+                        directive.Span,
+                        2727,
+                        DiagnosticMessages.Format(2727, libName, suggestion))
+                    : new PendingReferenceTypeDiagnostic(
+                        module,
+                        directive.Span,
+                        2726,
+                        DiagnosticMessages.Format(2726, libName)));
+            }
+        }
+
+        return diagnostics;
+    }
+
+    private static (List<PendingReferenceTypeDiagnostic> Located, List<Diagnostic> Global)
+        CollectRootDirDiagnostics(ModuleGraph graph, CompilerProject project)
+    {
+        var located = new List<PendingReferenceTypeDiagnostic>();
+        var global = new List<Diagnostic>();
+        var options = project.Options;
+        string? rootDirectory;
+        if (options.RootDir is not null)
+        {
+            rootDirectory = Path.GetFullPath(
+                Path.IsPathRooted(options.RootDir)
+                    ? options.RootDir
+                    : Path.Combine(project.Directory, options.RootDir));
+        }
+        else if (!string.IsNullOrEmpty(project.ConfigPath) &&
+                 (!string.IsNullOrEmpty(options.OutDir) ||
+                  options.HasCompositeOrDeclaration && !string.IsNullOrEmpty(options.DeclarationDir)))
+        {
+            rootDirectory = Path.GetFullPath(project.Directory);
+        }
+        else
+        {
+            return (located, global);
+        }
+
+        var comparison = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+        var comparer = OperatingSystem.IsWindows()
+            ? StringComparer.OrdinalIgnoreCase
+            : StringComparer.Ordinal;
+        var normalizedRoot = rootDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var rootPrefix = normalizedRoot + Path.DirectorySeparatorChar;
+        var rootFiles = new HashSet<string>(
+            project.SourceFiles.Select(PathUtilities.GetFullPath),
+            comparer);
+        var inclusionReasons = new Dictionary<string, string>(comparer);
+        foreach (var pair in project.FileInclusionReasons)
+        {
+            inclusionReasons[PathUtilities.GetFullPath(pair.Key)] = pair.Value;
+        }
+
+        var incomingImports = new Dictionary<string, (SourceModule Importer, ModuleEdge Edge)>(comparer);
+        foreach (var module in graph.Modules)
+        {
+            foreach (var edge in module.Edges.Values)
+            {
+                if (edge.Resolution?.FilePath is { } resolvedPath)
+                {
+                    incomingImports.TryAdd(PathUtilities.GetFullPath(resolvedPath), (module, edge));
+                }
+            }
+        }
+
+        foreach (var module in graph.Modules)
+        {
+            if (module.IsDeclarationFile || project.TypeDirectiveFiles.Contains(module.FilePath))
+            {
+                continue;
+            }
+
+            var fullPath = PathUtilities.GetFullPath(module.FilePath);
+            if (string.Equals(fullPath, normalizedRoot, comparison) ||
+                fullPath.StartsWith(rootPrefix, comparison))
+            {
+                continue;
+            }
+
+            // Provenance: pinned typescript-go internal/compiler/program.go
+            // checkSourceFilesBelongToPath and processingDiagnostic.go file include chains.
+            var displayPath = fullPath.Replace('\\', '/');
+            var displayRoot = rootDirectory.Replace('\\', '/');
+            var message = DiagnosticMessages.Format(6059, displayPath, displayRoot);
+            var reasons = new List<string>();
+            var hasImport = incomingImports.TryGetValue(fullPath, out var incoming);
+            if (hasImport)
+            {
+                reasons.Add(DiagnosticMessages.Format(
+                    1393,
+                    incoming.Edge.RawSpecifier,
+                    PathUtilities.GetFullPath(incoming.Importer.FilePath).Replace('\\', '/')));
+            }
+
+            if (rootFiles.Contains(fullPath))
+            {
+                reasons.Add(inclusionReasons.TryGetValue(fullPath, out var reason) &&
+                    !string.IsNullOrWhiteSpace(reason)
+                    ? reason
+                    : DiagnosticMessages.Format(1409));
+            }
+
+            if (reasons.Count > 0 && (!hasImport || reasons.Count > 1))
+            {
+                message += "\n  " + DiagnosticMessages.Format(1430);
+                foreach (var reason in reasons)
+                {
+                    message += "\n    " + reason;
+                }
+            }
+
+            if (hasImport)
+            {
+                located.Add(new PendingReferenceTypeDiagnostic(
+                    incoming.Importer,
+                    incoming.Edge.SpecifierSpan,
+                    6059,
+                    message));
+            }
+            else
+            {
+                global.Add(new Diagnostic(
+                    string.Empty,
+                    default,
+                    DiagnosticSeverity.Error,
+                    6059,
+                    message));
+            }
+        }
+
+        return (located, global);
+    }
+
+    private static void EnsureGraphModule(
+        ModuleLinkContext context,
+        string filePath,
+        ModuleResolver resolver,
+        CompilerOptions options)
     {
         var normalizedPath = PathUtilities.GetFullPath(filePath);
         if (context.GetModule(normalizedPath) is not null)
@@ -488,7 +765,7 @@ public sealed partial class Compiler
             ? SourceText.FromString("export {};\n", normalizedPath)
             : SourceText.FromFile(normalizedPath);
         var diagnostics = new DiagnosticBag();
-        var syntax = Parser.ParseSourceFile(source, diagnostics);
+        var syntax = ParseSourceFileRobust(source, diagnostics);
         var module = new SourceModule(normalizedPath, source, syntax, diagnostics)
         {
             ImpliedNodeFormat = resolver.GetFileModuleFormat(normalizedPath),
@@ -502,14 +779,20 @@ public sealed partial class Compiler
         var directory = Path.GetDirectoryName(normalizedPath);
         if (!string.IsNullOrEmpty(directory))
         {
-            foreach (var pathText in ModuleGraph.EnumerateReferencePathDirectives(source))
+            foreach (var directive in ModuleGraph.EnumerateReferencePathDirectiveSpans(source))
             {
-                var referencedPath = Path.GetFullPath(Path.Combine(
-                    directory,
-                    pathText.Replace('/', Path.DirectorySeparatorChar)));
-                if (File.Exists(referencedPath))
+                var resolution = ModuleGraph.ResolveReferencePath(directory, directive.PathText, options);
+                if (resolution.FilePath is not null)
                 {
-                    EnsureGraphModule(context, referencedPath, resolver);
+                    EnsureGraphModule(context, resolution.FilePath, resolver, options);
+                }
+                else if (!options.NoCheck && !syntax.IsNoCheck)
+                {
+                    module.Diagnostics.ReportError(
+                        source,
+                        directive.PathSpan,
+                        resolution.Code,
+                        resolution.Message);
                 }
             }
         }
@@ -542,7 +825,7 @@ public sealed partial class Compiler
                 statement is ImportDeclarationSyntax or ImportEqualsDeclarationSyntax);
             if (resolution is not null)
             {
-                EnsureGraphModule(context, resolution.FilePath, resolver);
+                EnsureGraphModule(context, resolution.FilePath, resolver, options);
             }
         }
     }
@@ -887,18 +1170,192 @@ public sealed partial class Compiler
         CompilerProject project,
         ModuleGraph graph,
         ModuleResolver moduleResolver,
-        Dictionary<string, SourceModule?>? externalHelperModuleCache)
+        Dictionary<string, SourceModule?>? externalHelperModuleCache,
+        IReadOnlyList<Diagnostic>? deferredParseGrammarDiagnostics = null)
     {
-        var semantics = module.Checker.Check();
+        var semantics = HasDeepStructuredStatements(module.Syntax.Statements)
+            ? RunOnLargeStack(module.Checker.Check)
+            : module.Checker.Check();
         ReportExternalHelperDiagnostics(
             module,
             project,
             graph.Context,
             moduleResolver,
             externalHelperModuleCache);
+        if (deferredParseGrammarDiagnostics is not null)
+        {
+            module.Diagnostics.AppendRange(deferredParseGrammarDiagnostics);
+        }
+
         module.Diagnostics.SortAndDeduplicate();
-        module.Diagnostics.RemoveSuppressedByComments(module.Source);
+        module.Diagnostics.RemoveSuppressedByComments(
+            module.Source,
+            module.Syntax.CommentDirectives,
+            reportUnused: true);
         return (module, semantics, module.Diagnostics);
+    }
+
+    private static T RunOnLargeStack<T>(Func<T> action)
+    {
+        T? result = default;
+        ExceptionDispatchInfo? failure = null;
+        var thread = new Thread(
+            () =>
+            {
+                try
+                {
+                    result = action();
+                }
+                catch (Exception exception)
+                {
+                    failure = ExceptionDispatchInfo.Capture(exception);
+                }
+            },
+            32 * 1024 * 1024)
+        {
+            IsBackground = true,
+            Name = "tscs deep statement checker",
+        };
+        thread.Start();
+        thread.Join();
+        failure?.Throw();
+        return result!;
+    }
+
+    internal static SourceFileSyntax ParseSourceFileRobust(SourceText source, DiagnosticBag diagnostics)
+    {
+        if (HasDeepDelimiterNesting(source))
+        {
+            return RunOnLargeStack(() => Parser.ParseSourceFile(source, diagnostics));
+        }
+
+        return Parser.ParseSourceFile(source, diagnostics);
+    }
+
+    private static bool HasDeepDelimiterNesting(SourceText source)
+    {
+        if (source.Length < 1024)
+        {
+            return false;
+        }
+
+        var depth = 0;
+        foreach (var value in source.Memory.Span)
+        {
+            if (value is (byte)'{' or (byte)'(' or (byte)'[')
+            {
+                if (++depth >= 128)
+                {
+                    return true;
+                }
+            }
+            else if (value is (byte)'}' or (byte)')' or (byte)']' && depth > 0)
+            {
+                depth--;
+            }
+        }
+
+        return false;
+    }
+
+    // The semantic statement walker uses the normal stack for nested control-flow
+    // checking. Ordinary files stay on the caller's stack; unusually deep but valid
+    // statement nesting gets bounded extra stack so checking does not abort the process.
+    private static bool HasDeepStructuredStatements(
+        IReadOnlyList<StatementSyntax> statements,
+        int threshold = 128)
+    {
+        var pending = new Stack<(StatementSyntax Statement, int Depth)>();
+        for (var index = statements.Count - 1; index >= 0; index--)
+        {
+            pending.Push((statements[index], 1));
+        }
+
+        while (pending.Count > 0)
+        {
+            var (statement, depth) = pending.Pop();
+            if (depth >= threshold)
+            {
+                return true;
+            }
+
+            switch (statement)
+            {
+                case BlockSyntax block:
+                    Push(block.Statements, depth + 1);
+                    break;
+                case IfStatementSyntax ifStatement:
+                    pending.Push((ifStatement.ThenStatement, depth + 1));
+                    if (ifStatement.ElseStatement is not null)
+                    {
+                        pending.Push((ifStatement.ElseStatement, depth + 1));
+                    }
+
+                    break;
+                case WhileStatementSyntax whileStatement:
+                    pending.Push((whileStatement.Statement, depth + 1));
+                    break;
+                case DoStatementSyntax doStatement:
+                    pending.Push((doStatement.Statement, depth + 1));
+                    break;
+                case ForStatementSyntax forStatement:
+                    pending.Push((forStatement.Statement, depth + 1));
+                    break;
+                case ForInStatementSyntax forInStatement:
+                    pending.Push((forInStatement.Statement, depth + 1));
+                    break;
+                case ForOfStatementSyntax forOfStatement:
+                    pending.Push((forOfStatement.Statement, depth + 1));
+                    break;
+                case WithStatementSyntax withStatement:
+                    pending.Push((withStatement.Statement, depth + 1));
+                    break;
+                case LabeledStatementSyntax labeledStatement:
+                    pending.Push((labeledStatement.Statement, depth + 1));
+                    break;
+                case TryStatementSyntax tryStatement:
+                    pending.Push((tryStatement.TryBlock, depth + 1));
+                    if (tryStatement.CatchClause is { } catchClause)
+                    {
+                        pending.Push((catchClause.Block, depth + 1));
+                    }
+
+                    if (tryStatement.FinallyBlock is { } finallyBlock)
+                    {
+                        pending.Push((finallyBlock, depth + 1));
+                    }
+
+                    break;
+                case SwitchStatementSyntax switchStatement:
+                    foreach (var clause in switchStatement.Clauses)
+                    {
+                        Push(clause.Statements, depth + 1);
+                    }
+
+                    break;
+                case ModuleDeclarationSyntax moduleDeclaration:
+                    if (moduleDeclaration.ModuleBlock is { } moduleBlock)
+                    {
+                        Push(moduleBlock.Statements, depth + 1);
+                    }
+                    else if (moduleDeclaration.Body is StatementSyntax nestedStatement)
+                    {
+                        pending.Push((nestedStatement, depth + 1));
+                    }
+
+                    break;
+            }
+
+            void Push(IReadOnlyList<StatementSyntax> children, int childDepth)
+            {
+                for (var index = children.Count - 1; index >= 0; index--)
+                {
+                    pending.Push((children[index], childDepth));
+                }
+            }
+        }
+
+        return false;
     }
 
     /// <summary>
@@ -917,13 +1374,16 @@ public sealed partial class Compiler
         bool hasOptionErrors,
         bool hasMissingCoreGlobals,
         IReadOnlySet<SourceModule> syntaxErrorModules,
-        int projectDiagnosticCount)
+        int projectDiagnosticCount,
+        bool hasDeferredParseGrammarDiagnostics)
     {
         var results = new Dictionary<
             SourceModule,
             (SourceModule Module, SemanticModel Semantics, DiagnosticBag Diagnostics)>(
             ReferenceEqualityComparer.Instance);
         if (hasOptionErrors ||
+            project.Options.NoCheck ||
+            hasDeferredParseGrammarDiagnostics ||
             hasMissingCoreGlobals ||
             projectDiagnosticCount != 0 ||
             syntaxErrorModules.Count != 0 ||
@@ -1171,24 +1631,32 @@ public sealed partial class Compiler
             _ => false,
         };
 
-    private static bool EmitFiles(CompilerProject project, IReadOnlyList<FileCompilation> files, List<string> emitted)
+    private static bool EmitFiles(
+        CompilerProject project,
+        IReadOnlyList<FileCompilation> files,
+        List<string> emitted,
+        List<Diagnostic> projectDiagnostics)
     {
         var utf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
         var projectFileIndex = DeclarationEmitter.BuildProjectFileIndex(files.Select(static file => file.Syntax));
         var emissionRoot = GetEmissionRoot(project, files);
         var relativePaths = files.Select(file => Path.GetRelativePath(emissionRoot, file.Source.FilePath)).ToArray();
         var resolveJsonModule = project.Options.ResolveJsonModule != false;
+        var collisionAnalysis = AnalyzeOutputCollisions(project, files, relativePaths, resolveJsonModule);
+        projectDiagnostics.AddRange(collisionAnalysis.Diagnostics);
+        var blockedOutputPaths = collisionAnalysis.BlockedPaths;
+        var hasCollisions = blockedOutputPaths.Count > 0;
         var moduleResolver = new ModuleResolver(project.Options);
         var javaScriptOptionsCache = new ConcurrentDictionary<string, Lazy<JavaScriptEmitOptions>>(StringComparer.Ordinal);
         var outputDirectories = new OutputDirectoryCache();
         var emitSkipped = false;
         var maxDegree = Math.Min(Environment.ProcessorCount, files.Count);
         if (files.Count <= 1 || maxDegree <= 1 ||
-            !HasUniqueOutputPaths(project, files, relativePaths, resolveJsonModule))
+            hasCollisions)
         {
             for (var index = 0; index < files.Count; index++)
             {
-                var result = GenerateFileEmit(
+                var result = GenerateFileEmitWithSufficientStack(
                     project,
                     files[index],
                     relativePaths[index],
@@ -1197,11 +1665,11 @@ public sealed partial class Compiler
                     moduleResolver,
                     javaScriptOptionsCache,
                     outputDirectories);
-                WriteFileEmit(result, emitted, utf8);
+                WriteFileEmit(result, emitted, utf8, blockedOutputPaths, project.Options.EmitBOM);
                 emitSkipped |= result.Skipped;
             }
 
-            return emitSkipped;
+            return emitSkipped || hasCollisions;
         }
 
         return EmitFilesInParallel(
@@ -1216,7 +1684,8 @@ public sealed partial class Compiler
             maxDegree,
             utf8,
             emitted,
-            emitSkipped);
+            emitSkipped,
+            blockedOutputPaths);
     }
 
     private static bool EmitFilesInParallel(
@@ -1231,7 +1700,8 @@ public sealed partial class Compiler
         int maxDegree,
         UTF8Encoding utf8,
         List<string> emitted,
-        bool emitSkipped)
+        bool emitSkipped,
+        IReadOnlySet<string> blockedOutputPaths)
     {
         // Output path uniqueness was checked above. Generate a bounded batch in parallel,
         // then write it in source order on this thread to avoid concurrent directory
@@ -1249,7 +1719,7 @@ public sealed partial class Compiler
                 offset =>
                 {
                     var fileIndex = batchStart + offset;
-                    batchResults[offset] = GenerateFileEmit(
+                    batchResults[offset] = GenerateFileEmitWithSufficientStack(
                         project,
                         files[fileIndex],
                         relativePaths[fileIndex],
@@ -1264,13 +1734,47 @@ public sealed partial class Compiler
             {
                 var result = batchResults[offset];
                 var paths = new List<string>(result.Artifacts.Count);
-                WriteFileEmit(result, paths, utf8);
+                WriteFileEmit(result, paths, utf8, blockedOutputPaths, project.Options.EmitBOM);
                 emitted.AddRange(paths);
                 emitSkipped |= result.Skipped;
             }
         }
 
         return emitSkipped;
+    }
+
+    private static FileEmitResult GenerateFileEmitWithSufficientStack(
+        CompilerProject project,
+        FileCompilation file,
+        string relativePath,
+        Dictionary<string, SourceFileSyntax> projectFileIndex,
+        bool resolveJsonModule,
+        ModuleResolver moduleResolver,
+        ConcurrentDictionary<string, Lazy<JavaScriptEmitOptions>> javaScriptOptionsCache,
+        OutputDirectoryCache outputDirectories)
+    {
+        if (!HasDeepStructuredStatements(file.Syntax.Statements))
+        {
+            return GenerateFileEmit(
+                project,
+                file,
+                relativePath,
+                projectFileIndex,
+                resolveJsonModule,
+                moduleResolver,
+                javaScriptOptionsCache,
+                outputDirectories);
+        }
+
+        return RunOnLargeStack(() => GenerateFileEmit(
+            project,
+            file,
+            relativePath,
+            projectFileIndex,
+            resolveJsonModule,
+            moduleResolver,
+            javaScriptOptionsCache,
+            outputDirectories));
     }
 
     private sealed record EmitArtifact(string Path, string? Text, byte[]? Bytes);
@@ -1309,7 +1813,7 @@ public sealed partial class Compiler
         for (var index = 0; index < files.Count; index++)
         {
             var file = files[index];
-            if (file.IsDeclarationFile)
+            if (file.IsDeclarationFile || project.TypeDirectiveFiles.Contains(file.Source.FilePath))
             {
                 continue;
             }
@@ -1346,7 +1850,7 @@ public sealed partial class Compiler
                 }
             }
 
-            if (project.Options.Declaration || project.Options.EmitDeclarationOnly)
+            if (project.Options.Declaration || project.Options.Composite == true)
             {
                 var declarationOutputDirectory = outputDirectory;
                 if (project.Options.DeclarationDir is not null)
@@ -1370,6 +1874,146 @@ public sealed partial class Compiler
         return true;
     }
 
+    private sealed record OutputCollisionAnalysis(
+        HashSet<string> BlockedPaths,
+        List<Diagnostic> Diagnostics);
+
+    private static OutputCollisionAnalysis AnalyzeOutputCollisions(
+        CompilerProject project,
+        IReadOnlyList<FileCompilation> files,
+        string[] relativePaths,
+        bool resolveJsonModule)
+    {
+        var comparison = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var blockedPaths = new HashSet<string>(comparison);
+        var inputPaths = new HashSet<string>(files.Select(file => PathUtilities.GetFullPath(file.Source.FilePath)), comparison);
+        var outputOwners = new Dictionary<string, List<FileCompilation>>(comparison);
+        var inputOverwritePaths = new HashSet<string>(comparison);
+
+        void Register(string path, FileCompilation file, bool checkInputOverwrite = true)
+        {
+            var fullPath = PathUtilities.GetFullPath(path);
+            if (!outputOwners.TryGetValue(fullPath, out var owners))
+            {
+                outputOwners[fullPath] = owners = [];
+            }
+
+            if (!owners.Contains(file))
+            {
+                owners.Add(file);
+            }
+
+            if (checkInputOverwrite && inputPaths.Contains(fullPath))
+            {
+                inputOverwritePaths.Add(fullPath);
+            }
+        }
+
+        for (var index = 0; index < files.Count; index++)
+        {
+            var file = files[index];
+            if (file.IsDeclarationFile || project.TypeDirectiveFiles.Contains(file.Source.FilePath))
+            {
+                continue;
+            }
+
+            var relative = relativePaths[index];
+            if (file.IsJsonFile)
+            {
+                if (resolveJsonModule && project.Options.OutDir is not null)
+                {
+                    var jsonOutputPath = Path.Combine(project.Options.OutDir, relative);
+                    var sameAsInput = comparison.Equals(
+                        PathUtilities.GetFullPath(jsonOutputPath),
+                        PathUtilities.GetFullPath(file.Source.FilePath));
+                    if (!sameAsInput)
+                    {
+                        Register(jsonOutputPath, file);
+                    }
+                }
+
+                continue;
+            }
+
+            var relativeOutputDirectory = Path.GetDirectoryName(relative);
+            var outputDirectory = project.Options.OutDir is null
+                ? Path.GetDirectoryName(file.Source.FilePath)!
+                : project.Options.OutDir;
+            if (project.Options.OutDir is not null && !string.IsNullOrEmpty(relativeOutputDirectory))
+            {
+                outputDirectory = Path.Combine(outputDirectory, relativeOutputDirectory);
+            }
+
+            var baseName = Path.GetFileNameWithoutExtension(relative);
+            if (!project.Options.EmitDeclarationOnly)
+            {
+                var generatedFileName = baseName + GetJavaScriptOutputExtension(file.Source.FilePath, project.Options);
+                Register(Path.Combine(outputDirectory, generatedFileName), file);
+                if (project.Options.SourceMap)
+                {
+                    Register(Path.Combine(outputDirectory, generatedFileName + ".map"), file);
+                }
+            }
+
+            if (project.Options.Declaration || project.Options.Composite == true)
+            {
+                var declarationOutputDirectory = outputDirectory;
+                if (project.Options.DeclarationDir is not null)
+                {
+                    declarationOutputDirectory = project.Options.DeclarationDir;
+                    if (!string.IsNullOrEmpty(relativeOutputDirectory))
+                    {
+                        declarationOutputDirectory = Path.Combine(declarationOutputDirectory, relativeOutputDirectory);
+                    }
+                }
+
+                var declarationFileName = baseName + GetDeclarationOutputExtension(file.Source.FilePath);
+                Register(Path.Combine(declarationOutputDirectory, declarationFileName), file);
+                if (project.Options.DeclarationMap)
+                {
+                    Register(Path.Combine(declarationOutputDirectory, declarationFileName + ".map"), file);
+                }
+            }
+        }
+
+        var diagnostics = new List<Diagnostic>();
+        foreach (var path in inputOverwritePaths)
+        {
+            blockedPaths.Add(path);
+            diagnostics.Add(new Diagnostic(
+                string.Empty,
+                default,
+                DiagnosticSeverity.Error,
+                5055,
+                DiagnosticMessages.Format(5055, path.Replace('\\', '/'))));
+        }
+
+        foreach (var (path, owners) in outputOwners)
+        {
+            if (owners.Count <= 1)
+            {
+                continue;
+            }
+
+            blockedPaths.Add(path);
+            diagnostics.Add(new Diagnostic(
+                string.Empty,
+                default,
+                DiagnosticSeverity.Error,
+                5056,
+                DiagnosticMessages.Format(5056, path.Replace('\\', '/'))));
+        }
+
+        diagnostics.Sort(static (left, right) =>
+        {
+            var codeComparison = left.Code.CompareTo(right.Code);
+            return codeComparison != 0
+                ? codeComparison
+                : string.CompareOrdinal(left.Message, right.Message);
+        });
+        return new OutputCollisionAnalysis(blockedPaths, diagnostics);
+    }
+
     private static FileEmitResult GenerateFileEmit(
         CompilerProject project,
         FileCompilation file,
@@ -1381,28 +2025,49 @@ public sealed partial class Compiler
         OutputDirectoryCache outputDirectories)
     {
         var artifacts = new List<EmitArtifact>(2);
-        if (file.IsDeclarationFile)
+        if (file.IsDeclarationFile || project.TypeDirectiveFiles.Contains(file.Source.FilePath))
         {
             return new FileEmitResult(artifacts, Skipped: false);
         }
 
         if (file.IsJsonFile)
         {
-            if (resolveJsonModule && project.Options.OutDir is not null)
+            // Provenance: pinned typescript-go internal/compiler/emitter.go and
+            // program.go select EmitOnlyDts for emitDeclarationOnly and do not schedule
+            // JSON source files as copy artifacts in that mode.
+            if (!project.Options.EmitDeclarationOnly &&
+                resolveJsonModule &&
+                project.Options.OutDir is not null)
             {
                 var jsonOutputPath = Path.Combine(project.Options.OutDir, relative);
                 EnsureOutputDirectory(Path.GetDirectoryName(jsonOutputPath)!, outputDirectories);
                 if (!string.Equals(PathUtilities.GetFullPath(jsonOutputPath), PathUtilities.GetFullPath(file.Source.FilePath), StringComparison.OrdinalIgnoreCase))
                 {
-                    var jsonBytes = File.ReadAllBytes(file.Source.FilePath);
-                    if (jsonBytes.Length > 0 && jsonBytes[^1] != (byte)'\n')
+                    // Provenance: pinned typescript-go internal/printer/printer.go
+                    // emitSourceFile prints JSON source tokens in place, then the emitter
+                    // appends one configured newline. Preserve the authored layout instead
+                    // of reformatting the parsed JSON object graph.
+                    var contentLength = file.Source.Length;
+                    while (contentLength > 0 && file.Source[contentLength - 1] is (byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n')
                     {
-                        var terminated = new byte[jsonBytes.Length + 1];
-                        jsonBytes.CopyTo(terminated, 0);
-                        terminated[^1] = (byte)'\n';
-                        jsonBytes = terminated;
+                        contentLength--;
                     }
 
+                    var newLine = string.Equals(project.Options.NewLine, "crlf", StringComparison.OrdinalIgnoreCase)
+                        ? "\r\n"
+                        : "\n";
+                    var newLineBytes = Encoding.UTF8.GetBytes(newLine);
+                    var bomLength = project.Options.EmitBOM ? 3 : 0;
+                    var jsonBytes = new byte[bomLength + contentLength + newLineBytes.Length];
+                    if (bomLength != 0)
+                    {
+                        jsonBytes[0] = 0xEF;
+                        jsonBytes[1] = 0xBB;
+                        jsonBytes[2] = 0xBF;
+                    }
+
+                    file.Source.Bytes[..contentLength].CopyTo(jsonBytes.AsSpan(bomLength));
+                    newLineBytes.CopyTo(jsonBytes.AsSpan(bomLength + contentLength));
                     artifacts.Add(new EmitArtifact(jsonOutputPath, Text: null, Bytes: jsonBytes));
                 }
                 else
@@ -1434,7 +2099,7 @@ public sealed partial class Compiler
                 moduleResolver.GetJavaScriptEmitModuleKind(file.Source.FilePath),
                 static (moduleKind, options) => CreateLazyJavaScriptEmitOptions(moduleKind, options),
                 project.Options).Value;
-            if (project.Options.SourceMap)
+            if (project.Options.SourceMap || project.Options.InlineSourceMap)
             {
                 var sourceContent = project.Options.InlineSources ? file.Source.ToString(new TextSpan(0, file.Source.Length)) : null;
                 var emitResult = new JavaScriptEmitter(javaScriptOptions, file.Semantics).EmitWithSourceMap(
@@ -1444,10 +2109,13 @@ public sealed partial class Compiler
                     sourceContent,
                     project.Options.InlineSources);
                 artifacts.Add(new EmitArtifact(javaScriptPath, emitResult.JavaScript, Bytes: null));
-                artifacts.Add(new EmitArtifact(
-                    Path.Combine(outputDirectory, emitResult.SourceMapFileName),
-                    emitResult.SourceMap,
-                    Bytes: null));
+                if (!project.Options.InlineSourceMap)
+                {
+                    artifacts.Add(new EmitArtifact(
+                        Path.Combine(outputDirectory, emitResult.SourceMapFileName),
+                        emitResult.SourceMap,
+                        Bytes: null));
+                }
             }
             else
             {
@@ -1458,7 +2126,7 @@ public sealed partial class Compiler
             }
         }
 
-        if (project.Options.Declaration || project.Options.EmitDeclarationOnly)
+        if (project.Options.Declaration || project.Options.Composite == true)
         {
             var declarationOutputDirectory = outputDirectory;
             if (project.Options.DeclarationDir is not null)
@@ -1486,7 +2154,8 @@ public sealed partial class Compiler
                     project.Options.Module,
                     resolveJsonModule,
                     moduleResolver,
-                    file.Diagnostics).EmitWithSourceMap(
+                    file.Diagnostics,
+                    project.Options.NewLine).EmitWithSourceMap(
                     file.Syntax,
                     declarationFileName,
                     declarationSourcePathInMap);
@@ -1518,7 +2187,8 @@ public sealed partial class Compiler
                     project.Options.Module,
                     resolveJsonModule,
                     moduleResolver,
-                    file.Diagnostics).Emit(file.Syntax);
+                    file.Diagnostics,
+                    project.Options.NewLine).Emit(file.Syntax);
                 if (file.Diagnostics.Count > declarationDiagnosticCount)
                 {
                     file.Diagnostics.SortAndDeduplicate();
@@ -1536,17 +2206,40 @@ public sealed partial class Compiler
         outputDirectories.Ensure(directory);
     }
 
-    private static void WriteFileEmit(FileEmitResult result, List<string> emitted, UTF8Encoding utf8)
+    private static void WriteFileEmit(
+        FileEmitResult result,
+        List<string> emitted,
+        UTF8Encoding utf8,
+        IReadOnlySet<string> blockedOutputPaths,
+        bool emitBom)
     {
         foreach (var artifact in result.Artifacts)
         {
+            if (blockedOutputPaths.Contains(PathUtilities.GetFullPath(artifact.Path)))
+            {
+                continue;
+            }
+
             if (artifact.Bytes is not null)
             {
                 File.WriteAllBytes(artifact.Path, artifact.Bytes);
             }
             else if (artifact.Text is not null)
             {
-                File.WriteAllText(artifact.Path, artifact.Text, utf8);
+                if (emitBom && !artifact.Path.EndsWith(".map", StringComparison.OrdinalIgnoreCase))
+                {
+                    var textBytes = utf8.GetBytes(artifact.Text);
+                    var bytes = new byte[textBytes.Length + 3];
+                    bytes[0] = 0xEF;
+                    bytes[1] = 0xBB;
+                    bytes[2] = 0xBF;
+                    Buffer.BlockCopy(textBytes, 0, bytes, 3, textBytes.Length);
+                    File.WriteAllBytes(artifact.Path, bytes);
+                }
+                else
+                {
+                    File.WriteAllText(artifact.Path, artifact.Text, utf8);
+                }
             }
 
             emitted.Add(artifact.Path);
@@ -1561,12 +2254,18 @@ public sealed partial class Compiler
             // Provenance: core.CompilerOptions.ShouldPreserveConstEnums treats isolatedModules
             // (including verbatimModuleSyntax) as an implicit request to retain const enums.
             PreserveConstEnums = options.PreserveConstEnums == true || options.EffectiveIsolatedModules,
+            InlineConstEnums = !options.EffectiveIsolatedModules,
             NoEmitHelpers = options.NoEmitHelpers,
             ImportHelpers = options.ImportHelpers,
             RewriteRelativeImportExtensions = options.RewriteRelativeImportExtensions,
             EmitDecoratorMetadata = options.EffectiveEmitDecoratorMetadata,
             SourceRoot = options.SourceRoot ?? string.Empty,
             MapRoot = options.MapRoot ?? string.Empty,
+            InlineSourceMap = options.InlineSourceMap,
+            RemoveComments = options.RemoveComments,
+            NewLine = string.Equals(options.NewLine, "crlf", StringComparison.OrdinalIgnoreCase)
+                ? "\r\n"
+                : "\n",
             Jsx = options.Jsx,
             JsxFactory = options.JsxFactory,
             JsxFragmentFactory = options.JsxFragmentFactory,
@@ -1711,8 +2410,15 @@ public sealed partial class Compiler
         var root = project.Options.RootDir;
         if (root is null)
         {
+            if (!string.IsNullOrEmpty(project.ConfigPath))
+            {
+                return project.Directory;
+            }
+
             var sourceFiles = files
-                .Where(static file => !file.IsDeclarationFile && !file.IsJsonFile)
+                .Where(file =>
+                    !file.IsDeclarationFile &&
+                    !project.TypeDirectiveFiles.Contains(file.Source.FilePath))
                 .Select(static file => file.Source.FilePath)
                 .ToArray();
             root = sourceFiles.Length > 0

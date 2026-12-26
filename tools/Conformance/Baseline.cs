@@ -74,7 +74,7 @@ internal static class DiagnosticTextParser
     }
 
     internal static bool SequencesEqual(IReadOnlyList<DiagnosticRecord> left, IReadOnlyList<DiagnosticRecord> right) =>
-        SortCanonical(left).SequenceEqual(SortCanonical(right));
+        left.SequenceEqual(right);
 
     internal static string FormatDiagnostics(IEnumerable<DiagnosticRecord> diagnostics)
     {

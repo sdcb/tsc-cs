@@ -221,7 +221,7 @@ public sealed class NamespacePropertyFlowNarrowingRegressionTests
         var mismatch = Assert.Single(diagnostics, static diagnostic => diagnostic.Code == 2322);
         Assert.Contains("Type 'TextEditor' is not assignable to type 'string'", mismatch.Message, StringComparison.Ordinal);
         Assert.Contains(diagnostics, static diagnostic => diagnostic.Message.Contains("possibly 'undefined'", StringComparison.Ordinal));
-        Assert.Equal(2, diagnostics.Count(static diagnostic => diagnostic.Code == 7006));
+        Assert.DoesNotContain(diagnostics, static diagnostic => diagnostic.Code == 7006);
     }
 
     [Fact]

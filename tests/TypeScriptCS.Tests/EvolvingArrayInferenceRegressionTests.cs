@@ -98,8 +98,14 @@ public sealed class EvolvingArrayInferenceRegressionTests
             strict: true,
             sortByFile: false);
 
-        var diagnostic = Assert.Single(diagnostics);
-        Assert.Equal((4, 9, 2322), (diagnostic.Line, diagnostic.Column, diagnostic.Code));
-        Assert.Equal("Type 'any[]' is not assignable to type 'number'.", diagnostic.Message);
+        Assert.Equal(
+            [
+                (2, 9, 7034, "Variable 'empty' implicitly has type 'any[]' in some locations where its type cannot be determined."),
+                (3, 18, 7005, "Variable 'empty' implicitly has an 'any[]' type."),
+                (4, 9, 2322, "Type 'any[]' is not assignable to type 'number'."),
+                (4, 33, 7005, "Variable 'empty' implicitly has an 'any[]' type."),
+            ],
+            diagnostics.Select(static diagnostic =>
+                (diagnostic.Line, diagnostic.Column, diagnostic.Code, diagnostic.Message)).ToArray());
     }
 }

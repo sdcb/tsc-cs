@@ -67,7 +67,7 @@ public sealed class UnionTypeConstructionStabilityWaveTests
                 "{}",
                 "string[]",
                 "[string]",
-                "new anonymous() => Zed",
+                "new () => Zed",
                 "() => void",
                 "Left & Right",
                 "null",
@@ -78,7 +78,7 @@ public sealed class UnionTypeConstructionStabilityWaveTests
     }
 
     [Fact]
-    public void DeduplicatesByDisplayKeyAndKeepsFirstOccurrenceAndTieOrder()
+    public void DeduplicatesByDisplayKeyAndUsesCanonicalSortOrder()
     {
         var firstString = new LiteralType(new ExpressionSyntaxValue("\"x\""), PrimitiveType.String);
         var duplicateString = new LiteralType(new ExpressionSyntaxValue("\"x\""), PrimitiveType.String);
@@ -103,10 +103,10 @@ public sealed class UnionTypeConstructionStabilityWaveTests
         Assert.Collection(
             union.Types,
             type => Assert.Same(firstString, type),
-            type => Assert.Same(firstNumber, type),
             type => Assert.Same(secondNumber, type),
+            type => Assert.Same(firstNumber, type),
             type => Assert.Same(firstObject, type));
-        Assert.Equal("\"x\" | 2 | 1 | Dup", union.DisplayName);
+        Assert.Equal("\"x\" | 1 | 2 | Dup", union.DisplayName);
     }
 
     [Fact]

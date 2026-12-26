@@ -191,6 +191,11 @@ public sealed partial class Compiler
                     targetVersion,
                     inAmbientContext,
                     ref requiredHelpers);
+                CollectParameterAsyncHelperRequests(
+                    functionDeclaration.Parameters,
+                    targetVersion,
+                    inAmbientContext,
+                    ref requiredHelpers);
                 if (functionDeclaration.Body is { } functionBody)
                 {
                     CollectStatementAsyncHelperRequests(functionBody, targetVersion, inAmbientContext, ref requiredHelpers);
@@ -199,6 +204,11 @@ public sealed partial class Compiler
                 break;
             case ClassDeclarationSyntax classDeclaration
                 when !inAmbientContext && (classDeclaration.Modifiers & SyntaxModifiers.Declare) == 0:
+                CollectClassHeritageAsyncHelperRequests(
+                    classDeclaration.HeritageClauses,
+                    targetVersion,
+                    inAmbientContext,
+                    ref requiredHelpers);
                 CollectClassMemberAsyncHelperRequests(
                     classDeclaration.Members,
                     targetVersion,
@@ -208,13 +218,19 @@ public sealed partial class Compiler
             case VariableStatementSyntax variableStatement:
                 foreach (var declaration in variableStatement.DeclarationList.Declarations)
                 {
+                    CollectNameAsyncHelperRequests(
+                        declaration.Name,
+                        targetVersion,
+                        inAmbientContext,
+                        ref requiredHelpers);
                     if (declaration.Initializer is not null)
                     {
                         CollectImmediateAsyncFunctionRequests(
                             declaration.Initializer,
                             targetVersion,
                             inAmbientContext,
-                            ref requiredHelpers);
+                            ref requiredHelpers,
+                            GetIdentifierNameSpan(declaration.Name));
                     }
                 }
 
@@ -229,12 +245,164 @@ public sealed partial class Compiler
             case ReturnStatementSyntax { Expression: { } returnExpression }:
                 CollectImmediateAsyncFunctionRequests(returnExpression, targetVersion, inAmbientContext, ref requiredHelpers);
                 break;
+            case ThrowStatementSyntax throwStatement:
+                CollectImmediateAsyncFunctionRequests(throwStatement.Expression, targetVersion, inAmbientContext, ref requiredHelpers);
+                break;
+            case IfStatementSyntax ifStatement:
+                CollectImmediateAsyncFunctionRequests(ifStatement.Condition, targetVersion, inAmbientContext, ref requiredHelpers);
+                CollectStatementAsyncHelperRequests(ifStatement.ThenStatement, targetVersion, inAmbientContext, ref requiredHelpers);
+                if (ifStatement.ElseStatement is not null)
+                {
+                    CollectStatementAsyncHelperRequests(ifStatement.ElseStatement, targetVersion, inAmbientContext, ref requiredHelpers);
+                }
+
+                break;
+            case WhileStatementSyntax whileStatement:
+                CollectImmediateAsyncFunctionRequests(whileStatement.Condition, targetVersion, inAmbientContext, ref requiredHelpers);
+                CollectStatementAsyncHelperRequests(whileStatement.Statement, targetVersion, inAmbientContext, ref requiredHelpers);
+                break;
+            case DoStatementSyntax doStatement:
+                CollectStatementAsyncHelperRequests(doStatement.Statement, targetVersion, inAmbientContext, ref requiredHelpers);
+                CollectImmediateAsyncFunctionRequests(doStatement.Condition, targetVersion, inAmbientContext, ref requiredHelpers);
+                break;
+            case ForStatementSyntax forStatement:
+                if (forStatement.InitializerDeclaration is not null)
+                {
+                    foreach (var declaration in forStatement.InitializerDeclaration.Declarations)
+                    {
+                        CollectNameAsyncHelperRequests(
+                            declaration.Name,
+                            targetVersion,
+                            inAmbientContext,
+                            ref requiredHelpers);
+                        if (declaration.Initializer is not null)
+                        {
+                            CollectImmediateAsyncFunctionRequests(
+                                declaration.Initializer,
+                                targetVersion,
+                                inAmbientContext,
+                                ref requiredHelpers,
+                                GetIdentifierNameSpan(declaration.Name));
+                        }
+                    }
+                }
+
+                if (forStatement.InitializerExpression is not null)
+                {
+                    CollectImmediateAsyncFunctionRequests(forStatement.InitializerExpression, targetVersion, inAmbientContext, ref requiredHelpers);
+                }
+
+                if (forStatement.Condition is not null)
+                {
+                    CollectImmediateAsyncFunctionRequests(forStatement.Condition, targetVersion, inAmbientContext, ref requiredHelpers);
+                }
+
+                if (forStatement.Incrementor is not null)
+                {
+                    CollectImmediateAsyncFunctionRequests(forStatement.Incrementor, targetVersion, inAmbientContext, ref requiredHelpers);
+                }
+
+                CollectStatementAsyncHelperRequests(forStatement.Statement, targetVersion, inAmbientContext, ref requiredHelpers);
+                break;
+            case ForInStatementSyntax forInStatement:
+                CollectLoopInitializerAsyncHelperRequests(
+                    forInStatement.InitializerDeclaration,
+                    forInStatement.InitializerExpression,
+                    targetVersion,
+                    inAmbientContext,
+                    ref requiredHelpers);
+                CollectImmediateAsyncFunctionRequests(forInStatement.Expression, targetVersion, inAmbientContext, ref requiredHelpers);
+                CollectStatementAsyncHelperRequests(forInStatement.Statement, targetVersion, inAmbientContext, ref requiredHelpers);
+                break;
+            case ForOfStatementSyntax forOfStatement:
+                CollectLoopInitializerAsyncHelperRequests(
+                    forOfStatement.InitializerDeclaration,
+                    forOfStatement.InitializerExpression,
+                    targetVersion,
+                    inAmbientContext,
+                    ref requiredHelpers);
+                CollectImmediateAsyncFunctionRequests(forOfStatement.Expression, targetVersion, inAmbientContext, ref requiredHelpers);
+                CollectStatementAsyncHelperRequests(forOfStatement.Statement, targetVersion, inAmbientContext, ref requiredHelpers);
+                break;
+            case TryStatementSyntax tryStatement:
+                CollectStatementAsyncHelperRequests(tryStatement.TryBlock, targetVersion, inAmbientContext, ref requiredHelpers);
+                if (tryStatement.CatchClause is not null)
+                {
+                    if (tryStatement.CatchClause.VariableDeclaration is { } catchVariable)
+                    {
+                        CollectNameAsyncHelperRequests(
+                            catchVariable.Name,
+                            targetVersion,
+                            inAmbientContext,
+                            ref requiredHelpers);
+                        if (catchVariable.Initializer is not null)
+                        {
+                            CollectImmediateAsyncFunctionRequests(
+                                catchVariable.Initializer,
+                                targetVersion,
+                                inAmbientContext,
+                                ref requiredHelpers,
+                                GetIdentifierNameSpan(catchVariable.Name));
+                        }
+                    }
+
+                    CollectStatementAsyncHelperRequests(tryStatement.CatchClause.Block, targetVersion, inAmbientContext, ref requiredHelpers);
+                }
+
+                if (tryStatement.FinallyBlock is not null)
+                {
+                    CollectStatementAsyncHelperRequests(tryStatement.FinallyBlock, targetVersion, inAmbientContext, ref requiredHelpers);
+                }
+
+                break;
+            case SwitchStatementSyntax switchStatement:
+                CollectImmediateAsyncFunctionRequests(switchStatement.Expression, targetVersion, inAmbientContext, ref requiredHelpers);
+                foreach (var clause in switchStatement.Clauses)
+                {
+                    if (clause is CaseClauseSyntax caseClause)
+                    {
+                        CollectImmediateAsyncFunctionRequests(caseClause.Expression, targetVersion, inAmbientContext, ref requiredHelpers);
+                    }
+
+                    foreach (var child in clause.Statements)
+                    {
+                        CollectStatementAsyncHelperRequests(child, targetVersion, inAmbientContext, ref requiredHelpers);
+                    }
+                }
+
+                break;
+            case WithStatementSyntax withStatement:
+                CollectImmediateAsyncFunctionRequests(withStatement.Expression, targetVersion, inAmbientContext, ref requiredHelpers);
+                CollectStatementAsyncHelperRequests(withStatement.Statement, targetVersion, inAmbientContext, ref requiredHelpers);
+                break;
+            case LabeledStatementSyntax labeledStatement:
+                CollectStatementAsyncHelperRequests(labeledStatement.Statement, targetVersion, inAmbientContext, ref requiredHelpers);
+                break;
             case ExportAssignmentSyntax exportAssignment:
                 CollectImmediateAsyncFunctionRequests(
                     exportAssignment.Expression,
                     targetVersion,
                     inAmbientContext,
                     ref requiredHelpers);
+                break;
+            case EnumDeclarationSyntax enumDeclaration:
+                foreach (var member in enumDeclaration.Members)
+                {
+                    CollectNameAsyncHelperRequests(
+                        member.Name,
+                        targetVersion,
+                        inAmbientContext,
+                        ref requiredHelpers);
+                    if (member.Initializer is not null)
+                    {
+                        CollectImmediateAsyncFunctionRequests(
+                            member.Initializer,
+                            targetVersion,
+                            inAmbientContext,
+                            ref requiredHelpers);
+                    }
+                }
+
                 break;
             case ModuleDeclarationSyntax moduleDeclaration
                 when !inAmbientContext &&
@@ -247,8 +415,69 @@ public sealed partial class Compiler
                         CollectStatementAsyncHelperRequests(nested, targetVersion, inAmbientContext, ref requiredHelpers);
                     }
                 }
+                else if (moduleDeclaration.Body is StatementSyntax nestedDeclaration)
+                {
+                    CollectStatementAsyncHelperRequests(nestedDeclaration, targetVersion, inAmbientContext, ref requiredHelpers);
+                }
 
                 break;
+        }
+    }
+
+    private static void CollectLoopInitializerAsyncHelperRequests(
+        VariableDeclarationListSyntax? initializerDeclaration,
+        ExpressionSyntax? initializerExpression,
+        int targetVersion,
+        bool inAmbientContext,
+        ref List<ExternalHelperRequest>? requiredHelpers)
+    {
+        if (initializerDeclaration is not null)
+        {
+            foreach (var declaration in initializerDeclaration.Declarations)
+            {
+                CollectNameAsyncHelperRequests(
+                    declaration.Name,
+                    targetVersion,
+                    inAmbientContext,
+                    ref requiredHelpers);
+                if (declaration.Initializer is not null)
+                {
+                    CollectImmediateAsyncFunctionRequests(
+                        declaration.Initializer,
+                        targetVersion,
+                        inAmbientContext,
+                        ref requiredHelpers,
+                        GetIdentifierNameSpan(declaration.Name));
+                }
+            }
+        }
+
+        if (initializerExpression is not null)
+        {
+            CollectImmediateAsyncFunctionRequests(
+                initializerExpression,
+                targetVersion,
+                inAmbientContext,
+                ref requiredHelpers);
+        }
+    }
+
+    private static void CollectClassHeritageAsyncHelperRequests(
+        IReadOnlyList<HeritageClauseSyntax> heritageClauses,
+        int targetVersion,
+        bool inAmbientContext,
+        ref List<ExternalHelperRequest>? requiredHelpers)
+    {
+        foreach (var clause in heritageClauses)
+        {
+            foreach (var heritageType in clause.Types)
+            {
+                CollectImmediateAsyncFunctionRequests(
+                    heritageType.Expression,
+                    targetVersion,
+                    inAmbientContext,
+                    ref requiredHelpers);
+            }
         }
     }
 
@@ -262,11 +491,33 @@ public sealed partial class Compiler
         {
             switch (member)
             {
+                case ConstructorDeclarationSyntax constructor:
+                    CollectParameterAsyncHelperRequests(
+                        constructor.Parameters,
+                        targetVersion,
+                        inAmbientContext,
+                        ref requiredHelpers);
+                    if (constructor.Body is { } constructorBody)
+                    {
+                        CollectStatementAsyncHelperRequests(constructorBody, targetVersion, inAmbientContext, ref requiredHelpers);
+                    }
+
+                    break;
                 case MethodDeclarationSyntax method:
+                    CollectNameAsyncHelperRequests(
+                        method.Name,
+                        targetVersion,
+                        inAmbientContext,
+                        ref requiredHelpers);
                     AddAsyncFunctionHelperRequests(
                         method.Modifiers,
                         method.IsGenerator,
                         method.Name.Span,
+                        targetVersion,
+                        inAmbientContext,
+                        ref requiredHelpers);
+                    CollectParameterAsyncHelperRequests(
+                        method.Parameters,
                         targetVersion,
                         inAmbientContext,
                         ref requiredHelpers);
@@ -276,8 +527,51 @@ public sealed partial class Compiler
                     }
 
                     break;
-                case PropertyDeclarationSyntax { Initializer: { } initializer }:
-                    CollectImmediateAsyncFunctionRequests(initializer, targetVersion, inAmbientContext, ref requiredHelpers);
+                case GetAccessorDeclarationSyntax getAccessor:
+                    CollectNameAsyncHelperRequests(
+                        getAccessor.Name,
+                        targetVersion,
+                        inAmbientContext,
+                        ref requiredHelpers);
+                    CollectParameterAsyncHelperRequests(
+                        getAccessor.Parameters,
+                        targetVersion,
+                        inAmbientContext,
+                        ref requiredHelpers);
+                    if (getAccessor.Body is { } getAccessorBody)
+                    {
+                        CollectStatementAsyncHelperRequests(getAccessorBody, targetVersion, inAmbientContext, ref requiredHelpers);
+                    }
+
+                    break;
+                case SetAccessorDeclarationSyntax setAccessor:
+                    CollectNameAsyncHelperRequests(
+                        setAccessor.Name,
+                        targetVersion,
+                        inAmbientContext,
+                        ref requiredHelpers);
+                    CollectParameterAsyncHelperRequests(
+                        setAccessor.Parameters,
+                        targetVersion,
+                        inAmbientContext,
+                        ref requiredHelpers);
+                    if (setAccessor.Body is { } setAccessorBody)
+                    {
+                        CollectStatementAsyncHelperRequests(setAccessorBody, targetVersion, inAmbientContext, ref requiredHelpers);
+                    }
+
+                    break;
+                case PropertyDeclarationSyntax propertyDeclaration:
+                    CollectNameAsyncHelperRequests(
+                        propertyDeclaration.Name,
+                        targetVersion,
+                        inAmbientContext,
+                        ref requiredHelpers);
+                    if (propertyDeclaration.Initializer is { } initializer)
+                    {
+                        CollectImmediateAsyncFunctionRequests(initializer, targetVersion, inAmbientContext, ref requiredHelpers);
+                    }
+
                     break;
                 case ClassStaticBlockDeclarationSyntax staticBlock:
                     CollectStatementAsyncHelperRequests(staticBlock.Body, targetVersion, inAmbientContext, ref requiredHelpers);
@@ -286,14 +580,112 @@ public sealed partial class Compiler
         }
     }
 
-    private static void CollectImmediateAsyncFunctionRequests(
-        ExpressionSyntax expression,
+    private static void CollectParameterAsyncHelperRequests(
+        IReadOnlyList<ParameterSyntax> parameters,
         int targetVersion,
         bool inAmbientContext,
         ref List<ExternalHelperRequest>? requiredHelpers)
     {
+        foreach (var parameter in parameters)
+        {
+            CollectNameAsyncHelperRequests(
+                parameter.Name,
+                targetVersion,
+                inAmbientContext,
+                ref requiredHelpers);
+            if (parameter.Initializer is { } initializer)
+            {
+                CollectImmediateAsyncFunctionRequests(
+                    initializer,
+                    targetVersion,
+                    inAmbientContext,
+                    ref requiredHelpers);
+            }
+        }
+    }
+
+    private static void CollectNameAsyncHelperRequests(
+        NameSyntax name,
+        int targetVersion,
+        bool inAmbientContext,
+        ref List<ExternalHelperRequest>? requiredHelpers)
+    {
+        switch (name)
+        {
+            case ComputedPropertyNameSyntax computedName:
+                CollectImmediateAsyncFunctionRequests(
+                    computedName.Expression,
+                    targetVersion,
+                    inAmbientContext,
+                    ref requiredHelpers);
+                break;
+            case ObjectBindingPatternSyntax objectPattern:
+                foreach (var element in objectPattern.Elements)
+                {
+                    CollectBindingElementAsyncHelperRequests(
+                        element,
+                        targetVersion,
+                        inAmbientContext,
+                        ref requiredHelpers);
+                }
+
+                break;
+            case ArrayBindingPatternSyntax arrayPattern:
+                foreach (var element in arrayPattern.Elements)
+                {
+                    CollectBindingElementAsyncHelperRequests(
+                        element,
+                        targetVersion,
+                        inAmbientContext,
+                        ref requiredHelpers);
+                }
+
+                break;
+        }
+    }
+
+    private static void CollectBindingElementAsyncHelperRequests(
+        BindingElementSyntax element,
+        int targetVersion,
+        bool inAmbientContext,
+        ref List<ExternalHelperRequest>? requiredHelpers)
+    {
+        if (element.PropertyName is not null)
+        {
+            CollectNameAsyncHelperRequests(
+                element.PropertyName,
+                targetVersion,
+                inAmbientContext,
+                ref requiredHelpers);
+        }
+
+        CollectNameAsyncHelperRequests(
+            element.Name,
+            targetVersion,
+            inAmbientContext,
+            ref requiredHelpers);
+        if (element.Initializer is not null)
+        {
+            CollectImmediateAsyncFunctionRequests(
+                element.Initializer,
+                targetVersion,
+                inAmbientContext,
+                ref requiredHelpers,
+                element.Name.Span);
+        }
+    }
+
+    private static void CollectImmediateAsyncFunctionRequests(
+        ExpressionSyntax expression,
+        int targetVersion,
+        bool inAmbientContext,
+        ref List<ExternalHelperRequest>? requiredHelpers,
+        TextSpan? assignedNameSpan = null)
+    {
+        var useAssignedName = assignedNameSpan.HasValue;
         while (expression is ParenthesizedExpressionSyntax parenthesized)
         {
+            useAssignedName = false;
             expression = parenthesized.Expression;
         }
 
@@ -307,6 +699,20 @@ public sealed partial class Compiler
                     targetVersion,
                     inAmbientContext,
                     ref requiredHelpers);
+                CollectParameterAsyncHelperRequests(
+                    arrow.Parameters,
+                    targetVersion,
+                    inAmbientContext,
+                    ref requiredHelpers);
+                if (arrow.Body is BlockSyntax arrowBlock)
+                {
+                    CollectStatementAsyncHelperRequests(arrowBlock, targetVersion, inAmbientContext, ref requiredHelpers);
+                }
+                else
+                {
+                    CollectImmediateAsyncFunctionRequests((ExpressionSyntax)arrow.Body, targetVersion, inAmbientContext, ref requiredHelpers);
+                }
+
                 break;
             case FunctionExpressionSyntax functionExpression:
                 var declaration = functionExpression.Declaration;
@@ -315,17 +721,222 @@ public sealed partial class Compiler
                     declaration.IsGenerator,
                     declaration.Name.Value.Length > 0
                         ? declaration.Name.Span
-                        : GetFirstTokenSpan(functionExpression),
+                        : useAssignedName
+                            ? assignedNameSpan!.Value
+                            : GetFirstTokenSpan(functionExpression),
                     targetVersion,
                     inAmbientContext,
                     ref requiredHelpers);
+                CollectParameterAsyncHelperRequests(
+                    declaration.Parameters,
+                    targetVersion,
+                    inAmbientContext,
+                    ref requiredHelpers);
+                if (declaration.Body is { } functionBody)
+                {
+                    CollectStatementAsyncHelperRequests(functionBody, targetVersion, inAmbientContext, ref requiredHelpers);
+                }
+
                 break;
             case ClassExpressionSyntax classExpression:
+                CollectClassHeritageAsyncHelperRequests(
+                    classExpression.HeritageClauses,
+                    targetVersion,
+                    inAmbientContext,
+                    ref requiredHelpers);
                 CollectClassMemberAsyncHelperRequests(
                     classExpression.Members,
                     targetVersion,
                     inAmbientContext,
                     ref requiredHelpers);
+                break;
+            case CallExpressionSyntax call:
+                CollectImmediateAsyncFunctionRequests(call.Expression, targetVersion, inAmbientContext, ref requiredHelpers);
+                foreach (var argument in call.Arguments)
+                {
+                    CollectImmediateAsyncFunctionRequests(argument, targetVersion, inAmbientContext, ref requiredHelpers);
+                }
+
+                break;
+            case NewExpressionSyntax newExpression:
+                CollectImmediateAsyncFunctionRequests(newExpression.Expression, targetVersion, inAmbientContext, ref requiredHelpers);
+                foreach (var argument in newExpression.Arguments)
+                {
+                    CollectImmediateAsyncFunctionRequests(argument, targetVersion, inAmbientContext, ref requiredHelpers);
+                }
+
+                break;
+            case ArrayLiteralExpressionSyntax arrayLiteral:
+                foreach (var element in arrayLiteral.Elements)
+                {
+                    CollectImmediateAsyncFunctionRequests(element, targetVersion, inAmbientContext, ref requiredHelpers);
+                }
+
+                break;
+            case ObjectLiteralExpressionSyntax objectLiteral:
+                foreach (var property in objectLiteral.Properties)
+                {
+                    switch (property)
+                    {
+                        case PropertyAssignmentSyntax assignment:
+                            CollectNameAsyncHelperRequests(
+                                assignment.Name,
+                                targetVersion,
+                                inAmbientContext,
+                                ref requiredHelpers);
+                            CollectImmediateAsyncFunctionRequests(
+                                assignment.Initializer,
+                                targetVersion,
+                                inAmbientContext,
+                                ref requiredHelpers,
+                                assignment.Name.Span);
+                            break;
+                        case ShorthandPropertyAssignmentSyntax { Initializer: { } initializer }:
+                            CollectImmediateAsyncFunctionRequests(initializer, targetVersion, inAmbientContext, ref requiredHelpers);
+                            break;
+                        case SpreadAssignmentSyntax spread:
+                            CollectImmediateAsyncFunctionRequests(spread.Expression, targetVersion, inAmbientContext, ref requiredHelpers);
+                            break;
+                        case MethodDeclarationSyntax method:
+                            CollectNameAsyncHelperRequests(
+                                method.Name,
+                                targetVersion,
+                                inAmbientContext,
+                                ref requiredHelpers);
+                            AddAsyncFunctionHelperRequests(
+                                method.Modifiers,
+                                method.IsGenerator,
+                                method.Name.Span,
+                                targetVersion,
+                                inAmbientContext,
+                                ref requiredHelpers);
+                            CollectParameterAsyncHelperRequests(
+                                method.Parameters,
+                                targetVersion,
+                                inAmbientContext,
+                                ref requiredHelpers);
+                            if (method.Body is { } methodBody)
+                            {
+                                CollectStatementAsyncHelperRequests(methodBody, targetVersion, inAmbientContext, ref requiredHelpers);
+                            }
+
+                            break;
+                    }
+                }
+
+                break;
+            case BinaryExpressionSyntax binary:
+                CollectImmediateAsyncFunctionRequests(binary.Left, targetVersion, inAmbientContext, ref requiredHelpers);
+                CollectImmediateAsyncFunctionRequests(
+                    binary.Right,
+                    targetVersion,
+                    inAmbientContext,
+                    ref requiredHelpers,
+                    GetAssignedNameSpan(binary.Left));
+                break;
+            case AssignmentExpressionSyntax assignment:
+                CollectImmediateAsyncFunctionRequests(assignment.Left, targetVersion, inAmbientContext, ref requiredHelpers);
+                CollectImmediateAsyncFunctionRequests(
+                    assignment.Right,
+                    targetVersion,
+                    inAmbientContext,
+                    ref requiredHelpers,
+                    GetAssignedNameSpan(assignment.Left));
+                break;
+            case ConditionalExpressionSyntax conditional:
+                CollectImmediateAsyncFunctionRequests(conditional.Condition, targetVersion, inAmbientContext, ref requiredHelpers);
+                CollectImmediateAsyncFunctionRequests(conditional.WhenTrue, targetVersion, inAmbientContext, ref requiredHelpers);
+                CollectImmediateAsyncFunctionRequests(conditional.WhenFalse, targetVersion, inAmbientContext, ref requiredHelpers);
+                break;
+            case PropertyAccessExpressionSyntax access:
+                CollectImmediateAsyncFunctionRequests(access.Expression, targetVersion, inAmbientContext, ref requiredHelpers);
+                break;
+            case ElementAccessExpressionSyntax elementAccess:
+                CollectImmediateAsyncFunctionRequests(elementAccess.Expression, targetVersion, inAmbientContext, ref requiredHelpers);
+                CollectImmediateAsyncFunctionRequests(elementAccess.ArgumentExpression, targetVersion, inAmbientContext, ref requiredHelpers);
+                break;
+            case PrefixUnaryExpressionSyntax prefix:
+                CollectImmediateAsyncFunctionRequests(prefix.Operand, targetVersion, inAmbientContext, ref requiredHelpers);
+                break;
+            case PostfixUnaryExpressionSyntax postfix:
+                CollectImmediateAsyncFunctionRequests(postfix.Operand, targetVersion, inAmbientContext, ref requiredHelpers);
+                break;
+            case SpreadElementSyntax spreadElement:
+                CollectImmediateAsyncFunctionRequests(spreadElement.Expression, targetVersion, inAmbientContext, ref requiredHelpers);
+                break;
+            case AsExpressionSyntax asExpression:
+                CollectImmediateAsyncFunctionRequests(asExpression.Expression, targetVersion, inAmbientContext, ref requiredHelpers);
+                break;
+            case TypeAssertionExpressionSyntax typeAssertion:
+                CollectImmediateAsyncFunctionRequests(typeAssertion.Expression, targetVersion, inAmbientContext, ref requiredHelpers);
+                break;
+            case NonNullExpressionSyntax nonNull:
+                CollectImmediateAsyncFunctionRequests(nonNull.Expression, targetVersion, inAmbientContext, ref requiredHelpers);
+                break;
+            case InstantiationExpressionSyntax instantiation:
+                CollectImmediateAsyncFunctionRequests(instantiation.Expression, targetVersion, inAmbientContext, ref requiredHelpers);
+                break;
+            case YieldExpressionSyntax { Expression: { } yieldedExpression }:
+                CollectImmediateAsyncFunctionRequests(yieldedExpression, targetVersion, inAmbientContext, ref requiredHelpers);
+                break;
+            case ComputedPropertyNameSyntax computedName:
+                CollectImmediateAsyncFunctionRequests(computedName.Expression, targetVersion, inAmbientContext, ref requiredHelpers);
+                break;
+            case JsxExpressionSyntax { Expression: { } jsxExpression }:
+                CollectImmediateAsyncFunctionRequests(jsxExpression, targetVersion, inAmbientContext, ref requiredHelpers);
+                break;
+            case JsxOpeningElementSyntax jsxOpening:
+                CollectImmediateAsyncFunctionRequests(jsxOpening.TagName, targetVersion, inAmbientContext, ref requiredHelpers);
+                CollectImmediateAsyncFunctionRequests(jsxOpening.Attributes, targetVersion, inAmbientContext, ref requiredHelpers);
+                break;
+            case JsxSelfClosingElementSyntax jsxSelfClosing:
+                CollectImmediateAsyncFunctionRequests(jsxSelfClosing.TagName, targetVersion, inAmbientContext, ref requiredHelpers);
+                CollectImmediateAsyncFunctionRequests(jsxSelfClosing.Attributes, targetVersion, inAmbientContext, ref requiredHelpers);
+                break;
+            case JsxClosingElementSyntax jsxClosing:
+                CollectImmediateAsyncFunctionRequests(jsxClosing.TagName, targetVersion, inAmbientContext, ref requiredHelpers);
+                break;
+            case JsxAttributesSyntax jsxAttributes:
+                foreach (var attribute in jsxAttributes.Properties)
+                {
+                    switch (attribute)
+                    {
+                        case JsxAttributeSyntax { Initializer: { } initializer }:
+                            CollectImmediateAsyncFunctionRequests(initializer, targetVersion, inAmbientContext, ref requiredHelpers);
+                            break;
+                        case JsxSpreadAttributeSyntax spreadAttribute:
+                            CollectImmediateAsyncFunctionRequests(spreadAttribute.Expression, targetVersion, inAmbientContext, ref requiredHelpers);
+                            break;
+                    }
+                }
+
+                break;
+            case JsxElementSyntax jsxElement:
+                CollectImmediateAsyncFunctionRequests(jsxElement.OpeningElement, targetVersion, inAmbientContext, ref requiredHelpers);
+                foreach (var child in jsxElement.Children)
+                {
+                    CollectImmediateAsyncFunctionRequests(child, targetVersion, inAmbientContext, ref requiredHelpers);
+                }
+
+                CollectImmediateAsyncFunctionRequests(jsxElement.ClosingElement, targetVersion, inAmbientContext, ref requiredHelpers);
+                break;
+            case JsxFragmentSyntax jsxFragment:
+                foreach (var child in jsxFragment.Children)
+                {
+                    CollectImmediateAsyncFunctionRequests(child, targetVersion, inAmbientContext, ref requiredHelpers);
+                }
+
+                break;
+            case TemplateExpressionSyntax template:
+                foreach (var span in template.Spans)
+                {
+                    CollectImmediateAsyncFunctionRequests(span.Expression, targetVersion, inAmbientContext, ref requiredHelpers);
+                }
+
+                break;
+            case TaggedTemplateExpressionSyntax tagged:
+                CollectImmediateAsyncFunctionRequests(tagged.Tag, targetVersion, inAmbientContext, ref requiredHelpers);
+                CollectImmediateAsyncFunctionRequests(tagged.Template, targetVersion, inAmbientContext, ref requiredHelpers);
                 break;
         }
     }
@@ -367,6 +978,31 @@ public sealed partial class Compiler
         var scanner = new Scanner(node.Source, new DiagnosticBag(), node.Span.Start);
         scanner.NextToken();
         return scanner.Token.Span.Length > 0 ? scanner.Token.Span : node.Span;
+    }
+
+    private static TextSpan? GetIdentifierNameSpan(NameSyntax name) =>
+        name is IdentifierNameSyntax ? name.Span : null;
+
+    private static TextSpan? GetAssignedNameSpan(ExpressionSyntax left) => left switch
+    {
+        IdentifierExpressionSyntax identifier => identifier.Span,
+        PropertyAccessExpressionSyntax propertyAccess => propertyAccess.Name.Span,
+        ElementAccessExpressionSyntax elementAccess
+            when UnwrapParenthesesExpression(elementAccess.ArgumentExpression) is LiteralExpressionSyntax literal &&
+                 literal.Kind is SyntaxKind.StringLiteralExpression or
+                     SyntaxKind.NoSubstitutionTemplateLiteral or
+                     SyntaxKind.NumericLiteralExpression => literal.Span,
+        _ => null,
+    };
+
+    private static ExpressionSyntax UnwrapParenthesesExpression(ExpressionSyntax expression)
+    {
+        while (expression is ParenthesizedExpressionSyntax parenthesized)
+        {
+            expression = parenthesized.Expression;
+        }
+
+        return expression;
     }
 
     private static SourceModule? ResolveExternalHelpersModule(

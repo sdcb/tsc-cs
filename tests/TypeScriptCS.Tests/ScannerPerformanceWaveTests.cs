@@ -99,11 +99,11 @@ public sealed class ScannerPerformanceWaveTests
         var malformedBom = new byte[] { 0xEF, 0xBB, (byte)'x' };
         var (_, malformedTokens, malformedDiagnostics) = ScanBytes(malformedBom);
         Assert.Equal(
-            [SyntaxKind.Unknown, SyntaxKind.Unknown, SyntaxKind.Identifier, SyntaxKind.EndOfFileToken],
+            [SyntaxKind.NonTextFileMarkerTrivia, SyntaxKind.EndOfFileToken],
             malformedTokens.Select(static token => token.Kind));
-        Assert.Equal([1127, 1127], malformedDiagnostics.Diagnostics.Select(static diagnostic => diagnostic.Code));
-        Assert.Equal(new TextSpan(0, 1), malformedDiagnostics.Diagnostics[0].Span);
-        Assert.Equal(new TextSpan(1, 1), malformedDiagnostics.Diagnostics[1].Span);
+        var malformedDiagnostic = Assert.Single(malformedDiagnostics.Diagnostics);
+        Assert.Equal(1490, malformedDiagnostic.Code);
+        Assert.Equal(new TextSpan(0, 0), malformedDiagnostic.Span);
 
         var (_, commentTokens, commentDiagnostics) = ScanBytes([(byte)'/', (byte)'/', 0xE2, 0x80]);
         Assert.Empty(commentDiagnostics.Diagnostics);
@@ -210,10 +210,7 @@ public sealed class ScannerPerformanceWaveTests
                 SyntaxKind.Identifier,
                 SyntaxKind.Identifier,
                 SyntaxKind.Identifier,
-                SyntaxKind.Unknown,
-                SyntaxKind.Unknown,
-                SyntaxKind.Unknown,
-                SyntaxKind.Unknown,
+                SyntaxKind.NonTextFileMarkerTrivia,
                 SyntaxKind.EndOfFileToken,
             ],
             tokens.Select(static token => token.Kind));
@@ -221,11 +218,9 @@ public sealed class ScannerPerformanceWaveTests
         Assert.Equal("a\u200Cb", source.ToString(tokens[4].Span));
         Assert.Equal("℘", source.ToString(tokens[5].Span));
         Assert.Equal("a", source.ToString(tokens[6].Span));
-        Assert.Equal([1127, 1127, 1127, 1127], diagnostics.Diagnostics.Select(static diagnostic => diagnostic.Code));
-        Assert.Equal(
-            [validPrefix.Length + 1, validPrefix.Length + 2, validPrefix.Length + 3, validPrefix.Length + 4],
-            diagnostics.Diagnostics.Select(static diagnostic => diagnostic.Span.Start));
-        Assert.All(diagnostics.Diagnostics, static diagnostic => Assert.Equal(1, diagnostic.Span.Length));
+        var nonTextDiagnostic = Assert.Single(diagnostics.Diagnostics);
+        Assert.Equal(1490, nonTextDiagnostic.Code);
+        Assert.Equal(new TextSpan(0, 0), nonTextDiagnostic.Span);
         Assert.Equal(bytes.Length, tokens[^1].Start);
     }
 

@@ -9,6 +9,12 @@ public sealed class JsxPipelineTests
     private const string JsxTypes =
         "declare namespace JSX { interface IntrinsicElements { [name: string]: any; } }\n";
 
+    // These fixtures are external modules. JSX namespace lookup for an implicit
+    // `JSX` fallback is global-only in the pinned oracle; a module-local namespace
+    // declaration must not supply IntrinsicElements (verified by SDW3-02).
+    private const string JsxModuleTypes =
+        "declare global { namespace JSX { interface IntrinsicElements { [name: string]: any; } } }\n";
+
     private const string PreactRuntimeTypes =
         "declare module \"preact/jsx-runtime\" { " +
         "export const jsx: any; export const jsxs: any; export const jsxDEV: any; export const Fragment: any; " +
@@ -29,7 +35,7 @@ public sealed class JsxPipelineTests
         var loaded = ProjectLoader.Load(project.Directory);
 
         Assert.Equal(
-            ["src/components/App.tsx", "src/index.ts", "src/legacy/View.TSX"],
+            ["src/components/App.tsx", "src/index.ts", "src/types.d.ts"],
             loaded.SourceFiles.Select(path => Relative(project, path)).ToArray());
     }
 
@@ -57,7 +63,7 @@ public sealed class JsxPipelineTests
     public void FlowsPreserveModeOptionsAndWritesJsxWithSourceMap()
     {
         const string source =
-            JsxTypes +
+            JsxModuleTypes +
             "declare const name: string;\n" +
             "export const el = <div id=\"main\">Hello {name}</div>;\n";
         using var project = TemporaryProject.Create(
@@ -131,7 +137,8 @@ public sealed class JsxPipelineTests
               "files": ["src/App.tsx", "src/preact.d.ts"]
             }
             """,
-            ("src/App.tsx", source));
+            ("src/App.tsx", source),
+            ("src/preact.d.ts", PreactRuntimeTypes));
 
         var result = Compiler.CompileProject(ProjectLoader.Load(project.Directory));
 
@@ -160,7 +167,7 @@ public sealed class JsxPipelineTests
     public void FlowsAutomaticModeAndImportSourceIntoJavaScriptOutput()
     {
         const string source =
-            JsxTypes +
+            JsxModuleTypes +
             "declare const items: any[];\n" +
             "export const el = <><span />{items.map(x => <li key={x.id}>{x.name}</li>)}</>;\n";
         using var project = TemporaryProject.Create(
@@ -215,7 +222,8 @@ public sealed class JsxPipelineTests
               }
             }
             """,
-            ("src/App.tsx", JsxTypes + "export const el = <div>Hello</div>;\n"));
+            ("src/App.tsx", "export const el = <div>Hello</div>;\n"),
+            ("src/jsx.d.ts", JsxTypes));
 
         var result = Compiler.CompileProject(ProjectLoader.Load(project.Directory));
 
@@ -246,7 +254,7 @@ public sealed class JsxPipelineTests
               "files": ["src/App.tsx"]
             }
             """,
-            ("src/App.tsx", JsxTypes + "export const el = <div>Hello</div>;\n"));
+            ("src/App.tsx", JsxModuleTypes + "export const el = <div>Hello</div>;\n"));
 
         var loaded = ProjectLoader.Load(project.Directory);
         Assert.Equal("preserve", loaded.Options.Jsx);
@@ -269,7 +277,7 @@ public sealed class JsxPipelineTests
         const string tsSource =
             "import { Widget } from './Widget';\n" +
             "export const value = Widget;\n";
-        const string tsxSource = JsxTypes + "export const Widget = <div>Hello</div>;\n";
+        const string tsxSource = JsxModuleTypes + "export const Widget = <div>Hello</div>;\n";
         using var project = TemporaryProject.Create(
             """
             {
@@ -312,7 +320,7 @@ public sealed class JsxPipelineTests
     {
         using var project = TemporaryProject.Create(
             "{}",
-            ("src/App.tsx", JsxTypes + "export const el = <div>Hello</div>;\n"),
+            ("src/App.tsx", JsxModuleTypes + "export const el = <div>Hello</div>;\n"),
             ("src/preact.d.ts", PreactRuntimeTypes));
         var sourcePath = Path.Combine(project.Directory, "src", "App.tsx");
         var runtimeTypesPath = Path.Combine(project.Directory, "src", "preact.d.ts");
@@ -362,7 +370,8 @@ public sealed class JsxPipelineTests
               }
             }
             """,
-            ("src/App.tsx", JsxTypes + "export const el = <div>Hello</div>;\n"));
+            ("src/App.tsx", "export const el = <div>Hello</div>;\n"),
+            ("src/jsx.d.ts", JsxTypes));
 
         var result = Compiler.CompileProject(ProjectLoader.Load(project.Directory));
 

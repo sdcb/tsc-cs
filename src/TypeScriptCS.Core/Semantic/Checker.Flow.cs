@@ -11,12 +11,21 @@ public sealed partial class Checker
     private const char FlowPathPropertyEscape = '\u001E';
     private const string OptionalFlowPathProperty = "$optional";
 
+    private enum InPropertyPresence
+    {
+        Unknown,
+        Possible,
+        Required,
+    }
+
     private readonly Dictionary<EnumSymbol, Dictionary<string, double>> _flowEnumNumericValueCache =
         new(ReferenceEqualityComparer.Instance);
 
     private readonly Dictionary<TsType, ValueSymbol> _flowThisSymbols = new(ReferenceEqualityComparer.Instance);
 
     private readonly Stack<ExpressionSyntax> _pendingThisTypePredicateCallCallees = new();
+
+    private CallExpressionSyntax? _currentExpressionStatementCall;
 
     private readonly ValueSymbol _optionalFlowSymbol = new("$optional", default)
     {
@@ -71,6 +80,7 @@ public sealed partial class Checker
     private bool _lastNarrowWhenTrue;
     private FlowState? _lastNarrowInput;
     private PendingFalseBranch? _pendingFalseBranch;
+    private int _withinReportedUnreachableCodeDepth;
 
     // CheckForStatement checks its incrementor once per normal/continue state. TypeScript
     // merges those paths at the loop's continue target, so the first enumeration of the
@@ -112,9 +122,13 @@ public sealed partial class Checker
 
         public FlowJumpKind JumpKind { get; set; }
 
+        public string? JumpLabel { get; set; }
+
         public Checker? Owner { get; set; }
 
         public bool IsUnreachable { get; set; }
+
+        public bool PreserveLabelReferencesWhenUnreachable { get; set; }
 
         public FlowState([CallerMemberName] string? caller = null)
         {
@@ -131,7 +145,9 @@ public sealed partial class Checker
             var clone = new FlowState
             {
                 IsUnreachable = IsUnreachable,
+                PreserveLabelReferencesWhenUnreachable = PreserveLabelReferencesWhenUnreachable,
                 JumpKind = JumpKind,
+                JumpLabel = JumpLabel,
                 Owner = Owner,
                 OuterVariables = OuterVariables,
             };
@@ -665,6 +681,8 @@ public sealed partial class Checker
             _states.Add(state);
         }
 
+        public void AddLoopExit(FlowState state) => _states.Add(state);
+
         public void AddRange(IEnumerable<FlowState> states)
         {
             if (Kind == FlowStateListKind.Normals && states is FlowStateList source)
@@ -767,7 +785,7 @@ public sealed partial class Checker
         _flowMutationEpoch++;
     }
 
-    private void CopyCapturedArrowFlow(FlowState target)
+    private void CopyCapturedArrowFlow(TextSpan closureSpan, FlowState target)
     {
         ActivateFlowChecker();
         var outerVariables = new HashSet<ValueSymbol>(ReferenceEqualityComparer.Instance);
@@ -815,8 +833,9 @@ public sealed partial class Checker
                 continue;
             }
 
-            if (pair.Key.IsConst ||
-                IsCapturedMutableLocalSymbol(pair.Key) && !HasNestedFunctionAssignments(pair.Key))
+            if (pair.Key.IsConst && pair.Key.VariableDeclaration is not null ||
+                IsCapturedMutableLocalSymbol(pair.Key) &&
+                CanCaptureMutableLocalNarrowing(pair.Key, closureSpan))
             {
                 target.Narrowed[pair.Key] = pair.Value;
             }
@@ -1531,7 +1550,14 @@ public sealed partial class Checker
             // A catch may be entered after any prefix of the try block. Starting from the
             // merged entry and visible normal state stays conservative while accounting for
             // catch returns/throws when deciding whether the function has a normal exit.
-            _flow = MergeStates([tryEntry, .. tryResult.Normals]) ?? tryEntry.Clone();
+            _flow = MergeStates(
+                [
+                    tryEntry,
+                    .. tryResult.Normals,
+                    .. tryResult.Terminating,
+                    .. tryResult.Breaks,
+                    .. tryResult.Continues,
+                ]) ?? tryEntry.Clone();
             _localScopes.Push(new Dictionary<string, ValueSymbol>(StringComparer.Ordinal));
             try
             {
@@ -1544,7 +1570,17 @@ public sealed partial class Checker
                         catchVariable.Name,
                         catchType,
                         _localScopes.Peek(),
-                        _flow);
+                        _flow,
+                        hasExplicitTypeAnnotation:
+                            catchVariable.Type is not null &&
+                            catchVariable.Name is IdentifierNameSyntax);
+                    if (catchVariable.Name is ObjectBindingPatternSyntax or ArrayBindingPatternSyntax)
+                    {
+                        CheckBindingPatternExpressions(
+                            catchVariable.Name,
+                            catchVariable.Type is not null ? catchType : null,
+                            checkDefaults: true);
+                    }
                 }
 
                 var catchResult = CheckStatement(catchClause.Block);
@@ -1563,23 +1599,99 @@ public sealed partial class Checker
                 .Concat(result.Breaks)
                 .Concat(result.Continues)
                 .ToArray();
-            _flow = MergeStates(pendingExits) ?? tryEntry.Clone();
-            var finallyResult = CheckStatement(finallyBlock);
-            if (finallyResult.Normals.Count == 0)
+            var preFinallyResult = new FlowResult();
+            preFinallyResult.Normals.AddRange(result.Normals.Select(static state => state.Clone()));
+            preFinallyResult.Terminating.AddRange(result.Terminating.Select(static state => state.Clone()));
+            preFinallyResult.Breaks.AddRange(result.Breaks.Select(static state => state.Clone()));
+            preFinallyResult.Continues.AddRange(result.Continues.Select(static state => state.Clone()));
+
+            var diagnosticEntry = MergeStates(
+                pendingExits.Select(static state => state.Clone())) ?? tryEntry.Clone();
+            _ = CheckFinallyBlock(finallyBlock, diagnosticEntry, reportDiagnostics: true);
+
+            if (pendingExits.Length == 0)
             {
-                // An unconditional return/throw/break in finally replaces the pending exit.
-                result = finallyResult;
+                result = new FlowResult();
             }
             else
             {
-                result.Terminating.AddRange(finallyResult.Terminating);
-                result.Breaks.AddRange(finallyResult.Breaks);
-                result.Continues.AddRange(finallyResult.Continues);
+                // Provenance: pinned typescript-go internal/binder/binder.go
+                // bindTryStatement and internal/checker/flow.go ReduceLabel. Each pending
+                // exit category passes through the finally block and resumes in that same
+                // category when finally completes normally.
+                var transformed = new FlowResult();
+
+                void ApplyFinallyToCategory(
+                    IReadOnlyList<FlowState> states,
+                    Action<FlowState> addNormalExit)
+                {
+                    if (states.Count == 0)
+                    {
+                        return;
+                    }
+
+                    var entry = MergeStates(
+                        states.Select(static state => state.Clone())) ?? states[0].Clone();
+                    var finallyResult = CheckFinallyBlock(
+                        finallyBlock,
+                        entry,
+                        reportDiagnostics: false);
+                    foreach (var normal in finallyResult.Normals)
+                    {
+                        addNormalExit(normal);
+                    }
+
+                    transformed.Terminating.AddRange(finallyResult.Terminating);
+                    transformed.Breaks.AddRange(finallyResult.Breaks);
+                    transformed.Continues.AddRange(finallyResult.Continues);
+                }
+
+                ApplyFinallyToCategory(
+                    preFinallyResult.Normals,
+                    state =>
+                    {
+                        state.JumpKind = FlowJumpKind.None;
+                        transformed.Normals.Add(state);
+                    });
+                ApplyFinallyToCategory(
+                    preFinallyResult.Terminating,
+                    transformed.Terminating.Add);
+                // Provenance: pinned typescript-go binder.go bindTryStatement only
+                // replays finally for normal/return/exception paths. Break and continue
+                // destinations are sent directly to their exact labels.
+                transformed.Breaks.AddRange(preFinallyResult.Breaks);
+                transformed.Continues.AddRange(preFinallyResult.Continues);
+
+                result = transformed;
             }
         }
 
         _flow = MergeStates(result.Normals) ?? new FlowState { IsUnreachable = true };
         return result;
+    }
+
+    private FlowResult CheckFinallyBlock(
+        BlockSyntax finallyBlock,
+        FlowState entry,
+        bool reportDiagnostics)
+    {
+        var previousFlow = _flow;
+        var previousSuppression = _diagnostics.SuppressFurtherReports;
+        _flow = entry.Clone();
+        if (!reportDiagnostics)
+        {
+            _diagnostics.SuppressFurtherReports = true;
+        }
+
+        try
+        {
+            return CheckStatement(finallyBlock);
+        }
+        finally
+        {
+            _diagnostics.SuppressFurtherReports = previousSuppression;
+            _flow = previousFlow;
+        }
     }
 
     private TsType GetFlowType(ValueSymbol symbol)
@@ -1788,6 +1900,16 @@ public sealed partial class Checker
         }
 
         var narrowed = state.Clone();
+        var conditionForNarrowing = UnwrapParentheses(condition);
+        if (conditionForNarrowing is AssignmentExpressionSyntax
+            {
+                OperatorToken: SyntaxKind.EqualsToken,
+                Right: var assignedCondition,
+            })
+        {
+            ApplyNarrowing(narrowed, assignedCondition, whenTrue);
+        }
+
         ApplyNarrowing(narrowed, condition, whenTrue);
         // Literal boolean conditions determine reachability without changing the separate
         // syntactic-truthiness diagnostics (which intentionally accept true/false literals).
@@ -1845,7 +1967,8 @@ public sealed partial class Checker
                     : NarrowCheckerStateForCondition(afterCondition, forStatement.Condition, true);
                 var bodyResult = CheckStatement(forStatement.Statement);
                 var backStates = new List<FlowState>();
-                foreach (var state in bodyResult.Normals.Concat(bodyResult.Continues))
+                foreach (var state in bodyResult.Normals.Concat(
+                             bodyResult.Continues.Where(IsContinueConsumedByCurrentIteration)))
                 {
                     if (state.IsUnreachable)
                     {
@@ -1853,6 +1976,7 @@ public sealed partial class Checker
                     }
 
                     _flow = state.Clone();
+                    ClearJumpTarget(_flow);
                     if (forStatement.Incrementor is not null)
                     {
                         CheckExpression(forStatement.Incrementor);
@@ -1901,14 +2025,6 @@ public sealed partial class Checker
             case LiteralExpressionSyntax literal when literal.Kind == SyntaxKind.FalseLiteralExpression:
                 value = false;
                 return true;
-            case PrefixUnaryExpressionSyntax { OperatorToken: SyntaxKind.ExclamationToken } negated:
-                if (TryEvaluateConstantCondition(negated.Operand, out var operandValue))
-                {
-                    value = !operandValue;
-                    return true;
-                }
-
-                break;
             case BinaryExpressionSyntax binary when
                 binary.OperatorToken is SyntaxKind.AmpersandAmpersandToken or SyntaxKind.BarBarToken:
                 if (TryEvaluateConstantCondition(binary.Left, out var leftValue))
@@ -2126,7 +2242,7 @@ public sealed partial class Checker
             condition = parenthesized.Expression;
         }
 
-        MarkExecutedAssignments(state, condition);
+        MarkExecutedAssignments(state, condition, whenTrue);
 
         if (condition is PrefixUnaryExpressionSyntax { OperatorToken: SyntaxKind.ExclamationToken } negated)
         {
@@ -2196,7 +2312,22 @@ public sealed partial class Checker
 
                     return;
                 case SyntaxKind.QuestionQuestionToken:
-                    ApplyNarrowingToPath(state, binary.Left, NarrowTypeForTruthy, truthy: whenTrue);
+                    if (!whenTrue)
+                    {
+                        // Provenance: pinned typescript-go internal/binder/binder.go
+                        // bindLogicalLikeExpression and internal/checker/flow.go narrowType.
+                        // The true branch of a coalesce condition does not prove the left
+                        // operand non-nullish because the right operand may also be truthy.
+                        // The false branch takes the nullish-left path, where the right
+                        // operand definitely executes.
+                        MarkExecutedAssignments(state, binary.Right, mustBeTruthy: false);
+                        ApplyNarrowingToPath(
+                            state,
+                            binary.Left,
+                            (type, _) => KeepNullish(type),
+                            truthy: false);
+                    }
+
                     return;
                 case SyntaxKind.InKeyword:
                     ApplyInNarrowing(state, binary, whenTrue);
@@ -2361,15 +2492,27 @@ public sealed partial class Checker
         }
     }
 
-    private void MarkExecutedAssignments(FlowState state, ExpressionSyntax expression)
+    private void MarkExecutedAssignments(FlowState state, ExpressionSyntax expression, bool mustBeTruthy)
     {
         // A short-circuit condition checked in its true branch has evaluated its RHS.
         // Recover definite-assignment facts lost when CheckLogicalAnd/Or merged branches.
-        var pending = new Stack<ExpressionSyntax>();
-        pending.Push(expression);
+        var pending = new Stack<(ExpressionSyntax Expression, bool MustBeTruthy)>();
+        pending.Push((expression, mustBeTruthy));
+
+        bool CanProveOtherOperandNonNullish(ExpressionSyntax other)
+        {
+            if (TryEvalComparisonValue(other, out var value) && !CouldBeNullishChecker(value))
+            {
+                return true;
+            }
+
+            return IsExpressionDefinitelyNonNull(state, other);
+        }
+
         while (pending.Count > 0)
         {
-            var current = UnwrapParentheses(pending.Pop());
+            var (rawCurrent, currentMustBeTruthy) = pending.Pop();
+            var current = UnwrapParentheses(rawCurrent);
             switch (current)
             {
                 case AssignmentExpressionSyntax assignment:
@@ -2378,98 +2521,121 @@ public sealed partial class Checker
                         MarkAssignmentTarget(state, assignment.Left);
                     }
 
-                    pending.Push(assignment.Right);
+                    pending.Push((assignment.Right, false));
                     if (UnwrapParentheses(assignment.Left) is not IdentifierExpressionSyntax)
                     {
-                        pending.Push(assignment.Left);
+                        pending.Push((assignment.Left, false));
                     }
 
                     break;
                 case BinaryExpressionSyntax binary:
-                    if (binary.OperatorToken is not (
+                    if (binary.OperatorToken is
                         SyntaxKind.AmpersandAmpersandToken or
                         SyntaxKind.BarBarToken or
-                        SyntaxKind.QuestionQuestionToken))
+                        SyntaxKind.QuestionQuestionToken)
                     {
-                        pending.Push(binary.Right);
+                        pending.Push((binary.Left, currentMustBeTruthy));
+                        break;
                     }
 
-                    pending.Push(binary.Left);
-                    break;
-                case ConditionalExpressionSyntax conditional:
-                    pending.Push(conditional.Condition);
-                    break;
-                case PrefixUnaryExpressionSyntax prefix:
-                    pending.Push(prefix.Operand);
-                    break;
-                case PostfixUnaryExpressionSyntax postfix:
-                    pending.Push(postfix.Operand);
-                    break;
-                case CallExpressionSyntax call:
-                    if (!call.IsOptional)
+                    var leftMustBeTruthy = false;
+                    var rightMustBeTruthy = false;
+                    if (binary.OperatorToken is SyntaxKind.EqualsEqualsEqualsToken or
+                        SyntaxKind.ExclamationEqualsEqualsToken or
+                        SyntaxKind.EqualsEqualsToken or
+                        SyntaxKind.ExclamationEqualsToken)
                     {
-                        for (var i = call.Arguments.Count - 1; i >= 0; i--)
+                        var isEquality = binary.OperatorToken is SyntaxKind.EqualsEqualsEqualsToken or SyntaxKind.EqualsEqualsToken;
+                        var comparisonTrue = isEquality == currentMustBeTruthy;
+                        if (comparisonTrue)
                         {
-                            pending.Push(call.Arguments[i]);
+                            leftMustBeTruthy = CanProveOtherOperandNonNullish(binary.Right);
+                            rightMustBeTruthy = CanProveOtherOperandNonNullish(binary.Left);
                         }
                     }
 
-                    pending.Push(call.Expression);
+                    pending.Push((binary.Right, rightMustBeTruthy));
+                    pending.Push((binary.Left, leftMustBeTruthy));
                     break;
-                case PropertyAccessExpressionSyntax access:
-                    pending.Push(access.Expression);
+                case ConditionalExpressionSyntax conditional:
+                    pending.Push((conditional.Condition, false));
                     break;
-                case ElementAccessExpressionSyntax element:
-                    if (!element.IsOptional)
+                case PrefixUnaryExpressionSyntax prefix:
+                    var prefixOperandMustBeTruthy = prefix.OperatorToken == SyntaxKind.ExclamationToken
+                        ? !currentMustBeTruthy
+                        : false;
+                    pending.Push((prefix.Operand, prefixOperandMustBeTruthy));
+                    break;
+                case PostfixUnaryExpressionSyntax postfix:
+                    pending.Push((postfix.Operand, false));
+                    break;
+                case CallExpressionSyntax call:
+                    var callMayShortCircuit = call.IsOptional || IsOptionalChainParticipant(call.Expression);
+                    if (!callMayShortCircuit || currentMustBeTruthy)
                     {
-                        pending.Push(element.ArgumentExpression);
+                        for (var i = call.Arguments.Count - 1; i >= 0; i--)
+                        {
+                            pending.Push((call.Arguments[i], false));
+                        }
                     }
 
-                    pending.Push(element.Expression);
+                    pending.Push((call.Expression, currentMustBeTruthy));
+                    break;
+                case PropertyAccessExpressionSyntax access:
+                    pending.Push((access.Expression, currentMustBeTruthy));
+                    break;
+                case ElementAccessExpressionSyntax element:
+                    var elementMayShortCircuit = element.IsOptional || IsOptionalChainParticipant(element.Expression);
+                    if (!elementMayShortCircuit || currentMustBeTruthy)
+                    {
+                        pending.Push((element.ArgumentExpression, false));
+                    }
+
+                    pending.Push((element.Expression, currentMustBeTruthy));
                     break;
                 case NewExpressionSyntax creation:
                     for (var i = creation.Arguments.Count - 1; i >= 0; i--)
                     {
-                        pending.Push(creation.Arguments[i]);
+                        pending.Push((creation.Arguments[i], false));
                     }
 
-                    pending.Push(creation.Expression);
+                    pending.Push((creation.Expression, false));
                     break;
                 case TemplateExpressionSyntax template:
                     for (var i = template.Spans.Count - 1; i >= 0; i--)
                     {
-                        pending.Push(template.Spans[i].Expression);
+                        pending.Push((template.Spans[i].Expression, false));
                     }
 
                     break;
                 case TaggedTemplateExpressionSyntax taggedTemplate:
-                    pending.Push(taggedTemplate.Template);
-                    pending.Push(taggedTemplate.Tag);
+                    pending.Push((taggedTemplate.Template, false));
+                    pending.Push((taggedTemplate.Tag, false));
                     break;
                 case ArrayLiteralExpressionSyntax array:
                     for (var i = array.Elements.Count - 1; i >= 0; i--)
                     {
-                        pending.Push(array.Elements[i]);
+                        pending.Push((array.Elements[i], false));
                     }
 
                     break;
                 case SpreadElementSyntax spread:
-                    pending.Push(spread.Expression);
+                    pending.Push((spread.Expression, false));
                     break;
                 case AsExpressionSyntax assertion:
-                    pending.Push(assertion.Expression);
+                    pending.Push((assertion.Expression, false));
                     break;
                 case TypeAssertionExpressionSyntax typeAssertion:
-                    pending.Push(typeAssertion.Expression);
+                    pending.Push((typeAssertion.Expression, false));
                     break;
                 case NonNullExpressionSyntax nonNull:
-                    pending.Push(nonNull.Expression);
+                    pending.Push((nonNull.Expression, currentMustBeTruthy));
                     break;
                 case InstantiationExpressionSyntax instantiation:
-                    pending.Push(instantiation.Expression);
+                    pending.Push((instantiation.Expression, false));
                     break;
                 case YieldExpressionSyntax { Expression: { } yielded }:
-                    pending.Push(yielded);
+                    pending.Push((yielded, false));
                     break;
             }
         }
@@ -2487,17 +2653,35 @@ public sealed partial class Checker
 
     private static void ClearFlowPathsForSymbol(FlowState state, ValueSymbol symbol)
     {
+        ClearFlowPathAndDescendants(state, new FlowPath(symbol, null), includeSelf: true);
+    }
+
+    private static void ClearFlowPathAndDescendants(FlowState state, FlowPath ancestor, bool includeSelf)
+    {
         if (state.Paths.Count == 0)
         {
             return;
         }
 
         List<FlowPath>? stalePaths = null;
-        foreach (var path in state.Paths.Keys)
+        var descendantPrefix = ancestor.Property is null
+            ? null
+            : ancestor.Property + FlowPathSeparator;
+        foreach (var candidate in state.Paths.Keys)
         {
-            if (ReferenceEquals(path.Root, symbol))
+            if (!ReferenceEquals(candidate.Root, ancestor.Root))
             {
-                (stalePaths ??= []).Add(path);
+                continue;
+            }
+
+            var isSame = candidate.Property == ancestor.Property;
+            var isDescendant = ancestor.Property is null
+                ? candidate.Property is not null
+                : candidate.Property is not null &&
+                  candidate.Property.StartsWith(descendantPrefix!, StringComparison.Ordinal);
+            if (includeSelf && isSame || isDescendant)
+            {
+                (stalePaths ??= []).Add(candidate);
             }
         }
 
@@ -2513,7 +2697,7 @@ public sealed partial class Checker
     private bool TryApplyOptionalChainNarrowing(FlowState state, ExpressionSyntax expression, bool whenTrue)
     {
         expression = UnwrapParentheses(expression);
-        if (expression is not (PropertyAccessExpressionSyntax or ElementAccessExpressionSyntax) ||
+        if (expression is not (PropertyAccessExpressionSyntax or ElementAccessExpressionSyntax or CallExpressionSyntax) ||
             !TryFindFirstOptionalAccess(expression, out var receiver))
         {
             return false;
@@ -2579,6 +2763,14 @@ public sealed partial class Checker
                 }
 
                 return TryFindFirstOptionalAccess(element.Expression, out receiver);
+            case CallExpressionSyntax call:
+                if (call.IsOptional)
+                {
+                    receiver = call.Expression;
+                    return true;
+                }
+
+                return TryFindFirstOptionalAccess(call.Expression, out receiver);
             default:
                 receiver = null!;
                 return false;
@@ -2620,6 +2812,25 @@ public sealed partial class Checker
     {
         var isEquality = binary.OperatorToken is SyntaxKind.EqualsEqualsEqualsToken or SyntaxKind.EqualsEqualsToken;
         var equal = conditionTrue == isEquality;
+        var leftIsBoolean = TryGetBooleanComparisonLiteral(binary.Left, out var leftBoolean);
+        var rightIsBoolean = TryGetBooleanComparisonLiteral(binary.Right, out var rightBoolean);
+        if ((leftIsBoolean &&
+             IsBooleanComparisonTarget(binary.Right) &&
+             ContainsNarrowingConditionAlias(binary.Right)) ||
+            (rightIsBoolean &&
+             IsBooleanComparisonTarget(binary.Left) &&
+             ContainsNarrowingConditionAlias(binary.Left)))
+        {
+            var literalValue = leftIsBoolean ? leftBoolean : rightBoolean;
+            var targetExpression = leftIsBoolean ? binary.Right : binary.Left;
+            // Provenance: pinned typescript-go internal/checker/flow.go
+            // narrowTypeByBooleanComparison delegates to narrowType on the non-literal operand,
+            // which inlines stable const conditional aliases before applying the original condition.
+            var targetBranchTrue = conditionTrue != literalValue != isEquality;
+            ApplyNarrowing(state, targetExpression, targetBranchTrue);
+            return;
+        }
+
         if (TryApplyConstructorNarrowing(state, binary, isEquality, conditionTrue))
         {
             return;
@@ -2650,24 +2861,63 @@ public sealed partial class Checker
         var rightIsValue = TryEvalComparisonValue(binary.Right, out var rightValue);
         if (leftIsValue && !rightIsValue)
         {
-            if (!equal && IsNullishType(leftValue))
+            var rightIsOptionalChain = IsOptionalChainParticipant(binary.Right);
+            var removesOptionalNullish = rightIsOptionalChain &&
+                OptionalChainContainmentRemovesNullish(binary.OperatorToken, conditionTrue, leftValue);
+            if (removesOptionalNullish)
             {
                 NarrowOptionalChainReceivers(state, binary.Right);
             }
 
-            ApplyNarrowingToPath(state, binary.Right, (type, keep) => NarrowTypeForEquality(type, leftValue, keep, loose), equal);
+            if (!rightIsOptionalChain || !IsNullishType(leftValue) || removesOptionalNullish)
+            {
+                ApplyNarrowingToPath(state, binary.Right, (type, keep) => NarrowTypeForEquality(type, leftValue, keep, loose), equal);
+            }
 
             return;
         }
 
         if (rightIsValue && !leftIsValue)
         {
-            if (!equal && IsNullishType(rightValue))
+            var leftIsOptionalChain = IsOptionalChainParticipant(binary.Left);
+            var removesOptionalNullish = leftIsOptionalChain &&
+                OptionalChainContainmentRemovesNullish(binary.OperatorToken, conditionTrue, rightValue);
+            if (removesOptionalNullish)
             {
                 NarrowOptionalChainReceivers(state, binary.Left);
             }
 
-            ApplyNarrowingToPath(state, binary.Left, (type, keep) => NarrowTypeForEquality(type, rightValue, keep, loose), equal);
+            if (!leftIsOptionalChain || !IsNullishType(rightValue) || removesOptionalNullish)
+            {
+                ApplyNarrowingToPath(state, binary.Left, (type, keep) => NarrowTypeForEquality(type, rightValue, keep, loose), equal);
+            }
+
+            return;
+        }
+
+        if (equal &&
+            TryGetFlowExpressionType(state, binary.Left, out var leftType) &&
+            TryGetFlowExpressionType(state, binary.Right, out var rightType))
+        {
+            var leftOptionalChain = IsOptionalChainParticipant(binary.Left);
+            var rightOptionalChain = IsOptionalChainParticipant(binary.Right);
+            if (!leftOptionalChain || (!rightOptionalChain && !ContainsNullish(rightType)))
+            {
+                ApplyNarrowingToPath(
+                    state,
+                    binary.Left,
+                    (type, _) => NarrowTypeAgainstOtherType(type, rightType, loose),
+                    truthy: true);
+            }
+
+            if (!rightOptionalChain || (!leftOptionalChain && !ContainsNullish(leftType)))
+            {
+                ApplyNarrowingToPath(
+                    state,
+                    binary.Right,
+                    (type, _) => NarrowTypeAgainstOtherType(type, leftType, loose),
+                    truthy: true);
+            }
 
             return;
         }
@@ -2691,6 +2941,41 @@ public sealed partial class Checker
             IsExpressionDefinitelyNonNull(state, binary.Left))
         {
             ApplyNarrowingToPath(state, binary.Right, (type, _) => RemoveNullish(type), truthy: true);
+        }
+    }
+
+    private static bool TryGetBooleanComparisonLiteral(ExpressionSyntax expression, out bool value)
+    {
+        expression = UnwrapParentheses(expression);
+        if (expression is LiteralExpressionSyntax literal &&
+            literal.Kind is SyntaxKind.TrueLiteralExpression or SyntaxKind.FalseLiteralExpression)
+        {
+            value = literal.Kind == SyntaxKind.TrueLiteralExpression;
+            return true;
+        }
+
+        value = false;
+        return false;
+    }
+
+    private static bool IsBooleanComparisonTarget(ExpressionSyntax expression) =>
+        UnwrapParentheses(expression) is not (PropertyAccessExpressionSyntax or ElementAccessExpressionSyntax);
+
+    private bool ContainsNarrowingConditionAlias(ExpressionSyntax expression)
+    {
+        expression = UnwrapParentheses(expression);
+        switch (expression)
+        {
+            case IdentifierExpressionSyntax identifier:
+                return TryLookupValueIncludingGlobals(identifier.Value, out var symbol) &&
+                    _narrowingConditionAliases.ContainsKey(symbol);
+            case PrefixUnaryExpressionSyntax { OperatorToken: SyntaxKind.ExclamationToken } negated:
+                return ContainsNarrowingConditionAlias(negated.Operand);
+            case BinaryExpressionSyntax binary:
+                return ContainsNarrowingConditionAlias(binary.Left) ||
+                    ContainsNarrowingConditionAlias(binary.Right);
+            default:
+                return false;
         }
     }
 
@@ -3498,6 +3783,18 @@ public sealed partial class Checker
         bool equal,
         ExpressionSyntax? caseExpression = null)
     {
+        if (caseExpression is not null &&
+            TryUnwrapTypeof(discriminant, out var typeofOperand) &&
+            TryGetTypeofLiteral(caseExpression, out var typeofKind))
+        {
+            ApplyNarrowingToPath(
+                state,
+                typeofOperand,
+                (type, keep) => NarrowTypeForTypeof(type, typeofKind, keep),
+                equal);
+            return;
+        }
+
         var enumMemberSymbol = caseExpression is null
             ? null
             : TryResolveEnumSymbolForSwitchCase(caseExpression);
@@ -3518,7 +3815,30 @@ public sealed partial class Checker
         }
 
         segments.Reverse();
-        var containerLength = segments.Count - 1;
+        return TryResolveEnumSymbolFromReferenceSegments(segments, segments.Count - 1);
+    }
+
+    private EnumSymbol? TryResolveEnumSymbolForEntityName(ExpressionSyntax expression)
+    {
+        var segments = new List<string>();
+        if (!TryCollectSwitchCaseReferenceSegments(expression, segments) || segments.Count == 0)
+        {
+            return null;
+        }
+
+        segments.Reverse();
+        return TryResolveEnumSymbolFromReferenceSegments(segments, segments.Count);
+    }
+
+    private EnumSymbol? TryResolveEnumSymbolFromReferenceSegments(
+        List<string> segments,
+        int containerLength)
+    {
+        if (containerLength <= 0 || containerLength > segments.Count)
+        {
+            return null;
+        }
+
         if (containerLength == 1)
         {
             if (TryLookupValueIncludingGlobals(segments[0], out var directValue) &&
@@ -3663,6 +3983,9 @@ public sealed partial class Checker
                 return true;
             case IdentifierExpressionSyntax identifier when identifier.Value == "null":
                 value = PrimitiveType.Null;
+                return true;
+            case PrefixUnaryExpressionSyntax { OperatorToken: SyntaxKind.VoidKeyword }:
+                value = PrimitiveType.Undefined;
                 return true;
             case IdentifierExpressionSyntax identifier when TryLookupValueIncludingGlobals(identifier.Value, out var symbol) &&
                 symbol.IsConst && symbol.VariableDeclaration?.Initializer is { } initializer:
@@ -3923,9 +4246,12 @@ public sealed partial class Checker
             expression = parenthesized.Expression;
         }
 
-        if (expression is LiteralExpressionSyntax { Kind: SyntaxKind.StringLiteralExpression } literal)
+        if (expression is LiteralExpressionSyntax
+            {
+                Kind: SyntaxKind.StringLiteralExpression or SyntaxKind.NoSubstitutionTemplateLiteral,
+            } literal)
         {
-            kind = TypeOperations.Unquote(literal.Text ?? string.Empty);
+            kind = literal.CookedValue;
             return true;
         }
 
@@ -4172,17 +4498,6 @@ public sealed partial class Checker
             }
 
             SetFlowType(state, path.Root, result);
-            // A property-driven union narrowing that removes undefined also proves the root
-            // binding is initialized along this branch (matching flow narrowing in
-            // checkIdentifier). Keep the separate Assigned bit in sync so later reads in the
-            // branch do not repeat TS2454.
-            if (StrictNullChecks &&
-                !ContainsUndefined(result) &&
-                state.Assigned.TryGetValue(path.Root, out var rootAssigned) &&
-                !rootAssigned)
-            {
-                state.Assigned[path.Root] = true;
-            }
 
             if (narrowedPaths.Count > 0)
             {
@@ -4248,15 +4563,7 @@ public sealed partial class Checker
     {
         var segments = propertyPath.Split(FlowPathSeparator);
         var name = DecodeFlowPathProperty(segments[0]);
-        ValueSymbol? symbol = null;
-        if (!TryLookupValueIncludingGlobals(name, out symbol) &&
-            _module?.Syntax.IsExternalModule != true &&
-            !_values.TryGetValue(name, out symbol))
-        {
-            symbol = null;
-        }
-
-        if (symbol is null)
+        if (!_resolver.TryGetGlobalThisValue(name, out var symbol))
         {
             exists = false;
             return PrimitiveType.Undefined;
@@ -4876,7 +5183,7 @@ public sealed partial class Checker
         }
 
         if (type is TupleType tuple &&
-            int.TryParse(propertyName, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var tupleIndex) &&
+            TryParseCanonicalTupleIndex(propertyName, out var tupleIndex) &&
             tupleIndex >= 0 &&
             tupleIndex < tuple.ElementTypes.Count)
         {
@@ -4887,7 +5194,7 @@ public sealed partial class Checker
         }
 
         if (type is ArrayType array &&
-            int.TryParse(propertyName, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out _))
+            TryParseCanonicalTupleIndex(propertyName, out _))
         {
             nextType = array.ElementType;
             isReadonly = array.IsReadonly;
@@ -4922,6 +5229,11 @@ public sealed partial class Checker
         var hasGenericType = false;
         foreach (var member in FlattenUnionMembers(union))
         {
+            if (TypeRelations.Materialize(member) is PrimitiveType { DisplayName: "null" or "undefined" })
+            {
+                continue;
+            }
+
             if (!TryGetDiscriminantKeyPropertyType(member, propertyName, out var propertyType))
             {
                 return false;
@@ -4950,16 +5262,33 @@ public sealed partial class Checker
 
     private bool TryGetDiscriminantKeyPropertyType(TsType rawMember, string propertyName, out TsType propertyType)
     {
-        if (!TryGetPropertyMetadataForWrite(rawMember, propertyName, out var property))
+        if (TryGetPropertyMetadataForWrite(rawMember, propertyName, out var property))
         {
-            propertyType = PrimitiveType.Undefined;
-            return false;
+            propertyType = property.IsOptional
+                ? AddOptionalUndefinedForDiscriminant(property.Type)
+                : property.Type;
+            return true;
         }
 
-        propertyType = property.IsOptional
-            ? AddOptionalUndefinedForDiscriminant(property.Type)
-            : property.Type;
-        return true;
+        var type = TypeRelations.Materialize(rawMember);
+        if (type is TupleType tuple &&
+            TryParseCanonicalTupleIndex(propertyName, out var tupleIndex) &&
+            tupleIndex >= 0 &&
+            tupleIndex < tuple.ElementTypes.Count)
+        {
+            propertyType = tuple.ElementTypes[tupleIndex];
+            return true;
+        }
+
+        if (type is ArrayType array &&
+            TryParseCanonicalTupleIndex(propertyName, out _))
+        {
+            propertyType = array.ElementType;
+            return true;
+        }
+
+        propertyType = PrimitiveType.Undefined;
+        return false;
     }
 
     private static TsType AddOptionalUndefinedForDiscriminant(TsType rawType)
@@ -5037,8 +5366,7 @@ public sealed partial class Checker
             return !IsSymbolAssignedInDeclaringFunction(symbol);
         }
 
-        if (symbol.IsConst &&
-            symbol.DeclarationKind is null &&
+        if (symbol.DeclarationKind is null &&
             (symbol.Span.Start != 0 || symbol.Span.Length != 0) &&
             symbol.FunctionDeclaration is null &&
             symbol.ClassDeclaration is null &&
@@ -5267,11 +5595,7 @@ public sealed partial class Checker
                 return PrimitiveType.Number;
             case ArrayType array:
                 exists = true;
-                return int.TryParse(
-                    propertyName,
-                    System.Globalization.NumberStyles.Integer,
-                    System.Globalization.CultureInfo.InvariantCulture,
-                    out _)
+                return TryParseCanonicalTupleIndex(propertyName, out _)
                     ? array.ElementType
                     : PrimitiveType.Any;
             case TupleType tuple when propertyName == "length":
@@ -5281,7 +5605,7 @@ public sealed partial class Checker
                     ? NumericLiteralType(tuple.ElementTypes.Count)
                     : PrimitiveType.Number;
             case TupleType tuple:
-                if (int.TryParse(propertyName, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var position) &&
+                if (TryParseCanonicalTupleIndex(propertyName, out var position) &&
                     position >= 0 && position < tuple.ElementTypes.Count)
                 {
                     exists = true;
@@ -5585,6 +5909,13 @@ public sealed partial class Checker
         if (path.Property is null)
         {
             SetFlowType(state, path.Root, NarrowTypeForIn(GetFlowType(state, path.Root), propertyName, whenTrue));
+            if (whenTrue &&
+                state.Assigned.TryGetValue(path.Root, out var rootAssigned) &&
+                !rootAssigned)
+            {
+                state.Assigned[path.Root] = true;
+            }
+
             return;
         }
 
@@ -5665,6 +5996,29 @@ public sealed partial class Checker
                 : PrimitiveType.Never;
         }
 
+        if (type is ArrayType or TupleType)
+        {
+            var presence = GetInPropertyPresence(type, propertyName);
+            if (presence == InPropertyPresence.Required)
+            {
+                return whenTrue ? type : PrimitiveType.Never;
+            }
+
+            if (presence == InPropertyPresence.Possible)
+            {
+                return type;
+            }
+
+            if (!whenTrue)
+            {
+                return type;
+            }
+
+            return allowUnknownPropertyIntersection
+                ? IntersectWithInferredInProperty(type, propertyName)
+                : PrimitiveType.Never;
+        }
+
         if (type is not ObjectType obj)
         {
             return whenTrue ? PrimitiveType.Never : type;
@@ -5684,21 +6038,152 @@ public sealed partial class Checker
                 : PrimitiveType.Never;
         }
 
-        return property is { IsOptional: false } ? PrimitiveType.Never : type;
+        return property is { IsOptional: false } && !property.CheckFlags.IsPartial()
+            ? PrimitiveType.Never
+            : type;
     }
 
-    private static bool HasKnownInProperty(TsType rawType, string propertyName)
+    private bool HasKnownInProperty(TsType rawType, string propertyName)
     {
         var type = TypeRelations.Materialize(rawType);
         return type switch
         {
             ObjectType obj => obj.Properties.Any(property => property.Name == propertyName) ||
                 obj.GetIndexValueType(PrimitiveType.String) is not null,
+            ArrayType or TupleType => GetInPropertyPresence(type, propertyName) != InPropertyPresence.Unknown,
             UnionType union => union.Types.Any(member => HasKnownInProperty(member, propertyName)),
             IntersectionType intersection => intersection.Types.Any(member => HasKnownInProperty(member, propertyName)),
             TypeParameterType { Constraint: not null } parameter => HasKnownInProperty(parameter.Constraint, propertyName),
             _ => false,
         };
+    }
+
+    private InPropertyPresence GetInPropertyPresence(TsType rawType, string propertyName)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        if (type is TypeParameterType { Constraint: not null } constrained)
+        {
+            return GetInPropertyPresence(constrained.Constraint, propertyName);
+        }
+
+        if (type is not (ArrayType or TupleType))
+        {
+            if (type is ObjectType obj)
+            {
+                var property = obj.Properties.FirstOrDefault(candidate => candidate.Name == propertyName);
+                if (property is not null)
+                {
+                    return property.IsOptional || property.CheckFlags.IsPartial()
+                        ? InPropertyPresence.Possible
+                        : InPropertyPresence.Required;
+                }
+
+                return obj.GetIndexValueType(PrimitiveType.String) is not null
+                    ? InPropertyPresence.Possible
+                    : InPropertyPresence.Unknown;
+            }
+
+            return InPropertyPresence.Unknown;
+        }
+
+        if (type is ArrayType array)
+        {
+            if (IsRequiredArrayLikeInProperty(array.ElementType, array.IsReadonly, propertyName))
+            {
+                return InPropertyPresence.Required;
+            }
+
+            return IsArrayIndexPropertyName(propertyName)
+                ? InPropertyPresence.Possible
+                : InPropertyPresence.Unknown;
+        }
+
+        var tuple = (TupleType)type;
+        if (IsRequiredArrayLikeInProperty(GetTupleElementUnion(tuple), tuple.IsReadonly, propertyName))
+        {
+            return InPropertyPresence.Required;
+        }
+
+        if (!IsArrayIndexPropertyName(propertyName))
+        {
+            return InPropertyPresence.Unknown;
+        }
+
+        var tupleIndex = int.Parse(propertyName, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture);
+        var restIndex = -1;
+        for (var i = 0; i < tuple.ElementTypes.Count; i++)
+        {
+            if (tuple.IsRestElement(i))
+            {
+                restIndex = i;
+                break;
+            }
+        }
+
+        if (restIndex >= 0 && tupleIndex >= restIndex)
+        {
+            return InPropertyPresence.Possible;
+        }
+
+        if (tupleIndex >= tuple.ElementTypes.Count)
+        {
+            return InPropertyPresence.Unknown;
+        }
+
+        return tuple.IsOptionalElement(tupleIndex)
+            ? InPropertyPresence.Possible
+            : InPropertyPresence.Required;
+    }
+
+    private bool IsRequiredArrayLikeInProperty(TsType elementType, bool isReadonly, string propertyName) =>
+        propertyName == "length" ||
+        TryGetArrayLikePropertyType(elementType, isReadonly, propertyName, out _) ||
+        TryGetObjectPrototypePropertyType(propertyName, out _);
+
+    private static TsType GetTupleElementUnion(TupleType tuple)
+    {
+        if (tuple.ElementTypes.Count == 0)
+        {
+            return PrimitiveType.Never;
+        }
+
+        return tuple.ElementTypes.Count == 1
+            ? tuple.ElementTypes[0]
+            : new UnionType(tuple.ElementTypes);
+    }
+
+    private static bool IsArrayIndexPropertyName(string propertyName) =>
+        propertyName.Length > 0 &&
+        propertyName.All(static character => character is >= '0' and <= '9') &&
+        int.TryParse(
+            propertyName,
+            System.Globalization.NumberStyles.None,
+            System.Globalization.CultureInfo.InvariantCulture,
+            out _);
+
+    private static bool TryParseCanonicalTupleIndex(string propertyName, out int index)
+    {
+        if (string.IsNullOrEmpty(propertyName) ||
+            propertyName.Length > 1 && propertyName[0] == '0')
+        {
+            index = 0;
+            return false;
+        }
+
+        foreach (var character in propertyName)
+        {
+            if (character is < '0' or > '9')
+            {
+                index = 0;
+                return false;
+            }
+        }
+
+        return int.TryParse(
+            propertyName,
+            System.Globalization.NumberStyles.None,
+            System.Globalization.CultureInfo.InvariantCulture,
+            out index);
     }
 
     private static TsType IntersectWithInferredInProperty(TsType type, string propertyName)
@@ -5742,6 +6227,10 @@ public sealed partial class Checker
         }
 
         var materializedCallee = TypeRelations.Materialize(calleeType);
+        if (materializedCallee is UnionType)
+        {
+            materializedCallee = RemoveNullish(materializedCallee);
+        }
         var function = materializedCallee switch
         {
             FunctionType { TypePredicate: not null } direct => direct,
@@ -5813,7 +6302,9 @@ public sealed partial class Checker
         IReadOnlyList<ExpressionSyntax> invocationArguments,
         IReadOnlyList<TsType> argumentTypes,
         IReadOnlyList<TsType> explicitTypeArguments,
-        IReadOnlyDictionary<object, TsType>? inferredTypeArguments)
+        IReadOnlyDictionary<object, TsType>? inferredTypeArguments,
+        TsType? contextualReturnType = null,
+        CallExpressionSyntax? call = null)
     {
         var calleeExpression = HasThisTypePredicateSignature(rawCallee) &&
             _pendingThisTypePredicateCallCallees.Count > 0
@@ -5825,15 +6316,60 @@ public sealed partial class Checker
                 argumentTypes,
                 explicitTypeArguments,
                 inferredTypeArguments,
+                contextualReturnType,
                 out var function,
                 out var predicate))
         {
             return;
         }
 
+        var assertionTarget = call?.Expression ?? calleeExpression;
+        var assertsThis = predicate.Kind == TypePredicateKind.AssertsThis;
+        var validTarget = assertionTarget is not null &&
+            (assertsThis
+                ? IsValidAssertsThisCallTarget(assertionTarget)
+                : IsValidAssertionCallTarget(assertionTarget));
+        if (assertionTarget is not null &&
+            (call?.IsOptional == true && !assertsThis || !validTarget))
+        {
+            if (call is not null &&
+                !call.IsOptional &&
+                ReferenceEquals(_currentExpressionStatementCall, call))
+            {
+                Report(call.Expression.Span, 2776, DiagnosticMessages.Format(2776));
+            }
+
+            return;
+        }
+
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // checkCallExpression and internal/checker/flow.go getEffectsSignature /
+        // getTypeOfDottedName. An expression-statement assertion only participates in
+        // flow when every name in its dotted call target resolves through an explicit
+        // type annotation (or a function/method/class/value-module symbol). A nullable
+        // receiver cannot resolve a property through getTypeOfDottedName, so the
+        // checker reports TS2775 and leaves the flow state unchanged.
+        if (assertionTarget is not null &&
+            !TryResolveExplicitAssertionTarget(assertionTarget, out _))
+        {
+            if (call is not null &&
+                !call.IsOptional &&
+                ReferenceEquals(_currentExpressionStatementCall, call))
+            {
+                Report(call.Expression.Span, 2775, DiagnosticMessages.Format(2775));
+            }
+
+            return;
+        }
+
         if (predicate.Kind == TypePredicateKind.AssertsThis)
         {
-            if (!TryGetTypePredicateReceiver(calleeExpression, out var receiver))
+            if (!predicate.HasAssertedType)
+            {
+                return;
+            }
+
+            if (!TryGetAssertionThisReceiver(calleeExpression, out var receiver))
             {
                 return;
             }
@@ -5882,44 +6418,202 @@ public sealed partial class Checker
         }
     }
 
-    private static bool TryGetTypePredicateReceiver(ExpressionSyntax? calleeExpression, out ExpressionSyntax receiver)
+    private static bool IsValidAssertionCallTarget(ExpressionSyntax target)
     {
-        receiver = null!;
-        if (calleeExpression is null)
+        // Provenance: pinned typescript-go internal/ast/utilities.go IsDottedName.
+        switch (target)
         {
-            return false;
-        }
-
-        while (true)
-        {
-            if (calleeExpression is ParenthesizedExpressionSyntax parenthesized)
-            {
-                calleeExpression = parenthesized.Expression;
-                continue;
-            }
-
-            if (calleeExpression is NonNullExpressionSyntax nonNull)
-            {
-                calleeExpression = nonNull.Expression;
-                continue;
-            }
-
-            break;
-        }
-
-        switch (calleeExpression)
-        {
-            case PropertyAccessExpressionSyntax { IsOptional: false } access when
-                !IsOptionalChainParticipant(access.Expression):
-                receiver = UnwrapParentheses(access.Expression);
+            case IdentifierExpressionSyntax:
+            case ThisExpressionSyntax:
+            case SuperExpressionSyntax:
+            case MetaPropertySyntax:
                 return true;
-            case ElementAccessExpressionSyntax { IsOptional: false } element when
-                !IsOptionalChainParticipant(element.Expression):
-                receiver = UnwrapParentheses(element.Expression);
-                return true;
+            case ParenthesizedExpressionSyntax parenthesized:
+                return IsValidAssertionCallTarget(parenthesized.Expression);
+            case PropertyAccessExpressionSyntax { IsOptional: false } access
+                when !IsOptionalChainParticipant(access):
+                return IsValidAssertionCallTarget(access.Expression);
             default:
                 return false;
         }
+    }
+
+    private bool TryResolveExplicitAssertionTarget(ExpressionSyntax target, out TsType type)
+    {
+        // Provenance: pinned typescript-go internal/checker/flow.go
+        // getTypeOfDottedName and getExplicitTypeOfSymbol.
+        switch (target)
+        {
+            case ParenthesizedExpressionSyntax parenthesized:
+                return TryResolveExplicitAssertionTarget(parenthesized.Expression, out type);
+            case IdentifierExpressionSyntax identifier:
+                if (TryLookupValueIncludingGlobals(identifier.Value, out var symbol) &&
+                    IsExplicitAssertionSymbol(symbol, out var symbolType))
+                {
+                    type = symbolType;
+                    return true;
+                }
+
+                break;
+            case ThisExpressionSyntax:
+                if (_currentThisType is { } thisType &&
+                    TypeRelations.Materialize(thisType) is not PrimitiveType { IsAny: true })
+                {
+                    type = thisType;
+                    return true;
+                }
+
+                break;
+            case SuperExpressionSyntax:
+                if (_currentThisType is { } superReceiver)
+                {
+                    type = superReceiver;
+                    return true;
+                }
+
+                break;
+            case MetaPropertySyntax:
+                type = PrimitiveType.Any;
+                return true;
+            case PropertyAccessExpressionSyntax access:
+                if (!TryResolveExplicitAssertionTarget(access.Expression, out var receiver))
+                {
+                    break;
+                }
+
+                receiver = TypeRelations.Materialize(receiver);
+                if (receiver is PrimitiveType
+                    {
+                        DisplayName: "null" or "undefined" or "unknown" or "void" or "never",
+                    })
+                {
+                    break;
+                }
+
+                if (receiver is UnionType union &&
+                    union.Types.Any(static member =>
+                        member is PrimitiveType
+                        {
+                            DisplayName: "null" or "undefined" or "unknown" or "void" or "never",
+                        }))
+                {
+                    break;
+                }
+
+                if (TryGetPropertyType(receiver, access.Name.Value, out type))
+                {
+                    return true;
+                }
+
+                break;
+        }
+
+        type = PrimitiveType.Any;
+        return false;
+    }
+
+    private static bool IsExplicitAssertionSymbol(
+        ValueSymbol symbol,
+        out TsType type,
+        HashSet<ValueSymbol>? active = null)
+    {
+        if (symbol is ImportedValueSymbol { Target: { } target } imported)
+        {
+            active ??= new HashSet<ValueSymbol>(ReferenceEqualityComparer.Instance);
+            if (active.Add(symbol))
+            {
+                var resolution = target.ResolveExportCore(
+                    imported.ExportName,
+                    new HashSet<ExportLookupKey>());
+                if (resolution.Status == ExportLookupStatus.Found &&
+                    resolution.Binding?.ValueSymbol is { } targetSymbol &&
+                    IsExplicitAssertionSymbol(targetSymbol, out _, active))
+                {
+                    type = symbol.Type;
+                    return true;
+                }
+            }
+
+            type = PrimitiveType.Any;
+            return false;
+        }
+
+        if (symbol.IsFunction ||
+            symbol.FunctionDeclaration is not null ||
+            symbol.ClassDeclaration is not null ||
+            symbol.EnumDeclaration is not null ||
+            symbol.EnumDeclarations.Count > 0 ||
+            ValueSymbol.IsNamespaceValueSymbol(symbol) ||
+            TypeRelations.Materialize(symbol.Type) is ModuleNamespaceType)
+        {
+            type = symbol.Type;
+            return true;
+        }
+
+        if (symbol.HasExplicitTypeAnnotation ||
+            symbol.VariableDeclaration?.Type is not null)
+        {
+            type = symbol.Type;
+            return true;
+        }
+
+        type = PrimitiveType.Any;
+        return false;
+    }
+
+    private static bool TryGetTypePredicateReceiver(ExpressionSyntax? calleeExpression, out ExpressionSyntax receiver)
+    {
+        receiver = null!;
+        if (calleeExpression is PropertyAccessExpressionSyntax access)
+        {
+            receiver = UnwrapParentheses(access.Expression);
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool TryGetAssertionThisReceiver(ExpressionSyntax? calleeExpression, out ExpressionSyntax receiver)
+    {
+        while (calleeExpression is ParenthesizedExpressionSyntax parenthesized)
+        {
+            calleeExpression = parenthesized.Expression;
+        }
+
+        if (calleeExpression is PropertyAccessExpressionSyntax access)
+        {
+            receiver = UnwrapParentheses(access.Expression);
+            return true;
+        }
+
+        receiver = null!;
+        return false;
+    }
+
+    private static bool IsValidAssertsThisCallTarget(ExpressionSyntax target)
+    {
+        while (target is ParenthesizedExpressionSyntax parenthesized)
+        {
+            target = parenthesized.Expression;
+        }
+
+        return target is PropertyAccessExpressionSyntax access &&
+            IsDottedAssertionReference(access.Expression);
+    }
+
+    private static bool IsDottedAssertionReference(ExpressionSyntax expression)
+    {
+        while (expression is ParenthesizedExpressionSyntax parenthesized)
+        {
+            expression = parenthesized.Expression;
+        }
+
+        return expression switch
+        {
+            IdentifierExpressionSyntax or ThisExpressionSyntax or SuperExpressionSyntax or MetaPropertySyntax => true,
+            PropertyAccessExpressionSyntax access => IsDottedAssertionReference(access.Expression),
+            _ => false,
+        };
     }
 
     private void ApplyTypePredicateArgumentNarrowing(
@@ -5939,28 +6633,12 @@ public sealed partial class Checker
         IReadOnlyList<TsType> argumentTypes,
         IReadOnlyList<TsType> explicitTypeArguments,
         IReadOnlyDictionary<object, TsType>? inferredTypeArguments,
+        TsType? contextualReturnType,
         out FunctionType function,
         out TypePredicateInfo predicate)
     {
         foreach (var candidate in EnumerateCallSignatures(TypeRelations.Materialize(rawCallee)))
         {
-            if (candidate.TypePredicate is not { IsAsserts: true } candidatePredicate)
-            {
-                continue;
-            }
-
-            if (candidate.TypeParameters.Count == 0)
-            {
-                if (!ArgumentsAssignable(candidate.Parameters, argumentTypes))
-                {
-                    continue;
-                }
-
-                function = candidate;
-                predicate = candidatePredicate;
-                return true;
-            }
-
             if (!TryMatchSignature(
                     candidate.TypeParameters,
                     candidate.Parameters,
@@ -5968,14 +6646,27 @@ public sealed partial class Checker
                     explicitTypeArguments,
                     inferredTypeArguments,
                     out var mapping,
-                    out var substitutedParameters) ||
+                    out var substitutedParameters,
+                    candidate.ReturnType,
+                    contextualReturnType) ||
                 !ArgumentsAssignable(substitutedParameters, argumentTypes))
             {
                 continue;
             }
 
+            // Provenance: pinned typescript-go internal/checker/flow.go
+            // getTypePredicateOfSignature / getEffectsSignature. Flow effects come from
+            // the overload selected by ordinary invocation order, even when another
+            // applicable overload happens to carry an assertion predicate.
             function = candidate;
-            predicate = mapping is null
+            if (candidate.TypePredicate is not { IsAsserts: true } candidatePredicate)
+            {
+                predicate = null!;
+                return false;
+            }
+
+            predicate = mapping is null ||
+                (!candidatePredicate.HasAssertedType && candidatePredicate.AssertedType is null)
                 ? candidatePredicate
                 : candidatePredicate with
                 {
@@ -6719,6 +7410,9 @@ public sealed partial class Checker
                 "bigint" => PrimitiveType.BigInt,
                 "symbol" => PrimitiveType.Symbol,
                 "undefined" => PrimitiveType.Undefined,
+                "function" when _libraries is not null &&
+                    _libraries.TryGetType("Function", out var functionSymbol) =>
+                    TypeRelations.Materialize(functionSymbol.Type),
                 // JavaScript reports `typeof null === "object"`, so narrowing unknown by
                 // `typeof value === "object"` retains null until a truthiness check removes it.
                 "object" => StrictNullChecks
@@ -6783,6 +7477,13 @@ public sealed partial class Checker
         var matches = MatchesTypeofKind(type, kind);
         if (keep)
         {
+            if (matches &&
+                kind is "bigint" or "symbol" &&
+                type is LiteralType literal)
+            {
+                return literal.BaseType;
+            }
+
             return matches ? type : PrimitiveType.Never;
         }
 
@@ -6797,13 +7498,15 @@ public sealed partial class Checker
             "string" => type is PrimitiveType { DisplayName: "string" } or LiteralType { BaseType.DisplayName: "string" },
             "number" => type is PrimitiveType { DisplayName: "number" } or LiteralType { BaseType.DisplayName: "number" } or EnumType { IsNumeric: true },
             "boolean" => type is PrimitiveType { DisplayName: "boolean" } or LiteralType { BaseType.DisplayName: "boolean" },
-            "undefined" => type is PrimitiveType { DisplayName: "undefined" },
-            "bigint" => type is PrimitiveType { DisplayName: "bigint" },
-            "symbol" => type is PrimitiveType { DisplayName: "symbol" },
+            "undefined" => type is PrimitiveType { DisplayName: "undefined" or "void" },
+            "bigint" => type is PrimitiveType { DisplayName: "bigint" } or LiteralType { BaseType.DisplayName: "bigint" },
+            "symbol" => type is PrimitiveType { DisplayName: "symbol" } or LiteralType { BaseType.DisplayName: "symbol" },
             "function" => type is FunctionType or ConstructorType or
                 ObjectType { CallSignatures.Count: > 0 } or
                 ObjectType { ConstructSignatures.Count: > 0 },
-            "object" => type is ObjectType or ArrayType or TupleType or EnumType,
+            "object" => type is PrimitiveType { DisplayName: "null" or "object" } or
+                ArrayType or TupleType or
+                ObjectType { CallSignatures.Count: 0, ConstructSignatures.Count: 0 },
             _ => false,
         };
     }
@@ -6813,6 +7516,37 @@ public sealed partial class Checker
 
     private static readonly TsType BooleanFalseLiteral =
         new LiteralType(new ExpressionSyntaxValue("false"), PrimitiveType.Boolean);
+
+    private static readonly TsType EmptyStringLiteral =
+        new LiteralType(new ExpressionSyntaxValue("\"\""), PrimitiveType.String);
+
+    private TsType NarrowTypeAgainstOtherType(TsType target, TsType other, bool loose)
+    {
+        other = TypeRelations.Materialize(other);
+        var otherMembers = other is UnionType union
+            ? union.Types
+            : new[] { other };
+        var narrowedMembers = new List<TsType>();
+        foreach (var member in otherMembers)
+        {
+            var narrowed = NarrowTypeForEquality(
+                target,
+                member,
+                equal: true,
+                loose);
+            if (!narrowed.IsNever)
+            {
+                narrowedMembers.Add(narrowed);
+            }
+        }
+
+        return narrowedMembers.Count switch
+        {
+            0 => PrimitiveType.Never,
+            1 => narrowedMembers[0],
+            _ => UnionType.CreateFromResolvedTypes(narrowedMembers.ToArray()),
+        };
+    }
 
     // Provenance: pinned typescript-go internal/checker/checker.go
     // getAdjustedTypeWithFacts replaces unknown with `{}` | null | undefined before
@@ -6944,26 +7678,31 @@ public sealed partial class Checker
 
         if (type is PrimitiveType { DisplayName: "unknown" })
         {
-            if (!StrictNullChecks || !IsNullishType(literal))
+            if (!StrictNullChecks)
             {
                 return type;
             }
 
-            if (loose)
+            if (IsNullishType(literal))
             {
-                return equal
-                    ? new UnionType([PrimitiveType.Null, PrimitiveType.Undefined])
-                    : FlowEmptyObjectType;
+                if (loose)
+                {
+                    return equal
+                        ? new UnionType([PrimitiveType.Null, PrimitiveType.Undefined])
+                        : FlowEmptyObjectType;
+                }
+
+                if (equal)
+                {
+                    return literal;
+                }
+
+                return literal is PrimitiveType { DisplayName: "null" }
+                    ? new UnionType([FlowEmptyObjectType, PrimitiveType.Undefined])
+                    : new UnionType([FlowEmptyObjectType, PrimitiveType.Null]);
             }
 
-            if (equal)
-            {
-                return literal;
-            }
-
-            return literal is PrimitiveType { DisplayName: "null" }
-                ? new UnionType([FlowEmptyObjectType, PrimitiveType.Undefined])
-                : new UnionType([FlowEmptyObjectType, PrimitiveType.Null]);
+            return equal ? literal : type;
         }
 
         if (type is UnionType union)
@@ -7020,6 +7759,28 @@ public sealed partial class Checker
             return equal ? PrimitiveType.Never : type;
         }
 
+        if (loose && equal && literal is LiteralType { BaseType.DisplayName: "number" } looseNumberLiteral)
+        {
+            if (type is PrimitiveType { DisplayName: "number" })
+            {
+                return looseNumberLiteral;
+            }
+
+            if (TryParseNumericLiteralValue(looseNumberLiteral.Value, out var looseNumber) &&
+                (looseNumber == 0 || looseNumber == 1))
+            {
+                if (type is PrimitiveType { DisplayName: "string" } && looseNumber == 0)
+                {
+                    return EmptyStringLiteral;
+                }
+
+                if (type is PrimitiveType { DisplayName: "boolean" })
+                {
+                    return looseNumber == 0 ? BooleanFalseLiteral : BooleanTrueLiteral;
+                }
+            }
+        }
+
         if (type is EnumType enumType)
         {
             var numericValues = new List<double>();
@@ -7030,8 +7791,25 @@ public sealed partial class Checker
 
             if (equal)
             {
-                var matches = numericValues.Any(value => enumType.ContainsNumber(value));
-                return matches ? type : PrimitiveType.Never;
+                var matchingValues = numericValues
+                    .Where(value => enumType.ContainsNumber(value))
+                    .Distinct()
+                    .ToArray();
+                if (matchingValues.Length == 0)
+                {
+                    return PrimitiveType.Never;
+                }
+
+                if (matchingValues.Length == enumType.KnownNumericValues.Count)
+                {
+                    return type;
+                }
+
+                return new EnumType(
+                    enumType.Name,
+                    matchingValues,
+                    enumType.HasUnknownValues,
+                    enumType.IsNumeric);
             }
 
             if (enumType.HasUnknownValues)
@@ -7065,6 +7843,18 @@ public sealed partial class Checker
             return matches == equal ? type : PrimitiveType.Never;
         }
 
+        if (type is PrimitiveType { DisplayName: "boolean" } &&
+            literal is LiteralType { BaseType.DisplayName: "boolean" } booleanLiteral)
+        {
+            var literalIsTrue = booleanLiteral.Value == "true";
+            if (equal)
+            {
+                return literalIsTrue ? BooleanTrueLiteral : BooleanFalseLiteral;
+            }
+
+            return literalIsTrue ? BooleanFalseLiteral : BooleanTrueLiteral;
+        }
+
         if (equal &&
             !loose &&
             type is PrimitiveType primitive &&
@@ -7093,6 +7883,18 @@ public sealed partial class Checker
         switch (type)
         {
             case LiteralType { BaseType.DisplayName: "number" } literal:
+                if (literal.UnderlyingValue is { } underlying &&
+                    double.TryParse(
+                        underlying,
+                        System.Globalization.NumberStyles.Float,
+                        System.Globalization.CultureInfo.InvariantCulture,
+                        out var underlyingValue) &&
+                    !double.IsNaN(underlyingValue))
+                {
+                    values.Add(underlyingValue);
+                    return true;
+                }
+
                 if (double.TryParse(
                         literal.Value,
                         System.Globalization.NumberStyles.Float,
@@ -7291,6 +8093,11 @@ public sealed partial class Checker
             return false;
         }
 
+        if (left.BaseType.DisplayName == "string")
+        {
+            return StringLiteralTypesMatchForNarrowing(left, right);
+        }
+
         if (left.Value == right.Value)
         {
             return true;
@@ -7313,17 +8120,68 @@ public sealed partial class Checker
 
         if (leftIsPlainNumber)
         {
+            if (right.UnderlyingValue is { } rightUnderlying &&
+                TryParseNumericLiteralValue(rightUnderlying, out var rightUnderlyingNumber))
+            {
+                return Math.Abs(leftNumber - rightUnderlyingNumber) < double.Epsilon;
+            }
+
             return TryResolveEnumMemberNumericValue(right.Value, enumMemberSymbol, out var rightEnumNumber) &&
                 Math.Abs(leftNumber - rightEnumNumber) < double.Epsilon;
         }
 
         if (rightIsPlainNumber)
         {
+            if (left.UnderlyingValue is { } leftUnderlying &&
+                TryParseNumericLiteralValue(leftUnderlying, out var leftUnderlyingNumber))
+            {
+                return Math.Abs(leftUnderlyingNumber - rightNumber) < double.Epsilon;
+            }
+
             return TryResolveEnumMemberNumericValue(left.Value, enumMemberSymbol, out var leftEnumNumber) &&
                 Math.Abs(leftEnumNumber - rightNumber) < double.Epsilon;
         }
 
         return false;
+    }
+
+    private static bool StringLiteralTypesMatchForNarrowing(LiteralType left, LiteralType right)
+    {
+        var leftOwner = GetNominalStringEnumOwner(left);
+        var rightOwner = GetNominalStringEnumOwner(right);
+        if (leftOwner.Length > 0 && rightOwner.Length > 0)
+        {
+            return string.Equals(leftOwner, rightOwner, StringComparison.Ordinal) &&
+                string.Equals(
+                    left.UnderlyingValue ?? left.Value,
+                    right.UnderlyingValue ?? right.Value,
+                    StringComparison.Ordinal);
+        }
+
+        if (leftOwner.Length > 0)
+        {
+            return left.UnderlyingValue is { } leftUnderlying &&
+                string.Equals(leftUnderlying, right.Value, StringComparison.Ordinal);
+        }
+
+        if (rightOwner.Length > 0)
+        {
+            return right.UnderlyingValue is { } rightUnderlying &&
+                string.Equals(rightUnderlying, left.Value, StringComparison.Ordinal);
+        }
+
+        return string.Equals(left.Value, right.Value, StringComparison.Ordinal);
+    }
+
+    private static string GetNominalStringEnumOwner(LiteralType literal)
+    {
+        if (!IsNominalEnumMemberLiteral(literal))
+        {
+            return string.Empty;
+        }
+
+        var separator = literal.Value.LastIndexOf('.');
+        return separator > 0 ? literal.Value[..separator] : string.Empty;
     }
 
     private static bool TryParseNumericLiteralValue(string rawValue, out double value) =>
@@ -7336,6 +8194,58 @@ public sealed partial class Checker
 
     private static bool IsNullishType(TsType type) =>
         TypeRelations.Materialize(type) is PrimitiveType { DisplayName: "null" or "undefined" };
+
+    private static bool OptionalChainContainmentRemovesNullish(
+        SyntaxKind operatorToken,
+        bool branchTrue,
+        TsType value)
+    {
+        // Provenance: pinned typescript-go internal/checker/flow.go
+        // narrowTypeByOptionalChainContainment. Strict equality/inequality only treats
+        // undefined as the optional-chain short-circuit value; loose equality treats both
+        // null and undefined as nullish. The equality direction determines which branch
+        // proves that the receiver did not short-circuit.
+        var equalsOperator = operatorToken is SyntaxKind.EqualsEqualsToken or SyntaxKind.EqualsEqualsEqualsToken;
+        var loose = operatorToken is SyntaxKind.EqualsEqualsToken or SyntaxKind.ExclamationEqualsToken;
+        var valueIsAllTargetNullish = IsAllOptionalContainmentNullish(value, loose, 0);
+        var valueExcludesTargetNullish = !ContainsAnyOrOptionalContainmentNullish(value, loose, 0);
+        return (equalsOperator != branchTrue && valueIsAllTargetNullish) ||
+            (equalsOperator == branchTrue && valueExcludesTargetNullish);
+    }
+
+    private static bool IsAllOptionalContainmentNullish(TsType rawType, bool loose, int depth)
+    {
+        if (depth > 16)
+        {
+            return false;
+        }
+
+        return TypeRelations.Materialize(rawType) switch
+        {
+            PrimitiveType { DisplayName: "undefined" or "void" } => true,
+            PrimitiveType { DisplayName: "null" } => loose,
+            UnionType union => union.Types.Count > 0 &&
+                union.Types.All(member => IsAllOptionalContainmentNullish(member, loose, depth + 1)),
+            _ => false,
+        };
+    }
+
+    private static bool ContainsAnyOrOptionalContainmentNullish(TsType rawType, bool loose, int depth)
+    {
+        if (depth > 16)
+        {
+            return true;
+        }
+
+        return TypeRelations.Materialize(rawType) switch
+        {
+            PrimitiveType { IsAny: true } or PrimitiveType { DisplayName: "unknown" or "void" or "undefined" } => true,
+            PrimitiveType { DisplayName: "null" } => loose,
+            UnionType union => union.Types.Any(member =>
+                ContainsAnyOrOptionalContainmentNullish(member, loose, depth + 1)),
+            _ => false,
+        };
+    }
 
     private bool IsComparableForNarrowing(
         TsType type,
@@ -7542,6 +8452,30 @@ public sealed partial class Checker
             return false;
         }
 
+        var receiverExpression = expression switch
+        {
+            PropertyAccessExpressionSyntax propertyAccess => propertyAccess.Expression,
+            ElementAccessExpressionSyntax elementAccess => elementAccess.Expression,
+            _ => null!,
+        };
+        var currentIsOptional = expression switch
+        {
+            PropertyAccessExpressionSyntax propertyAccess => propertyAccess.IsOptional,
+            ElementAccessExpressionSyntax elementAccess => elementAccess.IsOptional,
+            _ => false,
+        };
+        if (!currentIsOptional &&
+            IsOptionalChainParticipant(receiverExpression) &&
+            OptionalChainExpressionHasActualNullish(receiverExpression))
+        {
+            // Provenance: pinned typescript-go checker.go checkPropertyAccessChain /
+            // checkElementAccessChain separate the optional-chain short-circuit marker
+            // from actual undefined produced by optional properties. Do not publish a
+            // short-circuit flow result when the chain receiver itself may be undefined.
+            path = default;
+            return false;
+        }
+
         if (TryGetStructuralFlowPath(expression, out var narrowedPath) &&
             narrowedPath.Root is not null &&
             narrowedPath.Property is not null &&
@@ -7589,6 +8523,92 @@ public sealed partial class Checker
         InstantiationExpressionSyntax instantiation => IsOptionalChainParticipant(instantiation.Expression),
         _ => false,
     };
+
+    private bool ShouldSuppressOptionalChainNullishReport(ExpressionSyntax access)
+    {
+        var (isOptional, receiver) = access switch
+        {
+            PropertyAccessExpressionSyntax property => (property.IsOptional, property.Expression),
+            ElementAccessExpressionSyntax element => (element.IsOptional, element.Expression),
+            _ => (false, null!),
+        };
+        if (isOptional)
+        {
+            return true;
+        }
+
+        return receiver is not null &&
+            IsOptionalChainParticipant(receiver) &&
+            !OptionalChainExpressionHasActualNullish(receiver);
+    }
+
+    private bool OptionalChainExpressionHasActualNullish(ExpressionSyntax rawExpression)
+    {
+        var expression = UnwrapParentheses(rawExpression);
+        return expression switch
+        {
+            PropertyAccessExpressionSyntax access =>
+                (!access.IsOptional && OptionalChainExpressionHasActualNullish(access.Expression)) ||
+                OptionalChainPropertyResultCanBeNullish(access),
+            ElementAccessExpressionSyntax element =>
+                (!element.IsOptional && OptionalChainExpressionHasActualNullish(element.Expression)) ||
+                OptionalChainElementResultCanBeNullish(element),
+            CallExpressionSyntax call =>
+                !call.IsOptional && OptionalChainExpressionHasActualNullish(call.Expression),
+            NonNullExpressionSyntax => false,
+            _ => false,
+        };
+    }
+
+    private bool OptionalChainPropertyResultCanBeNullish(PropertyAccessExpressionSyntax access)
+    {
+        var receiverType = GetOptionalAccessReceiverType(access.Expression);
+        if (!TryCollectOptionalReceiverMembers(receiverType, out var members, out _, out var immediateResult))
+        {
+            return true;
+        }
+
+        if (immediateResult is not null)
+        {
+            return ContainsNullish(immediateResult);
+        }
+
+        foreach (var member in members)
+        {
+            if (TryGetPropertyType(member, access.Name.Value, out var propertyType) &&
+                ContainsNullish(propertyType))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private bool OptionalChainElementResultCanBeNullish(ElementAccessExpressionSyntax access)
+    {
+        var receiverType = GetOptionalAccessReceiverType(access.Expression);
+        var indexType = GetOptionalAccessReceiverType(access.ArgumentExpression);
+        if (!TryCollectOptionalReceiverMembers(receiverType, out var members, out _, out var immediateResult))
+        {
+            return true;
+        }
+
+        if (immediateResult is not null)
+        {
+            return ContainsNullish(immediateResult);
+        }
+
+        foreach (var member in members)
+        {
+            if (ContainsNullish(ResolveElementAccessType(member, indexType)))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 
     private TsType GetOptionalAccessReceiverType(ExpressionSyntax expression)
     {
@@ -7927,6 +8947,14 @@ public sealed partial class Checker
 
     private bool HasNestedFunctionAssignments(ValueSymbol symbol) =>
         GetFlowAssignmentSites(symbol).Any(static site => site.InNestedFunction);
+
+    private bool CanCaptureMutableLocalNarrowing(ValueSymbol symbol, TextSpan closureSpan) =>
+        GetFlowAssignmentSites(symbol).All(site =>
+            !site.InNestedFunction && site.Span.Start < closureSpan.Start);
+
+    private bool CanCaptureParameterNarrowing(ValueSymbol symbol, TextSpan closureSpan) =>
+        GetFlowAssignmentSites(symbol).All(site =>
+            !site.InNestedFunction && site.Span.Start < closureSpan.Start);
 
     private SyntaxKind GetVariableDeclarationKind(VariableDeclarationSyntax declaration)
     {

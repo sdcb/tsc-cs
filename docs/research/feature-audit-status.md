@@ -1,0 +1,1224 @@
+# Feature and file audit status — 2026-12-25/26
+
+This matrix is the live coverage record for the full-repository tscs correctness audit wave. It is updated throughout the wave; an `in-progress` entry is not an audit conclusion, and `reviewed-no-finding` applies only to the line range recorded in the row. The frozen oracle, manifests, expected outputs, baselines, release metadata and historical tags are out of the mutable scope and remain unchanged.
+
+## Baseline and reporting rules
+
+- Repository HEAD at wave start: `74cf97bab0ea373632144a3b977448a357a73a4a`.
+- Code snapshot: `41ebb2539f4c2ee89b9d0d791023ce3423bee2ad`; release baseline: `c478963758b1fec796bfd3a08564922df2dd20ea` (`v0.3.1`).
+- Pinned oracle source: `.reference/typescript-go` (commit checked against `upstream.lock.json` by the harness); executable `artifacts/tools/tsgo.exe`.
+- Wave start: 2026-12-25 21:04 Asia/Shanghai. Final delivery window: 2026-12-26 08:30–09:00 Asia/Shanghai.
+- Allowed statuses: `not-reviewed`, `in-progress`, `reviewed-no-finding`, `reviewed-with-findings`, `verified`, `accepted-gap`. Non-product files use an explicit ownership class in the complete file registry below.
+- Findings live in `artifacts/review-audit/ledger.jsonl`; independent evidence lives in `artifacts/review-audit/findings/` and `artifacts/review-audit/repros/`. A source audit is not marked verified until a separate verifier confirms its repro against the oracle.
+
+## Coverage summary
+
+This is a first-wave result. The complete registry proves ownership and triage coverage;
+it does **not** claim that all ~156,000 authored compiler lines were reviewed line by line.
+
+| Measure | Total | Registered / assigned | Recorded review coverage | Remaining gap |
+| --- | ---: | ---: | --- | --- |
+| Authored product + correctness source files | 136 | 136 | Whole-file audits recorded for at least 24 files plus targeted ranges across the major core domains | Full line-by-line union not completed |
+| Authored compiler C# (`src/TypeScriptCS.Core`) | 98 | 98 | Broad whole-file and targeted audits of relations, binder, flow, parser, resolver, emit and diagnostics | Substantial unread lines/functions remain |
+| CLI C# (`src/TypeScriptCS.Cli`) | 1 | 1 | Targeted CLI/config/exit-code audit | Full line-by-line confirmation pending |
+| Correctness tools C# and PowerShell (`tools`, `eng`) | 28 | 28 | Targeted conformance/runner/real-project/VSCode audit | Full line-by-line confirmation pending |
+| Functional units | 40 | 40 | All 40 exposed in the functional matrix; most received targeted audit/finding coverage | No unit claimed exhaustively certified at 100% |
+| Reviewed source lines (estimated) | ~156,000 frozen snapshot lines | 100% inventoried | Roughly 20–30% across whole-file and targeted ranges; exact union not machine-instrumented | Roughly 70–80% of lines, plus unclosed residuals |
+| Ledger entries | 47 | 47 | 4 fixed with focused differential evidence, 2 rejected-resolved, 1 accepted-gap | 24 pending independent verification, 13 confirmed-should-fix, 2 confirmed-blocker, 1 active |
+
+The file rows below remain the frozen-snapshot registry and intentionally keep their initial
+`not-reviewed`/domain status where an exhaustive exact line range was not recorded. Per-root
+evidence and reviewed function/range details are in `artifacts/review-audit/findings/*`, the
+functional matrix, and `artifacts/review-audit/ledger.jsonl`.
+
+### Recorded audit domains and ranges
+
+- **Syntax/text/scanner/parser:** whole-file and targeted audits of `Scanner.cs`, `Parser.cs`,
+  `SyntaxNodes.cs`, text/encoding paths and parser recovery; reproducible grammar/recovery
+  findings and independent retests were recorded.
+- **Compilation/project/module resolution:** whole-file audits recorded for `ModuleGraph.cs`,
+  `ModuleResolver.cs`, `PackageJsonInfo.cs`, `ModuleFormat.cs`, `Compilation.cs`,
+  `ExternalHelperDiagnostics.cs`, with targeted `ProjectLoader*`, option/schema, CLI and tool
+  coverage.
+- **Relations/types/binder:** whole-file reviews of `DeferredTypes.cs` and `Symbols.cs`, broad
+  `ModuleBinder.cs` coverage (~5.1k of ~6.05k lines at the audit snapshot), and targeted
+  `TsType.cs`/`TypeResolver.cs`/inference/variance/mapped/conditional ranges.
+- **Flow/checker/classes/decorators/enums:** broad `Checker.Flow.cs`, class-body, class-flow,
+  enum/decorator and expression audits; multiple independent follow-up retests.
+- **Emit/declarations/source maps:** whole-file and targeted audits across declaration
+  inference/serialization, JavaScript emitter transforms, `CodeWriter.cs`, enums and source
+  maps; exact byte and consumer checks recorded in verifier reports.
+- **Unfinished queue:** full line-by-line review of unscoped methods/files, closure of the
+  remaining confirmed ledger findings, final residual held-out/VSCode/real-project evidence,
+  and any claim of 100% repository coverage.
+
+## Functional audit matrix
+
+| ID | Domain | Function / behavior | Primary C# locations | Go reference | Status | Reviewed range / coverage | Findings | Independent verification | Owner |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| F-REL-01 | Semantic | Type relation dispatcher, recursion and relation-passed cache | Checker.Helpers.cs TypeRelations; RelationCache.cs | checker/relater.go isTypeRelatedTo/isSimpleTypeRelatedTo | in-progress | pending | — | pending | relations-auditor |
+| F-REL-02 | Semantic | Variance, property/method/constructor signature compatibility | Checker.Helpers.cs; TsType.cs | checker/relater.go signaturesRelatedTo | not-reviewed | pending | — | pending | relations-auditor |
+| F-REL-03 | Semantic | Intersection/union reduction and keyed pair comparisons | UnionOrIntersectionPropertyResolver.cs; Checker.Helpers.cs | checker/relater.go structuredTypeRelatedTo | in-progress | pending | — | pending | relations-auditor |
+| F-REL-04 | Semantic | Conditional, mapped, template-literal and deferred type materialization | DeferredTypes.cs; TemplateLiteralType.cs; TypeResolver.cs | checker/types.go; checker/inference.go | in-progress | pending | — | pending | relations-auditor |
+| F-REL-05 | Semantic | Generic instantiation, substitution and inference variance | TypeMapper.cs; Checker.Helpers.cs; Checker.cs | checker/mapper.go; checker/inference.go | in-progress | pending | — | pending | relations-auditor |
+| F-REL-06 | Semantic | Relation memoization, negative caches, active-pair termination and reentrancy | RelationCache.cs; Checker.cs; Checker.Helpers.cs | checker/relater.go relation caches | in-progress | pending | — | pending | relations-auditor |
+| F-FLOW-01 | Semantic | Flow-state representation, branch joins and aliasing | Checker.Flow.cs | checker/flow.go | in-progress | pending | — | pending | flow-auditor |
+| F-FLOW-02 | Semantic | Assignment and captured assignment propagation | Checker.Flow.cs | checker/flow.go | in-progress | pending | — | pending | flow-auditor |
+| F-FLOW-03 | Semantic | Type guards, discriminants, instanceof/typeof and truthiness narrowing | Checker.Flow.cs | checker/flow.go | in-progress | pending | — | pending | flow-auditor |
+| F-FLOW-04 | Semantic | Default parameters/initializers, definite assignment, asserts-this | Checker.Flow.cs; Checker.Helpers.cs | checker/flow.go | in-progress | pending | — | pending | flow-auditor |
+| F-FLOW-05 | Semantic | Loops, for-in/of, switch exhaustiveness and return/jump analysis | Checker.Flow.cs; Checker.Jumps.cs; Checker.Enums.cs | checker/flow.go; checker/checker.go | in-progress | pending | — | pending | flow-auditor |
+| F-FLOW-06 | Semantic | Depth limits and malformed-tree robustness | Checker.Robustness.cs | checker/checker.go recursion guards | in-progress | pending | — | pending | flow-auditor |
+| F-SYN-01 | Syntax | Scanner tokenization, trivia, literals, JSX and recovery | Syntax/Scanner.cs; Syntax/Token.cs | parser/scanner.go | in-progress | pending | — | pending | syntax-emit-auditor |
+| F-SYN-02 | Syntax | Parser grammar, member/statement recovery and diagnostic ordering | Syntax/Parser.cs | parser/parser.go | in-progress | pending | — | pending | syntax-emit-auditor |
+| F-SYN-03 | Syntax | Text position mapping, UTF-16 spans and string literal decoding | Text/*; StringUtil/* | core/text.go; core/utf8.go | not-reviewed | pending | — | pending | main |
+| F-SYN-04 | Syntax | Object-literal duplicate/spread diagnostics TS1117/TS2783 | Checker.cs; Checker.Helpers.cs | checker/checker.go checkObjectLiteral | in-progress | pending | — | pending | object-literal-verifier |
+| F-EMIT-01 | Emit | Declaration emission shape, visibility, computed keys and portability | Emit/DeclarationEmitter*.cs; DeclarationType.cs | checker/emitresolver.go; printer | in-progress | pending | — | pending | syntax-emit-auditor |
+| F-EMIT-02 | Emit | Declaration inference and closure serialization | Emit/DeclarationEmitter.Inference.cs; DeclarationEmitter.Closure.cs | checker/inference.go; checker/printer.go | in-progress | pending | — | pending | syntax-emit-auditor |
+| F-EMIT-03 | Emit | JavaScript core emit, comments and formatting | Emit/JavaScriptEmitter.cs; JavaScriptEmitter.Comments.cs; CodeWriter.cs | printer/* | in-progress | pending | — | pending | syntax-emit-auditor |
+| F-EMIT-04 | Emit | Modules, namespaces, imports/exports and helper elision | Emit/JavaScriptEmitter.Modules.cs; JavaScriptEmitter.Namespace.cs; JavaScriptEmitter.Helpers.cs | printer; checker/exports.go | in-progress | pending | — | pending | syntax-emit-auditor |
+| F-EMIT-05 | Emit | Decorators, class features, static blocks, using and legacy transforms | Emit/JavaScriptEmitter.Decorators.cs; StandardDecorators.cs; ClassFeatures.cs; Using.cs | printer/transforms | in-progress | pending | — | pending | syntax-emit-auditor |
+| F-EMIT-06 | Emit | Optional chains, logical assignments, object rest/spread and JSX | Emit/JavaScriptEmitter.OptionalChains.cs; ObjectRest*.cs; Jsx*.cs | printer/transforms | in-progress | pending | — | pending | syntax-emit-auditor |
+| F-EMIT-07 | Emit | Source map ranges and VLQ encoding | Emit/SourceMap/* | sourcemap/* | in-progress | pending | — | pending | syntax-emit-auditor |
+| F-EMIT-08 | Emit | Type printing and enum constant evaluation | Emit/TypePrinter.cs; EnumConstantEvaluator.cs | checker/printer.go; checker/evaluator | in-progress | pending | — | pending | syntax-emit-auditor |
+| F-BIND-01 | Semantic | Binder symbols/scopes, namespaces, ambient globals and declaration merging | ModuleBinder*.cs; Symbols.cs; SymbolLinks.cs | binder/binder.go | in-progress | pending | — | pending | class-module-verifier |
+| F-BIND-02 | Semantic | Module/export binding, strict-mode diagnostics and augmentation | ModuleBinder*.cs; ModuleSymbols.cs | binder/binder.go; checker/exports.go | in-progress | pending | — | pending | class-module-verifier |
+| F-CLS-01 | Semantic | Class declarations, member resolution, inheritance and mixins | Checker.Classes.cs; Checker.Classes.Heritage.cs | checker/checker.go | in-progress | pending | — | pending | class-module-verifier |
+| F-CLS-02 | Semantic | Accessibility, override, accessor/property and constructor diagnostics | Checker.ClassDiagnostics.cs; Checker.SuperCalls.cs | checker/checker.go; checker/grammarchecks.go | in-progress | pending | — | pending | class-module-verifier |
+| F-CLS-03 | Semantic | Overload resolution and implementation compatibility | Checker.Classes.cs; Checker.Helpers.cs | checker/checker.go | not-reviewed | pending | — | pending | main |
+| F-CLS-04 | Semantic | Decorator checking and metadata | Checker.Decorators.cs | checker/checker.go | not-reviewed | pending | — | pending | main |
+| F-DECL-01 | Semantic | Enums, destructuring assignments, grammar diagnostics and super calls | Checker.Enums.cs; Checker.DestructuringAssignments.cs; Checker.Grammar.cs; Checker.SuperCalls.cs | checker/checker.go; checker/grammarchecks.go | not-reviewed | pending | — | pending | main |
+| F-MOD-01 | Project | Module specifier resolution, package.json exports/types and extension rules | Project/ModuleResolver.cs; PackageJsonInfo.cs; ModuleFormat.cs; PathUtilities.cs | module/resolver.go; core/nodemodules.go | in-progress | pending | — | pending | class-module-verifier |
+| F-MOD-02 | Project | tsconfig loading, extends, option parsing and validation | Project/ProjectLoader.cs; ProjectLoader.Extends.cs; CompilerOptions.cs; CompilerOptionValidator.cs | execute/tsc; core/compileroptions.go; project | not-reviewed | pending | — | pending | main |
+| F-MOD-03 | Compilation | Program graph construction, parse/check/emit orchestration and diagnostics | Compilation/Compilation.cs; ModuleGraph.cs; ExternalHelperDiagnostics.cs | project/program.go; execute/tsc/compile.go | in-progress | pending | — | pending | main |
+| F-DIAG-01 | Diagnostics | Diagnostic model, spans, message catalog and ordering | Diagnostics/Diagnostic.cs; DiagnosticMessages.Generated.cs; Semantic/SemanticDiagnosticContext.cs | diagnostics/*; checker/checker.go | not-reviewed | pending | — | pending | main |
+| F-ENV-01 | Semantic | Bundled library loading, default libs and feature checks | Bundled/BundledLibs.cs; Semantic/BundledLibraryLoader.cs; Bundled/Libs/* | bundled/*; checker/checker.go | not-reviewed | pending | — | pending | main |
+| F-CLI-01 | CLI | CLI argument/file/config handling, exit codes and output paths | src/TypeScriptCS.Cli/Program.cs | execute/tsc/*; cmd/tsgo/* | not-reviewed | pending | — | pending | main |
+| F-TOOL-01 | Tools | Conformance runner, manifests, baselines and regression gate | tools/Conformance/*.cs | n/a (tscs verification harness) | not-reviewed | pending | — | pending | main |
+| F-TOOL-02 | Tools | Held-out generators, robustness corpus/runner and diagnostic generator | tools/Conformance/heldout-*.ps1; tools/Harness/*.cs; tools/Generators/*.cs | n/a (tscs verification harness) | not-reviewed | pending | — | pending | main |
+| F-ENG-01 | Engineering | Verify, conformance, real-project, VSCode and benchmark scripts | eng/*.ps1 | n/a (project verification harness) | not-reviewed | pending | — | pending | main |
+
+## Product and correctness source file matrix
+
+Every `.cs`, `.ps1`, project, solution, build-property, global configuration and upstream lock file. `Bundled/Libs/*.d.ts` are registered individually in the complete repository registry as frozen vendored inputs.
+
+| ID | Domain | File | Lines | Status | Reviewed lines/functions | Findings | Independent verification | Owner | Next action |
+| --- | --- | --- | ---: | --- | --- | --- | --- | --- | --- |
+| SRC-001 | Build/Config | `Directory.Build.props` | 21 | not-reviewed | — | — | pending | main | correctness/verification or build path queued |
+| SRC-002 | Build/Config | `TypeScriptCS.slnx` | 8 | not-reviewed | — | — | pending | main | correctness/verification or build path queued |
+| SRC-003 | Engineering | `eng/benchmark.ps1` | 33 | not-reviewed | — | — | pending | main | correctness/verification or build path queued |
+| SRC-004 | Engineering | `eng/bootstrap-oracle.ps1` | 52 | not-reviewed | — | — | pending | main | correctness/verification or build path queued |
+| SRC-005 | Engineering | `eng/competitor-bench.ps1` | 1803 | not-reviewed | — | — | pending | main | correctness/verification or build path queued |
+| SRC-006 | Engineering | `eng/conformance.ps1` | 188 | not-reviewed | — | — | pending | main | correctness/verification or build path queued |
+| SRC-007 | Engineering | `eng/generate-diagnostics.ps1` | 14 | not-reviewed | — | — | pending | main | correctness/verification or build path queued |
+| SRC-008 | Engineering | `eng/profile.ps1` | 67 | not-reviewed | — | — | pending | main | correctness/verification or build path queued |
+| SRC-009 | Engineering | `eng/real-projects.ps1` | 1305 | not-reviewed | — | — | pending | main | correctness/verification or build path queued |
+| SRC-010 | Engineering | `eng/verify.ps1` | 24 | not-reviewed | — | — | pending | main | correctness/verification or build path queued |
+| SRC-011 | Engineering | `eng/vscode-check.ps1` | 804 | not-reviewed | — | — | pending | main | correctness/verification or build path queued |
+| SRC-012 | Build/Config | `global.json` | 7 | not-reviewed | — | — | pending | main | correctness/verification or build path queued |
+| SRC-013 | CLI | `src/TypeScriptCS.Cli/Program.cs` | 581 | not-reviewed | — | — | pending | main | queue |
+| SRC-014 | CLI | `src/TypeScriptCS.Cli/TypeScriptCS.Cli.csproj` | 28 | not-reviewed | — | — | pending | main | correctness/verification or build path queued |
+| SRC-015 | Semantic | `src/TypeScriptCS.Core/Bundled/BundledLibs.cs` | 49 | not-reviewed | — | — | pending | main | queue |
+| SRC-016 | Compilation | `src/TypeScriptCS.Core/Compilation/Compilation.cs` | 1754 | not-reviewed | — | — | pending | main | queue |
+| SRC-017 | Compilation | `src/TypeScriptCS.Core/Compilation/CompilerExitCodes.cs` | 27 | not-reviewed | — | — | pending | main | queue |
+| SRC-018 | Compilation | `src/TypeScriptCS.Core/Compilation/ExternalHelperDiagnostics.cs` | 530 | not-reviewed | — | — | pending | main | queue |
+| SRC-019 | Compilation | `src/TypeScriptCS.Core/Compilation/ModuleGraph.cs` | 781 | in-progress | — | — | pending | class-module-verifier | high-risk probes and source localization |
+| SRC-020 | Build/Config | `src/TypeScriptCS.Core/CompilerVersion.cs` | 7 | not-reviewed | — | — | pending | main | queue |
+| SRC-021 | Diagnostics | `src/TypeScriptCS.Core/Diagnostics/Diagnostic.cs` | 275 | not-reviewed | — | — | pending | main | queue |
+| SRC-022 | Diagnostics | `src/TypeScriptCS.Core/Diagnostics/DiagnosticMessages.Generated.cs` | 2158 | not-reviewed | — | — | pending | main | queue |
+| SRC-023 | Emit | `src/TypeScriptCS.Core/Emit/CodeWriter.cs` | 274 | not-reviewed | — | — | pending | main | queue |
+| SRC-024 | Emit | `src/TypeScriptCS.Core/Emit/DeclarationEmitter.BindingPatterns.cs` | 198 | in-progress | — | — | pending | syntax-emit-auditor | syntax/emit whole-file pass started |
+| SRC-025 | Emit | `src/TypeScriptCS.Core/Emit/DeclarationEmitter.Closure.cs` | 814 | in-progress | — | — | pending | syntax-emit-auditor | syntax/emit whole-file pass started |
+| SRC-026 | Emit | `src/TypeScriptCS.Core/Emit/DeclarationEmitter.Inference.cs` | 3278 | in-progress | — | — | pending | syntax-emit-auditor | syntax/emit whole-file pass started |
+| SRC-027 | Emit | `src/TypeScriptCS.Core/Emit/DeclarationEmitter.Serialization.cs` | 215 | in-progress | — | — | pending | syntax-emit-auditor | syntax/emit whole-file pass started |
+| SRC-028 | Emit | `src/TypeScriptCS.Core/Emit/DeclarationEmitter.Visibility.cs` | 699 | in-progress | — | — | pending | syntax-emit-auditor | syntax/emit whole-file pass started |
+| SRC-029 | Emit | `src/TypeScriptCS.Core/Emit/DeclarationEmitter.cs` | 3325 | in-progress | — | — | pending | syntax-emit-auditor | syntax/emit whole-file pass started |
+| SRC-030 | Emit | `src/TypeScriptCS.Core/Emit/DeclarationType.cs` | 419 | not-reviewed | — | — | pending | main | queue |
+| SRC-031 | Emit | `src/TypeScriptCS.Core/Emit/EnumConstantEvaluator.cs` | 367 | not-reviewed | — | — | pending | main | queue |
+| SRC-032 | Emit | `src/TypeScriptCS.Core/Emit/JavaScriptEmitOptions.cs` | 76 | not-reviewed | — | — | pending | main | queue |
+| SRC-033 | Emit | `src/TypeScriptCS.Core/Emit/JavaScriptEmitter.ClassFeatures.cs` | 2617 | in-progress | — | — | pending | syntax-emit-auditor | syntax/emit whole-file pass started |
+| SRC-034 | Emit | `src/TypeScriptCS.Core/Emit/JavaScriptEmitter.Comments.cs` | 451 | in-progress | — | — | pending | syntax-emit-auditor | syntax/emit whole-file pass started |
+| SRC-035 | Emit | `src/TypeScriptCS.Core/Emit/JavaScriptEmitter.Decorators.cs` | 876 | in-progress | — | — | pending | syntax-emit-auditor | syntax/emit whole-file pass started |
+| SRC-036 | Emit | `src/TypeScriptCS.Core/Emit/JavaScriptEmitter.Helpers.cs` | 1129 | in-progress | — | — | pending | syntax-emit-auditor | syntax/emit whole-file pass started |
+| SRC-037 | Emit | `src/TypeScriptCS.Core/Emit/JavaScriptEmitter.Jsx.Helpers.cs` | 751 | in-progress | — | — | pending | syntax-emit-auditor | syntax/emit whole-file pass started |
+| SRC-038 | Emit | `src/TypeScriptCS.Core/Emit/JavaScriptEmitter.Jsx.cs` | 1848 | in-progress | — | — | pending | syntax-emit-auditor | syntax/emit whole-file pass started |
+| SRC-039 | Emit | `src/TypeScriptCS.Core/Emit/JavaScriptEmitter.LegacyTransforms.cs` | 1027 | in-progress | — | — | pending | syntax-emit-auditor | syntax/emit whole-file pass started |
+| SRC-040 | Emit | `src/TypeScriptCS.Core/Emit/JavaScriptEmitter.LogicalAssignments.cs` | 739 | in-progress | — | — | pending | syntax-emit-auditor | syntax/emit whole-file pass started |
+| SRC-041 | Emit | `src/TypeScriptCS.Core/Emit/JavaScriptEmitter.Modules.cs` | 2220 | in-progress | — | — | pending | syntax-emit-auditor | syntax/emit whole-file pass started |
+| SRC-042 | Emit | `src/TypeScriptCS.Core/Emit/JavaScriptEmitter.Namespace.cs` | 1473 | in-progress | — | — | pending | syntax-emit-auditor | syntax/emit whole-file pass started |
+| SRC-043 | Emit | `src/TypeScriptCS.Core/Emit/JavaScriptEmitter.ObjectRest.Assignment.cs` | 1505 | in-progress | — | — | pending | syntax-emit-auditor | syntax/emit whole-file pass started |
+| SRC-044 | Emit | `src/TypeScriptCS.Core/Emit/JavaScriptEmitter.ObjectRest.Flatten.cs` | 1636 | in-progress | — | — | pending | syntax-emit-auditor | syntax/emit whole-file pass started |
+| SRC-045 | Emit | `src/TypeScriptCS.Core/Emit/JavaScriptEmitter.ObjectRest.cs` | 620 | in-progress | — | — | pending | syntax-emit-auditor | syntax/emit whole-file pass started |
+| SRC-046 | Emit | `src/TypeScriptCS.Core/Emit/JavaScriptEmitter.OptionalChains.cs` | 2153 | in-progress | — | — | pending | syntax-emit-auditor | syntax/emit whole-file pass started |
+| SRC-047 | Emit | `src/TypeScriptCS.Core/Emit/JavaScriptEmitter.StandardDecorators.cs` | 4939 | in-progress | — | — | pending | syntax-emit-auditor | syntax/emit whole-file pass started |
+| SRC-048 | Emit | `src/TypeScriptCS.Core/Emit/JavaScriptEmitter.StaticBlocks.cs` | 304 | in-progress | — | — | pending | syntax-emit-auditor | syntax/emit whole-file pass started |
+| SRC-049 | Emit | `src/TypeScriptCS.Core/Emit/JavaScriptEmitter.Using.cs` | 407 | in-progress | — | — | pending | syntax-emit-auditor | syntax/emit whole-file pass started |
+| SRC-050 | Emit | `src/TypeScriptCS.Core/Emit/JavaScriptEmitter.cs` | 5866 | in-progress | — | — | pending | syntax-emit-auditor | syntax/emit whole-file pass started |
+| SRC-051 | Emit | `src/TypeScriptCS.Core/Emit/SourceMap/Base64Vlq.cs` | 86 | in-progress | — | — | pending | syntax-emit-auditor | syntax/emit whole-file pass started |
+| SRC-052 | Emit | `src/TypeScriptCS.Core/Emit/SourceMap/SourceMapBuilder.cs` | 408 | in-progress | — | — | pending | syntax-emit-auditor | syntax/emit whole-file pass started |
+| SRC-053 | Emit | `src/TypeScriptCS.Core/Emit/SourceMap/SourceMapRanges.cs` | 456 | in-progress | — | — | pending | syntax-emit-auditor | syntax/emit whole-file pass started |
+| SRC-054 | Emit | `src/TypeScriptCS.Core/Emit/TypePrinter.cs` | 851 | in-progress | — | — | pending | syntax-emit-auditor | syntax/emit whole-file pass started |
+| SRC-055 | Project | `src/TypeScriptCS.Core/Project/CompilerOptionValidator.cs` | 403 | not-reviewed | — | — | pending | main | queue |
+| SRC-056 | Project | `src/TypeScriptCS.Core/Project/CompilerOptions.cs` | 308 | not-reviewed | — | — | pending | main | queue |
+| SRC-057 | Project | `src/TypeScriptCS.Core/Project/ModuleFormat.cs` | 236 | not-reviewed | — | — | pending | main | queue |
+| SRC-058 | Project | `src/TypeScriptCS.Core/Project/ModuleResolver.cs` | 1613 | in-progress | — | — | pending | class-module-verifier | high-risk probes and source localization |
+| SRC-059 | Project | `src/TypeScriptCS.Core/Project/PackageJsonInfo.cs` | 173 | not-reviewed | — | — | pending | main | queue |
+| SRC-060 | Project | `src/TypeScriptCS.Core/Project/PathUtilities.cs` | 90 | not-reviewed | — | — | pending | main | queue |
+| SRC-061 | Project | `src/TypeScriptCS.Core/Project/ProjectLoader.Extends.cs` | 481 | not-reviewed | — | — | pending | main | queue |
+| SRC-062 | Project | `src/TypeScriptCS.Core/Project/ProjectLoader.cs` | 1036 | not-reviewed | — | — | pending | main | queue |
+| SRC-063 | Semantic | `src/TypeScriptCS.Core/Semantic/BundledLibraryLoader.cs` | 691 | not-reviewed | — | — | pending | main | queue |
+| SRC-064 | Semantic | `src/TypeScriptCS.Core/Semantic/CheckFlags.cs` | 88 | not-reviewed | — | — | pending | main | queue |
+| SRC-065 | Semantic | `src/TypeScriptCS.Core/Semantic/Checker.ClassDiagnostics.cs` | 2418 | in-progress | — | — | pending | class-module-verifier | high-risk probes and source localization |
+| SRC-066 | Semantic | `src/TypeScriptCS.Core/Semantic/Checker.Classes.Heritage.cs` | 928 | in-progress | — | — | pending | class-module-verifier | high-risk probes and source localization |
+| SRC-067 | Semantic | `src/TypeScriptCS.Core/Semantic/Checker.Classes.cs` | 8239 | in-progress | — | — | pending | class-module-verifier | high-risk probes and source localization |
+| SRC-068 | Semantic | `src/TypeScriptCS.Core/Semantic/Checker.Decorators.cs` | 1604 | not-reviewed | — | — | pending | main | queue |
+| SRC-069 | Semantic | `src/TypeScriptCS.Core/Semantic/Checker.DestructuringAssignments.cs` | 357 | not-reviewed | — | — | pending | main | queue |
+| SRC-070 | Semantic | `src/TypeScriptCS.Core/Semantic/Checker.Enums.cs` | 689 | not-reviewed | — | — | pending | main | queue |
+| SRC-071 | Semantic | `src/TypeScriptCS.Core/Semantic/Checker.Flow.cs` | 8836 | in-progress | — | — | pending | flow-auditor | flow/narrowing whole-file pass started |
+| SRC-072 | Semantic | `src/TypeScriptCS.Core/Semantic/Checker.Grammar.cs` | 112 | not-reviewed | — | — | pending | main | queue |
+| SRC-073 | Semantic | `src/TypeScriptCS.Core/Semantic/Checker.Helpers.cs` | 11722 | in-progress | — | — | pending | relations-auditor | relations/cache/instantiation slices queued |
+| SRC-074 | Semantic | `src/TypeScriptCS.Core/Semantic/Checker.Jumps.cs` | 357 | in-progress | — | — | pending | flow-auditor | flow/narrowing whole-file pass started |
+| SRC-075 | Semantic | `src/TypeScriptCS.Core/Semantic/Checker.Robustness.cs` | 693 | in-progress | — | — | pending | flow-auditor | flow/narrowing whole-file pass started |
+| SRC-076 | Semantic | `src/TypeScriptCS.Core/Semantic/Checker.SuperCalls.cs` | 317 | not-reviewed | — | — | pending | main | queue |
+| SRC-077 | Semantic | `src/TypeScriptCS.Core/Semantic/Checker.cs` | 25496 | in-progress | — | — | pending | relations-auditor | relations/cache/instantiation slices queued |
+| SRC-078 | Semantic | `src/TypeScriptCS.Core/Semantic/DeferredTypes.cs` | 3601 | in-progress | — | — | pending | relations-auditor | relations/cache/instantiation slices queued |
+| SRC-079 | Semantic | `src/TypeScriptCS.Core/Semantic/FlowFlags.cs` | 105 | in-progress | — | — | pending | flow-auditor | flow/narrowing whole-file pass started |
+| SRC-080 | Semantic | `src/TypeScriptCS.Core/Semantic/InferencePriority.cs` | 144 | not-reviewed | — | — | pending | main | queue |
+| SRC-081 | Semantic | `src/TypeScriptCS.Core/Semantic/ModuleBinder.Diagnostics.cs` | 415 | in-progress | — | — | pending | class-module-verifier | high-risk probes and source localization |
+| SRC-082 | Semantic | `src/TypeScriptCS.Core/Semantic/ModuleBinder.StrictMode.cs` | 1579 | in-progress | — | — | pending | class-module-verifier | high-risk probes and source localization |
+| SRC-083 | Semantic | `src/TypeScriptCS.Core/Semantic/ModuleBinder.cs` | 6019 | in-progress | — | — | pending | class-module-verifier | high-risk probes and source localization |
+| SRC-084 | Semantic | `src/TypeScriptCS.Core/Semantic/ModuleSymbols.cs` | 301 | in-progress | — | — | pending | class-module-verifier | high-risk probes and source localization |
+| SRC-085 | Semantic | `src/TypeScriptCS.Core/Semantic/NoInferType.cs` | 98 | not-reviewed | — | — | pending | main | queue |
+| SRC-086 | Semantic | `src/TypeScriptCS.Core/Semantic/ObjectFlags.cs` | 97 | not-reviewed | — | — | pending | main | queue |
+| SRC-087 | Semantic | `src/TypeScriptCS.Core/Semantic/ObjectFlagsClassifier.cs` | 174 | not-reviewed | — | — | pending | main | queue |
+| SRC-088 | Semantic | `src/TypeScriptCS.Core/Semantic/RelationCache.cs` | 79 | in-progress | — | — | pending | relations-auditor | relations/cache/instantiation slices queued |
+| SRC-089 | Semantic | `src/TypeScriptCS.Core/Semantic/RelationFlags.cs` | 104 | not-reviewed | — | — | pending | main | queue |
+| SRC-090 | Semantic | `src/TypeScriptCS.Core/Semantic/SemanticDiagnosticContext.cs` | 44 | not-reviewed | — | — | pending | main | queue |
+| SRC-091 | Semantic | `src/TypeScriptCS.Core/Semantic/SymbolFlags.cs` | 492 | not-reviewed | — | — | pending | main | queue |
+| SRC-092 | Semantic | `src/TypeScriptCS.Core/Semantic/SymbolLinks.cs` | 131 | not-reviewed | — | — | pending | main | queue |
+| SRC-093 | Semantic | `src/TypeScriptCS.Core/Semantic/Symbols.cs` | 1721 | not-reviewed | — | — | pending | main | queue |
+| SRC-094 | Semantic | `src/TypeScriptCS.Core/Semantic/TemplateLiteralType.cs` | 1250 | not-reviewed | — | — | pending | main | queue |
+| SRC-095 | Semantic | `src/TypeScriptCS.Core/Semantic/TsType.cs` | 14873 | in-progress | — | — | pending | relations-auditor | relations/cache/instantiation slices queued |
+| SRC-096 | Semantic | `src/TypeScriptCS.Core/Semantic/TypeFlags.cs` | 442 | not-reviewed | — | — | pending | main | queue |
+| SRC-097 | Semantic | `src/TypeScriptCS.Core/Semantic/TypeMapper.cs` | 770 | in-progress | — | — | pending | relations-auditor | relations/cache/instantiation slices queued |
+| SRC-098 | Semantic | `src/TypeScriptCS.Core/Semantic/TypeResolver.cs` | 14975 | in-progress | — | — | pending | relations-auditor | relations/cache/instantiation slices queued |
+| SRC-099 | Semantic | `src/TypeScriptCS.Core/Semantic/UnionOrIntersectionPropertyResolver.cs` | 789 | in-progress | — | — | pending | relations-auditor | relations/cache/instantiation slices queued |
+| SRC-100 | Syntax/Text | `src/TypeScriptCS.Core/StringUtil/JsStringCodec.cs` | 284 | not-reviewed | — | — | pending | main | queue |
+| SRC-101 | Syntax/Text | `src/TypeScriptCS.Core/StringUtil/JsStringLiteralDecoder.cs` | 297 | not-reviewed | — | — | pending | main | queue |
+| SRC-102 | Syntax/Text | `src/TypeScriptCS.Core/Syntax/NodeFlags.cs` | 81 | in-progress | — | — | pending | syntax-emit-auditor | syntax/emit whole-file pass started |
+| SRC-103 | Syntax/Text | `src/TypeScriptCS.Core/Syntax/Parser.cs` | 7511 | in-progress | — | — | pending | syntax-emit-auditor | syntax/emit whole-file pass started |
+| SRC-104 | Syntax/Text | `src/TypeScriptCS.Core/Syntax/Scanner.cs` | 2090 | in-progress | — | — | pending | syntax-emit-auditor | syntax/emit whole-file pass started |
+| SRC-105 | Syntax/Text | `src/TypeScriptCS.Core/Syntax/SyntaxKind.cs` | 680 | in-progress | — | — | pending | syntax-emit-auditor | syntax/emit whole-file pass started |
+| SRC-106 | Syntax/Text | `src/TypeScriptCS.Core/Syntax/SyntaxListBuilder.cs` | 59 | in-progress | — | — | pending | syntax-emit-auditor | syntax/emit whole-file pass started |
+| SRC-107 | Syntax/Text | `src/TypeScriptCS.Core/Syntax/SyntaxNodes.cs` | 1704 | in-progress | — | — | pending | syntax-emit-auditor | syntax/emit whole-file pass started |
+| SRC-108 | Syntax/Text | `src/TypeScriptCS.Core/Syntax/Token.cs` | 28 | in-progress | — | — | pending | syntax-emit-auditor | syntax/emit whole-file pass started |
+| SRC-109 | Syntax/Text | `src/TypeScriptCS.Core/Text/PositionMap.cs` | 123 | not-reviewed | — | — | pending | main | queue |
+| SRC-110 | Syntax/Text | `src/TypeScriptCS.Core/Text/SourceText.cs` | 221 | not-reviewed | — | — | pending | main | queue |
+| SRC-111 | Syntax/Text | `src/TypeScriptCS.Core/Text/SourceTextDecoder.cs` | 158 | not-reviewed | — | — | pending | main | queue |
+| SRC-112 | Syntax/Text | `src/TypeScriptCS.Core/Text/TextSpan.cs` | 12 | not-reviewed | — | — | pending | main | queue |
+| SRC-113 | Build/Config | `src/TypeScriptCS.Core/TypeScriptCS.Core.csproj` | 24 | not-reviewed | — | — | pending | main | correctness/verification or build path queued |
+| SRC-114 | Tools/Conformance | `tools/Conformance/Baseline.cs` | 534 | not-reviewed | — | — | pending | main | correctness/verification or build path queued |
+| SRC-115 | Tools/Conformance | `tools/Conformance/Common.cs` | 142 | not-reviewed | — | — | pending | main | correctness/verification or build path queued |
+| SRC-116 | Tools/Conformance | `tools/Conformance/ConformanceRunner.cs` | 2216 | not-reviewed | — | — | pending | main | correctness/verification or build path queued |
+| SRC-117 | Tools/Conformance | `tools/Conformance/Inventory.cs` | 183 | not-reviewed | — | — | pending | main | correctness/verification or build path queued |
+| SRC-118 | Tools/Conformance | `tools/Conformance/Manifest.cs` | 141 | not-reviewed | — | — | pending | main | correctness/verification or build path queued |
+| SRC-119 | Tools/Conformance | `tools/Conformance/Models.cs` | 560 | not-reviewed | — | — | pending | main | correctness/verification or build path queued |
+| SRC-120 | Tools/Conformance | `tools/Conformance/OfficialTestParser.cs` | 224 | not-reviewed | — | — | pending | main | correctness/verification or build path queued |
+| SRC-121 | Tools/Conformance | `tools/Conformance/Program.cs` | 820 | not-reviewed | — | — | pending | main | correctness/verification or build path queued |
+| SRC-122 | Tools/Conformance | `tools/Conformance/Provenance.cs` | 157 | not-reviewed | — | — | pending | main | correctness/verification or build path queued |
+| SRC-123 | Tools/Conformance | `tools/Conformance/RegressionGate.cs` | 845 | not-reviewed | — | — | pending | main | correctness/verification or build path queued |
+| SRC-124 | Tools/Conformance | `tools/Conformance/SelfChecks.cs` | 1096 | not-reviewed | — | — | pending | main | correctness/verification or build path queued |
+| SRC-125 | Tools/Conformance | `tools/Conformance/TestConfiguration.cs` | 604 | not-reviewed | — | — | pending | main | correctness/verification or build path queued |
+| SRC-126 | Tools/Conformance | `tools/Conformance/TypeScriptCS.Conformance.csproj` | 9 | not-reviewed | — | — | pending | main | correctness/verification or build path queued |
+| SRC-127 | Tools/Conformance | `tools/Conformance/heldout-v7.ps1` | 335 | not-reviewed | — | — | pending | main | correctness/verification or build path queued |
+| SRC-128 | Tools/Conformance | `tools/Conformance/heldout-v8.ps1` | 479 | not-reviewed | — | — | pending | main | correctness/verification or build path queued |
+| SRC-129 | Tools/Generators | `tools/Generators/Diagnostics/Program.cs` | 129 | not-reviewed | — | — | pending | main | correctness/verification or build path queued |
+| SRC-130 | Tools/Generators | `tools/Generators/Diagnostics/TypeScriptCS.Generators.Diagnostics.csproj` | 9 | not-reviewed | — | — | pending | main | correctness/verification or build path queued |
+| SRC-131 | Tools/Harness | `tools/Harness/Program.cs` | 865 | not-reviewed | — | — | pending | main | correctness/verification or build path queued |
+| SRC-132 | Tools/Harness | `tools/Harness/RobustnessCorpus.cs` | 659 | not-reviewed | — | — | pending | main | correctness/verification or build path queued |
+| SRC-133 | Tools/Harness | `tools/Harness/RobustnessOptions.cs` | 148 | not-reviewed | — | — | pending | main | correctness/verification or build path queued |
+| SRC-134 | Tools/Harness | `tools/Harness/RobustnessRunner.cs` | 853 | not-reviewed | — | — | pending | main | correctness/verification or build path queued |
+| SRC-135 | Tools/Harness | `tools/Harness/TypeScriptCS.Harness.csproj` | 9 | not-reviewed | — | — | pending | main | correctness/verification or build path queued |
+| SRC-136 | Build/Config | `upstream.lock.json` | 29 | not-reviewed | — | — | pending | main | correctness/verification or build path queued |
+
+## Complete repository file registry
+
+Every git-tracked file has a class and status below. Product and harness files link to their detailed row; tests are the regression corpus; frozen inputs, assets, workflows and release-facing files remain unchanged during this wave.
+
+| Path | Lines | Class / status | Owner / reference |
+| --- | ---: | --- | --- |
+| `.gitattributes` | 9 | repository metadata: registered | wave-maintenance |
+| `.github/workflows/ci.yml` | 47 | frozen workflow: frozen-input | workflow-frozen |
+| `.github/workflows/release.yml` | 336 | frozen workflow: frozen-input | workflow-frozen |
+| `.gitignore` | 13 | repository metadata: registered | wave-maintenance |
+| `AGENTS.md` | 20 | repository metadata: registered | wave-maintenance |
+| `CONTRIBUTING.md` | 79 | repository metadata: registered | wave-maintenance |
+| `Directory.Build.props` | 21 | product source: not-reviewed | SRC-001 / main |
+| `LICENSE` | 55 | repository metadata: registered | wave-maintenance |
+| `README.md` | 223 | repository metadata: registered | wave-maintenance |
+| `SECURITY.md` | 46 | repository metadata: registered | wave-maintenance |
+| `STATE.md` | 90 | repository metadata: registered | wave-maintenance |
+| `THIRD_PARTY_NOTICES.md` | 26 | repository metadata: registered | wave-maintenance |
+| `TypeScriptCS.slnx` | 8 | product source: not-reviewed | SRC-002 / main |
+| `assets/CASCADIA_CODE_LICENSE.txt` | 94 | frozen release asset: frozen-input | release-asset-frozen |
+| `assets/icon-128.png` | binary | frozen release asset: frozen-input | release-asset-frozen |
+| `assets/icon-256.png` | binary | frozen release asset: frozen-input | release-asset-frozen |
+| `assets/icon-512.png` | binary | frozen release asset: frozen-input | release-asset-frozen |
+| `assets/icon.png` | binary | frozen release asset: frozen-input | release-asset-frozen |
+| `assets/icon.svg` | 247 | frozen release asset: frozen-input | release-asset-frozen |
+| `benchmarks/conformance/heldout-20261223-stratified.json` | 667 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/conformance/heldout-20261224-stratified-v2.json` | 667 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/conformance/heldout-20261224-stratified-v3.json` | 667 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/conformance/heldout-20261224-stratified-v4.json` | 667 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/conformance/heldout-20261224-stratified-v5.json` | 667 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/conformance/heldout-20261224-stratified-v6.json` | 667 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/conformance/heldout-20261224-stratified-v7.json` | 865 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/conformance/heldout-20261225-stratified-v8.json` | 865 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/conformance/manifest.json` | 177 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/conformance/wave1-baseline.json` | 48 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/conformance/wave2-baseline.json` | 1273 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/conformance/wave2-summary.json` | 483 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/conformance/wave3-baseline.json` | 964 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/conformance/wave3-summary.json` | 953 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/conformance/wave4-baseline.json` | 921 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/conformance/wave4-summary.json` | 917 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/conformance/wave5-baseline.json` | 2995 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/conformance/wave5-summary.json` | 2143 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/conformance/wave6-baseline.json` | 2959 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/conformance/wave6-summary.json` | 2265 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/fixtures/smoke/src/generic.ts` | 3 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/fixtures/smoke/src/huge.ts` | 2 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/fixtures/smoke/src/index.ts` | 11 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/fixtures/smoke/tsconfig.json` | 14 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261223/configs/fp-ts/check.tsconfig.json` | 19 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261223/configs/fp-ts/emit.tsconfig.json` | 20 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261223/configs/ts-pattern/check.tsconfig.json` | 13 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261223/configs/ts-pattern/emit.tsconfig.json` | 14 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261223/configs/type-fest/check.tsconfig.json` | 17 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261223/configs/zod/check.tsconfig.json` | 25 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261223/configs/zod/emit.tsconfig.json` | 26 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261223/manifest.json` | 106 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261223/sources/fp-ts.json` | 630 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261223/sources/ts-pattern.json` | 115 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261223/sources/type-fest.json` | 1100 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261223/sources/zod.json` | 455 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261224-r2/configs/class-transformer/check.tsconfig.json` | 18 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261224-r2/configs/class-transformer/emit.tsconfig.json` | 21 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261224-r2/configs/sonner/check.tsconfig.json` | 16 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261224-r2/configs/sonner/emit.tsconfig.json` | 17 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261224-r2/configs/tsdoc/check.tsconfig.json` | 16 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261224-r2/configs/tsdoc/emit.tsconfig.json` | 17 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261224-r2/configs/tsyringe/check.tsconfig.json` | 25 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261224-r2/configs/tsyringe/emit.tsconfig.json` | 26 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261224-r2/manifest.json` | 127 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261224-r2/sources/class-transformer.json` | 185 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261224-r2/sources/sonner.json` | 1190 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261224-r2/sources/tsdoc.json` | 310 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261224-r2/sources/tsyringe.json` | 365 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261224-r3/configs/class-transformer/check.tsconfig.json` | 18 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261224-r3/configs/class-transformer/emit.tsconfig.json` | 21 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261224-r3/configs/sonner/check.tsconfig.json` | 16 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261224-r3/configs/sonner/emit.tsconfig.json` | 17 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261224-r3/configs/tsdoc/check.tsconfig.json` | 16 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261224-r3/configs/tsdoc/emit.tsconfig.json` | 17 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261224-r3/configs/tsyringe/check.tsconfig.json` | 25 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261224-r3/configs/tsyringe/emit.tsconfig.json` | 26 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261224-r3/manifest.json` | 131 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261224-r3/sources/class-transformer.json` | 915 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261224-r3/sources/sonner.json` | 1190 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261224-r3/sources/tsdoc.json` | 310 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261224-r3/sources/tsyringe.json` | 365 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261224-r4/configs/cmdk/check.tsconfig.json` | 19 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261224-r4/configs/cmdk/emit.tsconfig.json` | 20 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261224-r4/configs/floating-ui/check.tsconfig.json` | 28 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261224-r4/configs/floating-ui/emit.tsconfig.json` | 29 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261224-r4/configs/is/check.tsconfig.json` | 17 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261224-r4/configs/is/emit.tsconfig.json` | 18 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261224-r4/configs/valtio/check.tsconfig.json` | 22 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261224-r4/configs/valtio/emit.tsconfig.json` | 20 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261224-r4/manifest.json` | 149 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261224-r4/sources/cmdk.json` | 2975 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261224-r4/sources/floating-ui.json` | 2015 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261224-r4/sources/is.json` | 935 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261224-r4/sources/valtio.json` | 590 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261224/configs/class-transformer/check.tsconfig.json` | 18 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261224/configs/class-transformer/emit.tsconfig.json` | 21 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261224/configs/sonner/check.tsconfig.json` | 14 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261224/configs/sonner/emit.tsconfig.json` | 15 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261224/configs/tsdoc/check.tsconfig.json` | 16 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261224/configs/tsdoc/emit.tsconfig.json` | 17 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261224/configs/tsyringe/check.tsconfig.json` | 25 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261224/configs/tsyringe/emit.tsconfig.json` | 26 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261224/manifest.json` | 126 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261224/sources/class-transformer.json` | 185 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261224/sources/sonner.json` | 635 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261224/sources/tsdoc.json` | 310 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261224/sources/tsyringe.json` | 365 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261225-r5/README.md` | 190 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261225-r5/configs/class-validator/check.tsconfig.json` | 18 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261225-r5/configs/class-validator/emit.tsconfig.json` | 21 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261225-r5/configs/ky/check.tsconfig.json` | 27 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261225-r5/configs/ky/emit.tsconfig.json` | 30 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261225-r5/configs/lit/check.tsconfig.json` | 41 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261225-r5/configs/lit/emit.tsconfig.json` | 44 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261225-r5/configs/react-hook-form/check.tsconfig.json` | 28 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261225-r5/configs/react-hook-form/emit.tsconfig.json` | 29 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261225-r5/manifest.json` | 137 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261225-r5/sources/class-validator.json` | 7415 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261225-r5/sources/ky.json` | 185 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261225-r5/sources/lit.json` | 2375 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261225-r5/sources/react-hook-form.json` | 855 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261225-r5/summary.json` | 244 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261225-r6/configs/hono/check.tsconfig.json` | 17 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261225-r6/configs/hono/emit.tsconfig.json` | 20 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261225-r6/configs/routing-controllers/check.tsconfig.json` | 18 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261225-r6/configs/routing-controllers/emit.tsconfig.json` | 21 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261225-r6/configs/ts-essentials/check.tsconfig.json` | 14 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261225-r6/configs/ts-essentials/emit.tsconfig.json` | 17 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261225-r6/configs/vue/check.tsconfig.json` | 31 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261225-r6/configs/vue/emit.tsconfig.json` | 34 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261225-r6/manifest.json` | 130 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261225-r6/sources/hono.json` | 1410 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261225-r6/sources/routing-controllers.json` | 16435 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261225-r6/sources/ts-essentials.json` | 380 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `benchmarks/real-projects/20261225-r6/sources/vue.json` | 3080 | frozen benchmark/conformance input: frozen-input | frozen-oracle-input |
+| `docs/architecture/phase-one.md` | 103 | documentation/reference: registered | wave-maintenance |
+| `docs/architecture/text-model-decision.md` | 464 | documentation/reference: registered | wave-maintenance |
+| `docs/architecture/tsgo-alignment-20261224.md` | 402 | documentation/reference: registered | wave-maintenance |
+| `docs/history/experiments/0001-first-slice.md` | 79 | documentation/reference: registered | wave-maintenance |
+| `docs/history/experiments/0002-runtime-modes.md` | 61 | documentation/reference: registered | wave-maintenance |
+| `docs/history/experiments/0003-emitter-buffer-profile.md` | 48 | documentation/reference: registered | wave-maintenance |
+| `docs/history/experiments/0004-official-conformance-wave1.md` | 58 | documentation/reference: registered | wave-maintenance |
+| `docs/history/experiments/0005-official-conformance-wave2.md` | 193 | documentation/reference: registered | wave-maintenance |
+| `docs/history/experiments/0006-official-conformance-wave3.md` | 47 | documentation/reference: registered | wave-maintenance |
+| `docs/history/experiments/0007-official-conformance-wave4.md` | 42 | documentation/reference: registered | wave-maintenance |
+| `docs/history/experiments/0008-official-conformance-wave5.md` | 253 | documentation/reference: registered | wave-maintenance |
+| `docs/history/experiments/0009-syntax-performance-wave4.md` | 51 | documentation/reference: registered | wave-maintenance |
+| `docs/history/experiments/0010-official-conformance-final-expanded.md` | 41 | documentation/reference: registered | wave-maintenance |
+| `docs/history/experiments/0011-text-stringutil-hotpaths.md` | 194 | documentation/reference: registered | wave-maintenance |
+| `docs/history/experiments/0012-scanner-hotpaths.md` | 224 | documentation/reference: registered | wave-maintenance |
+| `docs/history/experiments/0013-overnight-alignment-rejections.md` | 39 | documentation/reference: registered | wave-maintenance |
+| `docs/history/experiments/0014-overload-relation-existing-test-conflict.md` | 43 | documentation/reference: registered | wave-maintenance |
+| `docs/history/experiments/0015-official-heldout-v6-and-performance-wave.md` | 175 | documentation/reference: registered | wave-maintenance |
+| `docs/history/experiments/0016-v010-postrelease-correctness-wave.md` | 199 | documentation/reference: registered | wave-maintenance |
+| `docs/history/experiments/0017-tscs-overnight-correctness-verification-and-performance.md` | 447 | documentation/reference: registered | wave-maintenance |
+| `docs/history/experiments/0018-tscs-structural-performance-sprint.md` | 340 | documentation/reference: registered | wave-maintenance |
+| `docs/history/experiments/0019-tscs-correctness-wave.md` | 114 | documentation/reference: registered | wave-maintenance |
+| `docs/history/experiments/0020-tscs-incremental-watch-lsp.md` | 107 | documentation/reference: registered | wave-maintenance |
+| `docs/history/index.md` | 101 | documentation/reference: registered | wave-maintenance |
+| `docs/history/logs/20261222-overnight-goal.md` | 142 | documentation/reference: registered | wave-maintenance |
+| `docs/history/logs/20261223-six-hour-continuation.md` | 341 | documentation/reference: registered | wave-maintenance |
+| `docs/history/logs/20261225-correctness-goal.md` | 641 | documentation/reference: registered | wave-maintenance |
+| `docs/history/logs/20261225-nightly-tscs-goal.md` | 154 | documentation/reference: registered | wave-maintenance |
+| `docs/history/logs/20261225-performance-sprint.md` | 84 | documentation/reference: registered | wave-maintenance |
+| `docs/releases/v0.3.0.md` | 28 | documentation/reference: registered | wave-maintenance |
+| `docs/releases/v0.3.1.md` | 29 | documentation/reference: registered | wave-maintenance |
+| `docs/research/benchmark-design.md` | 65 | documentation/reference: registered | wave-maintenance |
+| `docs/research/checker-gap-map.md` | 383 | documentation/reference: registered | wave-maintenance |
+| `docs/research/conformance-regression-gate.md` | 251 | documentation/reference: registered | wave-maintenance |
+| `docs/research/conformance-runner.md` | 245 | documentation/reference: registered | wave-maintenance |
+| `docs/research/extra-probes.md` | 99 | documentation/reference: registered | wave-maintenance |
+| `docs/research/remaining-gaps-20261224.md` | 88 | documentation/reference: registered | wave-maintenance |
+| `docs/research/remaining-gaps-20261225.md` | 145 | documentation/reference: registered | wave-maintenance |
+| `eng/benchmark.ps1` | 33 | product source: not-reviewed | SRC-003 / main |
+| `eng/bootstrap-oracle.ps1` | 52 | product source: not-reviewed | SRC-004 / main |
+| `eng/competitor-bench.ps1` | 1803 | product source: not-reviewed | SRC-005 / main |
+| `eng/conformance.ps1` | 188 | product source: not-reviewed | SRC-006 / main |
+| `eng/generate-diagnostics.ps1` | 14 | product source: not-reviewed | SRC-007 / main |
+| `eng/profile.ps1` | 67 | product source: not-reviewed | SRC-008 / main |
+| `eng/real-projects.ps1` | 1305 | product source: not-reviewed | SRC-009 / main |
+| `eng/verify.ps1` | 24 | product source: not-reviewed | SRC-010 / main |
+| `eng/vscode-check.ps1` | 804 | product source: not-reviewed | SRC-011 / main |
+| `global.json` | 7 | product source: not-reviewed | SRC-012 / main |
+| `src/TypeScriptCS.Cli/Program.cs` | 581 | product source: not-reviewed | SRC-013 / main |
+| `src/TypeScriptCS.Cli/TypeScriptCS.Cli.csproj` | 28 | product source: not-reviewed | SRC-014 / main |
+| `src/TypeScriptCS.Core/Bundled/BundledLibs.cs` | 49 | product source: not-reviewed | SRC-015 / main |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.d.ts` | 20 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.decorators.d.ts` | 382 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.decorators.legacy.d.ts` | 20 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.dom.asynciterable.d.ts` | 18 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.dom.d.ts` | 45125 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.dom.iterable.d.ts` | 18 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2015.collection.d.ts` | 159 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2015.core.d.ts` | 595 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2015.d.ts` | 26 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2015.generator.d.ts` | 75 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2015.iterable.d.ts` | 603 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2015.promise.d.ts` | 79 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2015.proxy.d.ts` | 126 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2015.reflect.d.ts` | 142 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2015.symbol.d.ts` | 44 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2015.symbol.wellknown.d.ts` | 324 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2016.array.include.d.ts` | 114 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2016.d.ts` | 19 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2016.full.d.ts` | 21 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2016.intl.d.ts` | 29 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2017.arraybuffer.d.ts` | 19 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2017.d.ts` | 24 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2017.date.d.ts` | 29 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2017.full.d.ts` | 21 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2017.intl.d.ts` | 42 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2017.object.d.ts` | 47 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2017.sharedmemory.d.ts` | 133 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2017.string.d.ts` | 47 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2017.typedarrays.d.ts` | 51 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2018.asyncgenerator.d.ts` | 75 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2018.asynciterable.d.ts` | 51 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2018.d.ts` | 22 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2018.full.d.ts` | 22 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2018.intl.d.ts` | 80 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2018.promise.d.ts` | 28 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2018.regexp.d.ts` | 35 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2019.array.d.ts` | 77 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2019.d.ts` | 22 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2019.full.d.ts` | 22 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2019.intl.d.ts` | 21 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2019.object.d.ts` | 31 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2019.string.d.ts` | 35 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2019.symbol.d.ts` | 22 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2020.bigint.d.ts` | 763 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2020.d.ts` | 25 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2020.date.d.ts` | 40 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2020.full.d.ts` | 22 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2020.intl.d.ts` | 471 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2020.number.d.ts` | 26 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2020.promise.d.ts` | 45 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2020.sharedmemory.d.ts` | 97 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2020.string.d.ts` | 42 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2020.symbol.wellknown.d.ts` | 39 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2021.d.ts` | 21 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2021.full.d.ts` | 22 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2021.intl.d.ts` | 164 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2021.promise.d.ts` | 46 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2021.string.d.ts` | 31 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2021.weakref.d.ts` | 76 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2022.array.d.ts` | 119 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2022.d.ts` | 23 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2022.error.d.ts` | 73 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2022.full.d.ts` | 22 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2022.intl.d.ts` | 143 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2022.object.d.ts` | 24 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2022.regexp.d.ts` | 37 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2022.string.d.ts` | 23 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2023.array.d.ts` | 922 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2023.collection.d.ts` | 19 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2023.d.ts` | 20 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2023.full.d.ts` | 22 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2023.intl.d.ts` | 62 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2024.arraybuffer.d.ts` | 63 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2024.collection.d.ts` | 27 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2024.d.ts` | 24 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2024.full.d.ts` | 22 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2024.object.d.ts` | 27 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2024.promise.d.ts` | 33 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2024.regexp.d.ts` | 23 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2024.sharedmemory.d.ts` | 66 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2024.string.d.ts` | 27 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2025.collection.d.ts` | 94 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2025.d.ts` | 23 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2025.float16.d.ts` | 443 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2025.full.d.ts` | 22 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2025.intl.d.ts` | 200 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2025.iterator.d.ts` | 146 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2025.promise.d.ts` | 32 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es2025.regexp.d.ts` | 30 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es5.d.ts` | 4599 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.es6.d.ts` | 21 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.esnext.array.d.ts` | 33 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.esnext.collection.d.ts` | 47 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.esnext.d.ts` | 27 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.esnext.date.d.ts` | 21 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.esnext.decorators.d.ts` | 26 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.esnext.disposable.d.ts` | 191 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.esnext.error.d.ts` | 22 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.esnext.full.d.ts` | 22 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.esnext.intl.d.ts` | 107 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.esnext.sharedmemory.d.ts` | 23 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.esnext.temporal.d.ts` | 485 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.esnext.typedarrays.d.ts` | 90 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.scripthost.d.ts` | 320 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.webworker.asynciterable.d.ts` | 18 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.webworker.d.ts` | 15606 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.webworker.importscripts.d.ts` | 21 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Bundled/Libs/lib.webworker.iterable.d.ts` | 18 | vendored TypeScript library: frozen-input | frozen-vendored |
+| `src/TypeScriptCS.Core/Compilation/Compilation.cs` | 1754 | product source: not-reviewed | SRC-016 / main |
+| `src/TypeScriptCS.Core/Compilation/CompilerExitCodes.cs` | 27 | product source: not-reviewed | SRC-017 / main |
+| `src/TypeScriptCS.Core/Compilation/ExternalHelperDiagnostics.cs` | 530 | product source: not-reviewed | SRC-018 / main |
+| `src/TypeScriptCS.Core/Compilation/ModuleGraph.cs` | 781 | product source: in-progress | SRC-019 / class-module-verifier |
+| `src/TypeScriptCS.Core/CompilerVersion.cs` | 7 | product source: not-reviewed | SRC-020 / main |
+| `src/TypeScriptCS.Core/Diagnostics/Diagnostic.cs` | 275 | product source: not-reviewed | SRC-021 / main |
+| `src/TypeScriptCS.Core/Diagnostics/DiagnosticMessages.Generated.cs` | 2158 | product source: not-reviewed | SRC-022 / main |
+| `src/TypeScriptCS.Core/Emit/CodeWriter.cs` | 274 | product source: not-reviewed | SRC-023 / main |
+| `src/TypeScriptCS.Core/Emit/DeclarationEmitter.BindingPatterns.cs` | 198 | product source: in-progress | SRC-024 / syntax-emit-auditor |
+| `src/TypeScriptCS.Core/Emit/DeclarationEmitter.Closure.cs` | 814 | product source: in-progress | SRC-025 / syntax-emit-auditor |
+| `src/TypeScriptCS.Core/Emit/DeclarationEmitter.Inference.cs` | 3278 | product source: in-progress | SRC-026 / syntax-emit-auditor |
+| `src/TypeScriptCS.Core/Emit/DeclarationEmitter.Serialization.cs` | 215 | product source: in-progress | SRC-027 / syntax-emit-auditor |
+| `src/TypeScriptCS.Core/Emit/DeclarationEmitter.Visibility.cs` | 699 | product source: in-progress | SRC-028 / syntax-emit-auditor |
+| `src/TypeScriptCS.Core/Emit/DeclarationEmitter.cs` | 3325 | product source: in-progress | SRC-029 / syntax-emit-auditor |
+| `src/TypeScriptCS.Core/Emit/DeclarationType.cs` | 419 | product source: not-reviewed | SRC-030 / main |
+| `src/TypeScriptCS.Core/Emit/EnumConstantEvaluator.cs` | 367 | product source: not-reviewed | SRC-031 / main |
+| `src/TypeScriptCS.Core/Emit/JavaScriptEmitOptions.cs` | 76 | product source: not-reviewed | SRC-032 / main |
+| `src/TypeScriptCS.Core/Emit/JavaScriptEmitter.ClassFeatures.cs` | 2617 | product source: in-progress | SRC-033 / syntax-emit-auditor |
+| `src/TypeScriptCS.Core/Emit/JavaScriptEmitter.Comments.cs` | 451 | product source: in-progress | SRC-034 / syntax-emit-auditor |
+| `src/TypeScriptCS.Core/Emit/JavaScriptEmitter.Decorators.cs` | 876 | product source: in-progress | SRC-035 / syntax-emit-auditor |
+| `src/TypeScriptCS.Core/Emit/JavaScriptEmitter.Helpers.cs` | 1129 | product source: in-progress | SRC-036 / syntax-emit-auditor |
+| `src/TypeScriptCS.Core/Emit/JavaScriptEmitter.Jsx.Helpers.cs` | 751 | product source: in-progress | SRC-037 / syntax-emit-auditor |
+| `src/TypeScriptCS.Core/Emit/JavaScriptEmitter.Jsx.cs` | 1848 | product source: in-progress | SRC-038 / syntax-emit-auditor |
+| `src/TypeScriptCS.Core/Emit/JavaScriptEmitter.LegacyTransforms.cs` | 1027 | product source: in-progress | SRC-039 / syntax-emit-auditor |
+| `src/TypeScriptCS.Core/Emit/JavaScriptEmitter.LogicalAssignments.cs` | 739 | product source: in-progress | SRC-040 / syntax-emit-auditor |
+| `src/TypeScriptCS.Core/Emit/JavaScriptEmitter.Modules.cs` | 2220 | product source: in-progress | SRC-041 / syntax-emit-auditor |
+| `src/TypeScriptCS.Core/Emit/JavaScriptEmitter.Namespace.cs` | 1473 | product source: in-progress | SRC-042 / syntax-emit-auditor |
+| `src/TypeScriptCS.Core/Emit/JavaScriptEmitter.ObjectRest.Assignment.cs` | 1505 | product source: in-progress | SRC-043 / syntax-emit-auditor |
+| `src/TypeScriptCS.Core/Emit/JavaScriptEmitter.ObjectRest.Flatten.cs` | 1636 | product source: in-progress | SRC-044 / syntax-emit-auditor |
+| `src/TypeScriptCS.Core/Emit/JavaScriptEmitter.ObjectRest.cs` | 620 | product source: in-progress | SRC-045 / syntax-emit-auditor |
+| `src/TypeScriptCS.Core/Emit/JavaScriptEmitter.OptionalChains.cs` | 2153 | product source: in-progress | SRC-046 / syntax-emit-auditor |
+| `src/TypeScriptCS.Core/Emit/JavaScriptEmitter.StandardDecorators.cs` | 4939 | product source: in-progress | SRC-047 / syntax-emit-auditor |
+| `src/TypeScriptCS.Core/Emit/JavaScriptEmitter.StaticBlocks.cs` | 304 | product source: in-progress | SRC-048 / syntax-emit-auditor |
+| `src/TypeScriptCS.Core/Emit/JavaScriptEmitter.Using.cs` | 407 | product source: in-progress | SRC-049 / syntax-emit-auditor |
+| `src/TypeScriptCS.Core/Emit/JavaScriptEmitter.cs` | 5866 | product source: in-progress | SRC-050 / syntax-emit-auditor |
+| `src/TypeScriptCS.Core/Emit/SourceMap/Base64Vlq.cs` | 86 | product source: in-progress | SRC-051 / syntax-emit-auditor |
+| `src/TypeScriptCS.Core/Emit/SourceMap/SourceMapBuilder.cs` | 408 | product source: in-progress | SRC-052 / syntax-emit-auditor |
+| `src/TypeScriptCS.Core/Emit/SourceMap/SourceMapRanges.cs` | 456 | product source: in-progress | SRC-053 / syntax-emit-auditor |
+| `src/TypeScriptCS.Core/Emit/TypePrinter.cs` | 851 | product source: in-progress | SRC-054 / syntax-emit-auditor |
+| `src/TypeScriptCS.Core/Project/CompilerOptionValidator.cs` | 403 | product source: not-reviewed | SRC-055 / main |
+| `src/TypeScriptCS.Core/Project/CompilerOptions.cs` | 308 | product source: not-reviewed | SRC-056 / main |
+| `src/TypeScriptCS.Core/Project/ModuleFormat.cs` | 236 | product source: not-reviewed | SRC-057 / main |
+| `src/TypeScriptCS.Core/Project/ModuleResolver.cs` | 1613 | product source: in-progress | SRC-058 / class-module-verifier |
+| `src/TypeScriptCS.Core/Project/PackageJsonInfo.cs` | 173 | product source: not-reviewed | SRC-059 / main |
+| `src/TypeScriptCS.Core/Project/PathUtilities.cs` | 90 | product source: not-reviewed | SRC-060 / main |
+| `src/TypeScriptCS.Core/Project/ProjectLoader.Extends.cs` | 481 | product source: not-reviewed | SRC-061 / main |
+| `src/TypeScriptCS.Core/Project/ProjectLoader.cs` | 1036 | product source: not-reviewed | SRC-062 / main |
+| `src/TypeScriptCS.Core/Semantic/BundledLibraryLoader.cs` | 691 | product source: not-reviewed | SRC-063 / main |
+| `src/TypeScriptCS.Core/Semantic/CheckFlags.cs` | 88 | product source: not-reviewed | SRC-064 / main |
+| `src/TypeScriptCS.Core/Semantic/Checker.ClassDiagnostics.cs` | 2418 | product source: in-progress | SRC-065 / class-module-verifier |
+| `src/TypeScriptCS.Core/Semantic/Checker.Classes.Heritage.cs` | 928 | product source: in-progress | SRC-066 / class-module-verifier |
+| `src/TypeScriptCS.Core/Semantic/Checker.Classes.cs` | 8239 | product source: in-progress | SRC-067 / class-module-verifier |
+| `src/TypeScriptCS.Core/Semantic/Checker.Decorators.cs` | 1604 | product source: not-reviewed | SRC-068 / main |
+| `src/TypeScriptCS.Core/Semantic/Checker.DestructuringAssignments.cs` | 357 | product source: not-reviewed | SRC-069 / main |
+| `src/TypeScriptCS.Core/Semantic/Checker.Enums.cs` | 689 | product source: not-reviewed | SRC-070 / main |
+| `src/TypeScriptCS.Core/Semantic/Checker.Flow.cs` | 8836 | product source: in-progress | SRC-071 / flow-auditor |
+| `src/TypeScriptCS.Core/Semantic/Checker.Grammar.cs` | 112 | product source: not-reviewed | SRC-072 / main |
+| `src/TypeScriptCS.Core/Semantic/Checker.Helpers.cs` | 11722 | product source: in-progress | SRC-073 / relations-auditor |
+| `src/TypeScriptCS.Core/Semantic/Checker.Jumps.cs` | 357 | product source: in-progress | SRC-074 / flow-auditor |
+| `src/TypeScriptCS.Core/Semantic/Checker.Robustness.cs` | 693 | product source: in-progress | SRC-075 / flow-auditor |
+| `src/TypeScriptCS.Core/Semantic/Checker.SuperCalls.cs` | 317 | product source: not-reviewed | SRC-076 / main |
+| `src/TypeScriptCS.Core/Semantic/Checker.cs` | 25496 | product source: in-progress | SRC-077 / relations-auditor |
+| `src/TypeScriptCS.Core/Semantic/DeferredTypes.cs` | 3601 | product source: in-progress | SRC-078 / relations-auditor |
+| `src/TypeScriptCS.Core/Semantic/FlowFlags.cs` | 105 | product source: in-progress | SRC-079 / flow-auditor |
+| `src/TypeScriptCS.Core/Semantic/InferencePriority.cs` | 144 | product source: not-reviewed | SRC-080 / main |
+| `src/TypeScriptCS.Core/Semantic/ModuleBinder.Diagnostics.cs` | 415 | product source: in-progress | SRC-081 / class-module-verifier |
+| `src/TypeScriptCS.Core/Semantic/ModuleBinder.StrictMode.cs` | 1579 | product source: in-progress | SRC-082 / class-module-verifier |
+| `src/TypeScriptCS.Core/Semantic/ModuleBinder.cs` | 6019 | product source: in-progress | SRC-083 / class-module-verifier |
+| `src/TypeScriptCS.Core/Semantic/ModuleSymbols.cs` | 301 | product source: in-progress | SRC-084 / class-module-verifier |
+| `src/TypeScriptCS.Core/Semantic/NoInferType.cs` | 98 | product source: not-reviewed | SRC-085 / main |
+| `src/TypeScriptCS.Core/Semantic/ObjectFlags.cs` | 97 | product source: not-reviewed | SRC-086 / main |
+| `src/TypeScriptCS.Core/Semantic/ObjectFlagsClassifier.cs` | 174 | product source: not-reviewed | SRC-087 / main |
+| `src/TypeScriptCS.Core/Semantic/RelationCache.cs` | 79 | product source: in-progress | SRC-088 / relations-auditor |
+| `src/TypeScriptCS.Core/Semantic/RelationFlags.cs` | 104 | product source: not-reviewed | SRC-089 / main |
+| `src/TypeScriptCS.Core/Semantic/SemanticDiagnosticContext.cs` | 44 | product source: not-reviewed | SRC-090 / main |
+| `src/TypeScriptCS.Core/Semantic/SymbolFlags.cs` | 492 | product source: not-reviewed | SRC-091 / main |
+| `src/TypeScriptCS.Core/Semantic/SymbolLinks.cs` | 131 | product source: not-reviewed | SRC-092 / main |
+| `src/TypeScriptCS.Core/Semantic/Symbols.cs` | 1721 | product source: not-reviewed | SRC-093 / main |
+| `src/TypeScriptCS.Core/Semantic/TemplateLiteralType.cs` | 1250 | product source: not-reviewed | SRC-094 / main |
+| `src/TypeScriptCS.Core/Semantic/TsType.cs` | 14873 | product source: in-progress | SRC-095 / relations-auditor |
+| `src/TypeScriptCS.Core/Semantic/TypeFlags.cs` | 442 | product source: not-reviewed | SRC-096 / main |
+| `src/TypeScriptCS.Core/Semantic/TypeMapper.cs` | 770 | product source: in-progress | SRC-097 / relations-auditor |
+| `src/TypeScriptCS.Core/Semantic/TypeResolver.cs` | 14975 | product source: in-progress | SRC-098 / relations-auditor |
+| `src/TypeScriptCS.Core/Semantic/UnionOrIntersectionPropertyResolver.cs` | 789 | product source: in-progress | SRC-099 / relations-auditor |
+| `src/TypeScriptCS.Core/StringUtil/JsStringCodec.cs` | 284 | product source: not-reviewed | SRC-100 / main |
+| `src/TypeScriptCS.Core/StringUtil/JsStringLiteralDecoder.cs` | 297 | product source: not-reviewed | SRC-101 / main |
+| `src/TypeScriptCS.Core/Syntax/NodeFlags.cs` | 81 | product source: in-progress | SRC-102 / syntax-emit-auditor |
+| `src/TypeScriptCS.Core/Syntax/Parser.cs` | 7511 | product source: in-progress | SRC-103 / syntax-emit-auditor |
+| `src/TypeScriptCS.Core/Syntax/Scanner.cs` | 2090 | product source: in-progress | SRC-104 / syntax-emit-auditor |
+| `src/TypeScriptCS.Core/Syntax/SyntaxKind.cs` | 680 | product source: in-progress | SRC-105 / syntax-emit-auditor |
+| `src/TypeScriptCS.Core/Syntax/SyntaxListBuilder.cs` | 59 | product source: in-progress | SRC-106 / syntax-emit-auditor |
+| `src/TypeScriptCS.Core/Syntax/SyntaxNodes.cs` | 1704 | product source: in-progress | SRC-107 / syntax-emit-auditor |
+| `src/TypeScriptCS.Core/Syntax/Token.cs` | 28 | product source: in-progress | SRC-108 / syntax-emit-auditor |
+| `src/TypeScriptCS.Core/Text/PositionMap.cs` | 123 | product source: not-reviewed | SRC-109 / main |
+| `src/TypeScriptCS.Core/Text/SourceText.cs` | 221 | product source: not-reviewed | SRC-110 / main |
+| `src/TypeScriptCS.Core/Text/SourceTextDecoder.cs` | 158 | product source: not-reviewed | SRC-111 / main |
+| `src/TypeScriptCS.Core/Text/TextSpan.cs` | 12 | product source: not-reviewed | SRC-112 / main |
+| `src/TypeScriptCS.Core/TypeScriptCS.Core.csproj` | 24 | product source: not-reviewed | SRC-113 / main |
+| `tests/TypeScriptCS.Tests/AliasedArrayNarrowingRegressionTests.cs` | 83 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/AliasedTypeGuardNarrowingWaveTests.cs` | 59 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/AllowImportingTsExtensionsWaveTests.cs` | 84 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/AmbientModuleNamespaceScopeRegressionTests.cs` | 112 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/AmbientModuleResolutionTests.cs` | 72 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/AnyTypePredicateNarrowingRegressionTests.cs` | 147 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ArgumentMissingPropertyDiagnosticWaveTests.cs` | 46 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ArrayIsArrayNegativeNarrowingRegressionTests.cs` | 168 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/AssertThisNarrowingRegressionTests.cs` | 212 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/AssertionWeakObjectRegressionTests.cs` | 80 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/AssignmentTypeNarrowingWaveTests.cs` | 71 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/AsyncGenericEmptyReturnRegressionTests.cs` | 64 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/AsyncMethodReturnedObjectLiteralInferenceTests.cs` | 54 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/AsyncReturnWave4Tests.cs` | 89 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/AwaitIntersectionRegressionTests.cs` | 111 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/AwaitOperandContextRegressionTests.cs` | 39 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/AwaitUnwrapWaveTests.cs` | 48 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/BundledLibsTests.cs` | 30 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/CallConstructAssignmentWaveTests.cs` | 31 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/CallableUnionSubtypeReductionRegressionTests.cs` | 123 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/CanonicalInferenceRegressionTests.cs` | 36 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/CapturedBranchAssignmentTests.cs` | 27 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/CheckFlagsAlignmentTests.cs` | 112 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/CheckerDeepRecursionWaveTests.cs` | 98 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/CheckerFuzzRobustnessTests.cs` | 137 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/CircularInlineMappedTupleDepthRegressionTests.cs` | 44 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/CircularSimplifyingConditionalRegressionTests.cs` | 62 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ClassFunctionMergeWave11Tests.cs` | 154 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ClassMemberVisibilityRelationRegressionTests.cs` | 289 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ClassPrivateFieldDiagnosticsWaveTests.cs` | 188 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ClassPropertyInitializerThisContextTests.cs` | 54 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ClassStaticBlockParserWaveTests.cs` | 39 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ClassStaticBlockWaveTests.cs` | 208 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ClassTransformerGenericWaveTests.cs` | 109 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ClassTransformerResidualWaveTests.cs` | 185 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ClassTransformerSemanticsRegressionTests.cs` | 233 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ClassValidatorLegacyDecoratorWaveTests.cs` | 174 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/CmdkGenericWaveTests.cs` | 188 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/CmdkResidualWaveTests.cs` | 211 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/CodeWriterTests.cs` | 35 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/CommaConditionNarrowingRegressionTests.cs` | 29 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/CommonJsEnumExportWaveTests.cs` | 36 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/CommonJsImportElisionWaveTests.cs` | 54 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/CompilationTests.cs` | 150 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ComputedEnumMemberPropertyKeyRegressionTests.cs` | 56 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ComputedIndexContextWaveTests.cs` | 59 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ComputedKeyDeclarationSerializationTests.cs` | 213 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ComputedObjectLiteralKeyRegressionTests.cs` | 50 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ConditionalEmitLayoutRegressionTests.cs` | 50 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ConditionalInferUnionRegressionTests.cs` | 99 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ConditionalTruthinessRegressionTests.cs` | 31 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ConstArrayTupleAssertionRegressionTests.cs` | 76 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ConstTupleUnionContextualCallbackRegressionTests.cs` | 57 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ConstructSignatureVoidReturnTests.cs` | 35 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ConstructorOverloadResolutionRegressionTests.cs` | 284 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ConstructorParametersUtilityTypeRegressionTests.cs` | 49 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ConstructorTypeArgumentAndGeneratorReturnWaveTests.cs` | 81 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ContextFlowWave2Tests.cs` | 172 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ContextFlowWave3Tests.cs` | 110 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ContextualArrowReturnWave11Tests.cs` | 134 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ContextualConstRegressionTests.cs` | 162 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ContextualDefaultParameterRegressionTests.cs` | 119 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ContextualExpressionRegistrationStabilityWaveTests.cs` | 200 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ContextualFlowOverloadWaveTests.cs` | 281 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ContextualGenericInstantiationRegressionTests.cs` | 133 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ContextualMembersWave4Tests.cs` | 293 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ContextualReturnWideningWave11Tests.cs` | 38 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ContextualTypePropagationRegressionTests.cs` | 299 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ControlResolverInferenceRegressionTests.cs` | 142 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/CrossModuleClassMethodOverloadRegressionTests.cs` | 101 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/CrossModuleReturnInferenceRegressionTests.cs` | 81 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/DeclarationComputedProbeTests.cs` | 122 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/DeclarationDirWaveTests.cs` | 79 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/DeclarationEmitterAdvancedTests.cs` | 82 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/DeclarationEmitterHour2Tests.cs` | 162 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/DeclarationEmitterPrecisionTests.cs` | 92 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/DeclarationEmitterVariableAllocationWaveTests.cs` | 71 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/DeclarationInferenceWave7Tests.cs` | 103 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/DeclarationPortabilityWaveTests.cs` | 224 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/DeclarationProbeWaveTests.cs` | 170 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/DeclarationWave6Tests.cs` | 433 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/DeclareGlobalModuleScopeRegressionTests.cs` | 105 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/DeclareGlobalNameCollisionTests.cs` | 20 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/DeclaredAndArrayMemberRegressionTests.cs` | 55 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/DecoratorMetadataImportElisionWaveTests.cs` | 77 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/DecoratorSemanticWaveTests.cs` | 95 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/DecoratorTypeParameterScopeRegressionTests.cs` | 28 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/DeepImportChainRegressionTests.cs` | 99 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/DeepParenthesisParsingWaveTests.cs` | 54 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/DefaultFunctionOverloadRegressionTests.cs` | 85 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/DefaultParameterAndInitializerFlowRegressionTests.cs` | 242 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/DefaultTypeExportWaveTests.cs` | 132 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/DefiniteAssignmentAndNarrowingWaveTests.cs` | 181 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/DestructuredIntersectionFlowRegressionTests.cs` | 50 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/DiagnosticDirectiveTests.cs` | 41 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/DiagnosticMessagesTests.cs` | 33 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/DomAccessorReadonlyTests.cs` | 18 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/DottedNamespaceWave12Tests.cs` | 323 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/DynamicImportTypeRegressionTests.cs` | 263 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/EitherAliasRelationWave11Tests.cs` | 40 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/EitherOptionUnionAccessRegressionTests.cs` | 38 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ElementTypeMappedConditionalRegressionTests.cs` | 131 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/EmitAllocationRegressionTests.cs` | 103 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/EmitBufferAndScannerRegressionTests.cs` | 211 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/EmitCommentFidelityWaveTests.cs` | 204 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/EmitLineBreakAndOverloadWaveTests.cs` | 104 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/EmitPathOptimizationTests.cs` | 158 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/EmitterCommentFormattingWaveTests.cs` | 134 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/EmitterDeepRecursionWaveTests.cs` | 49 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/EmptyImportClauseWaveTests.cs` | 59 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/EnumConditionTruthinessWaveTests.cs` | 47 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/EnumEmitterWaveTests.cs` | 263 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/EnumSemanticWaveTests.cs` | 320 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/EnumSwitchExhaustivenessRegressionTests.cs` | 294 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/Es5LibraryFeatureDiagnosticsRegressionTests.cs` | 72 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/EvolvingArrayInferenceRegressionTests.cs` | 105 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ExcessiveDepthDiagnosticsRegressionTests.cs` | 70 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ExploratoryV9ClassDiagnosticsRegressionTests.cs` | 279 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ExploratoryV9ControlFlowRegressionTests.cs` | 207 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ExploratoryV9GrammarRegressionTests.cs` | 325 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ExploratoryV9JsxRegressionTests.cs` | 140 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ExploratoryV9TypeDiagnosticsRegressionTests.cs` | 145 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ExportBindingPatternWaveTests.cs` | 77 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ExportEqualsNamespaceTypeWaveTests.cs` | 69 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ExtendContextualTypingRegressionTests.cs` | 121 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/FieldErrorsRecordNeverRegressionTests.cs` | 95 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/FloatingArrowInheritanceRegressionTests.cs` | 133 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/FloatingUiMethodBodyWaveTests.cs` | 173 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/FloatingUiUnionInferenceWaveTests.cs` | 253 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/FlowBooleanLiteralWaveTests.cs` | 272 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/FlowCapturedDefiniteAssignmentWaveTests.cs` | 53 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/FlowDiscriminantWave4Tests.cs` | 258 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/FlowFlagsAlignmentTests.cs` | 77 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/FlowNarrowingWave7Tests.cs` | 151 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/FlowResidualWave8Tests.cs` | 64 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/FlowWhileNarrowingTests.cs` | 24 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ForInNarrowingRegressionTests.cs` | 86 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ForLoopFlowRegressionTests.cs` | 53 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ForOfIterableDiagnosticWaveTests.cs` | 35 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ForOfIterableElementWaveTests.cs` | 80 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/FormModeLiteralInferenceRegressionTests.cs` | 94 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/FpTsConstructorContextWave8Tests.cs` | 38 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/FpTsEmitPrecisionWaveTests.cs` | 142 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/FpTsGenericSignatureWaveTests.cs` | 141 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/FpTsOrderingWave5Tests.cs` | 96 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/FpTsOverloadWave7Tests.cs` | 119 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/FpTsResidualWave11Tests.cs` | 324 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/FpTsResidualWave8Tests.cs` | 113 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/FunctionExpandoRegressionTests.cs` | 29 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/FunctionInterfaceAssignabilityRegressionTests.cs` | 103 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/FunctionLikeObjectMemberWaveTests.cs` | 63 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/FunctionLiteralReturnInferenceRegressionTests.cs` | 125 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/FunctionObjectAssignabilityTests.cs` | 28 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/GenericAliasDiagnosticTraceTests.cs` | 137 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/GenericConstraintRegressionsTests.cs` | 65 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/GenericFormValuesInferenceRegressionTests.cs` | 125 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/GenericFunctionConstraintCallRegressionTests.cs` | 46 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/GenericInferenceWave11Tests.cs` | 208 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/GenericInferenceWave3Tests.cs` | 308 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/GenericPrivateIndexedAccessWaveTests.cs` | 72 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/GenericRestTupleInferenceRegressionTests.cs` | 56 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/GenericRuleValueInferenceRegressionTests.cs` | 99 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/GenericTupleRestProjectionRegressionTests.cs` | 45 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/GenericTypeAssertionConstraintWaveTests.cs` | 105 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/GenericUnionConstraintInferenceTests.cs` | 137 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/GlobalNamespaceAugmentationWaveTests.cs` | 104 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/GlobalThisPropertyNarrowingRegressionTests.cs` | 18 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/GrammarDiagnosticsAfterParseRecoveryWaveTests.cs` | 92 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutDecoratorGrammarWaveTests.cs` | 204 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutDiagnosticWideningWaveTests.cs` | 123 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutExportEqualsMappedPropertyTests.cs` | 67 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutFollowupRegressionTests.cs` | 78 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutModuleGrammarWaveTests.cs` | 217 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutModuleWaveTests.cs` | 44 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutNamespaceAndCircularConditionalRegressionTests.cs` | 83 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutNamespaceClassScopeTests.cs` | 52 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutNodeInteropWaveTests.cs` | 51 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutParserWaveTests.cs` | 59 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutResidualWaveTests.cs` | 166 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutTypeResidualWaveTests.cs` | 403 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV3ParserWaveTests.cs` | 211 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV4ClassDiagnosticsWaveTests.cs` | 338 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV4DecoratorScopeWaveTests.cs` | 158 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV4GrammarDiagnosticsWaveTests.cs` | 239 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV5AbstractInstantiationRegressionTests.cs` | 150 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV5AwaitUnaryParserRegressionTests.cs` | 155 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV5BooleanBitwiseOperatorRegressionTests.cs` | 132 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV5ContextualCallbackRegressionTests.cs` | 31 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV5ControlFlowNarrowingRegressionTests.cs` | 107 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV5DecoratorAndExponentiationRegressionTests.cs` | 177 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV5DecoratorGrammarRegressionTests.cs` | 89 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV5DecoratorUsedBeforeDeclarationRegressionTests.cs` | 163 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV5FlowTypeGuardRegressionTests.cs` | 113 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV5JsxResidualRegressionTests.cs` | 176 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV5MappedTypeRegressionTests.cs` | 150 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV5MappedTypeRelationsRegressionTests.cs` | 197 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV5NoInferRegressionTests.cs` | 153 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV5NullableInferenceRegressionTests.cs` | 117 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV5ParameterPropertyBindingPatternRegressionTests.cs` | 80 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV5ParserRecoveryRegressionTests.cs` | 91 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV5SyntaxGrammarRegressionTests.cs` | 119 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV5TypePredicateRecoveryRegressionTests.cs` | 82 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV6ClassAndReturnFlowRegressionTests.cs` | 250 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV6ClassComputedNameRegressionTests.cs` | 25 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV6ControlFlowRegressionTests.cs` | 53 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV6ControlFlowResidualRegressionTests.cs` | 265 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV6GenericInferenceResidualRegressionTests.cs` | 72 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV6IntersectionInferenceRegressionTests.cs` | 45 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV6JsxClassMemberRegressionTests.cs` | 142 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV6ModuleBinderRegressionTests.cs` | 115 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV6ParserGrammarRegressionTests.cs` | 54 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV6PrivateNameDeclarationRegressionTests.cs` | 146 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV6ProtoAssignmentRegressionTests.cs` | 67 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV6StrictModeRegressionTests.cs` | 159 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV6TypeRelationDiagnosticsRegressionTests.cs` | 67 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV6YieldDelegationRegressionTests.cs` | 39 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV7AccessorConstructorInferenceTests.cs` | 149 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV7AssertionTypeParameterTests.cs` | 31 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV7CallSignatureInheritanceTests.cs` | 184 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV7CapturedUnassignedTests.cs` | 80 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV7ClassAccessorVisibilityTests.cs` | 53 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV7ClassHeritageConstructorTests.cs` | 30 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV7ClassHeritageCycleTests.cs` | 198 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV7DeclarationBindingUnusedTests.cs` | 216 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV7EmptyTupleIndexRegressionTests.cs` | 30 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV7ImportAttributesRegressionTests.cs` | 312 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV7IntersectionUnionNarrowingTests.cs` | 59 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV7JsxContextualTypingTests.cs` | 181 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV7LegacyDecoratorGlobalTypesTests.cs` | 71 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV7MappedTupleRelationTests.cs` | 136 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV7MergedExportConsistencyTests.cs` | 51 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV7NestedSameShapeTupleRegressionTests.cs` | 80 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV7NonNullAssertionTests.cs` | 24 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV7OperatorAndTypeQueryTests.cs` | 138 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV7ParserRecoveryTests.cs` | 113 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV7PartialTypePredicateTests.cs` | 40 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV7StandardDecoratorGrammarTests.cs` | 27 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV7StrictReservedIdentifierTests.cs` | 40 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV7SuperCallThisOrderTests.cs` | 46 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV7TypeQueryParameterTests.cs` | 30 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV8AbstractOverloadImplementationTests.cs` | 50 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV8ClassHeritageTypeArgumentTests.cs` | 223 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV8ConditionalEqualityAndJsxTests.cs` | 293 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV8DeclarationSerializationDiagnosticsTests.cs` | 124 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV8DecoratorComputedMethodTests.cs` | 54 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV8DecoratorGrammarRegressionTests.cs` | 31 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV8ImportHelpersDiagnosticsTests.cs` | 244 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV8InferTypesDiagnosticsTests.cs` | 142 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV8JsxEmptyPropsChildrenTests.cs` | 50 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV8MappedTypeRelationRegressionTests.cs` | 74 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV8NoLibGlobalTypesTests.cs` | 37 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV8NodeNextRootedFixturesTests.cs` | 501 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV8PrivateIdentifierAccessTests.cs` | 82 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV8RecursiveConstraintInstantiationTests.cs` | 87 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV8SwitchTrueNarrowingTests.cs` | 82 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV8ThisPredicateDisplayTests.cs` | 47 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV8UmdGlobalConflictTests.cs` | 59 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HeldoutV8VerbatimModuleSyntaxImportEqualsTests.cs` | 194 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/HktConditionalWave5Tests.cs` | 146 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ImplicitAnyInterfaceMemberWaveTests.cs` | 75 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ImplicitArgumentsWave3Tests.cs` | 99 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ImportHelpersEmitWaveTests.cs` | 454 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ImportSpecifierReservedKeywordParserTests.cs` | 46 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ImportSpecifiersSyntaxSuppressionRegressionTests.cs` | 75 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ImportValueGlobalTypeFallbackRegressionTests.cs` | 74 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ImportedConstDiscriminantTests.cs` | 52 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/InOperatorObjectNarrowingTests.cs` | 20 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/InOperatorOptionalPropertyRegressionTests.cs` | 72 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/IndexedDiscriminantFlowRegressionTests.cs` | 46 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/InferenceCandidateModelWave11Tests.cs` | 127 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/InferenceCandidateSetIntegrationWave12Tests.cs` | 157 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/InheritedGenericSubstitutionWaveTests.cs` | 256 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/InstanceofNominalNarrowingWaveTests.cs` | 52 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/InterfaceHeritageAssignabilityWaveTests.cs` | 101 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/IntersectionComparisonKeyRegressionTests.cs` | 303 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/IntersectionReductionDiagnosticsRegressionTests.cs` | 65 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/IsProjectResidualWaveTests.cs` | 135 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/IterableIntersectionSpreadRegressionTests.cs` | 135 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/JavaScriptEmitterPerformanceTests.cs` | 95 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/JavaScriptEmitterPreAnalyzeWaveTests.cs` | 281 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/JavaScriptFormattingProbeTests.cs` | 52 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/JsStringCodecTests.cs` | 39 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/JsStringLiteralDecoderTests.cs` | 50 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/JsxChildrenSpreadContextWaveTests.cs` | 283 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/JsxConformanceTests.cs` | 711 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/JsxGenericContextWaveTests.cs` | 127 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/JsxPipelineTests.cs` | 424 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/JsxPropsIndentationWaveTests.cs` | 228 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/JsxRecoveryExtraWaveTests.cs` | 97 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/JsxSemanticWaveTests.cs` | 334 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/KeyOfArrayRegressionTests.cs` | 183 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/KeyOfMappedIndexRegressionTests.cs` | 24 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/KeyedAccessAndSymbolForRegressionTests.cs` | 47 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/KyResidualRegressionTests.cs` | 121 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/LegacyAccessorDecoratorConflictWaveTests.cs` | 83 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/LegacyCommonJsAsyncImportTests.cs` | 147 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/LegacyDecoratorEmitterRegressionTests.cs` | 82 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/LegacyParameterDecoratorDiagnosticsWaveTests.cs` | 79 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/LexicalLetBindingDiagnosticsWaveTests.cs` | 40 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/LexicalTemporalDeadZoneWaveTests.cs` | 60 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/LibDomInterfaceMergeTests.cs` | 69 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/LitClassLiteralOverrideRegressionTests.cs` | 106 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/LitConditionalLibraryRegressionTests.cs` | 162 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/LitConstructorHeritageRegressionTests.cs` | 146 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/LitDirectiveInferenceRegressionTests.cs` | 247 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/LitDomInferenceRegressionTests.cs` | 138 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/LitEmitResidualWaveTests.cs` | 175 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/LitImplicitAnyInferenceRegressionTests.cs` | 88 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/LitPrivateAccessorDecoratorEmitWaveTests.cs` | 146 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/LiteralEqualityNarrowingRegressionTests.cs` | 91 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/LocalEnumBindingWaveTests.cs` | 347 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/LocalTypeDeclarationsWaveTests.cs` | 48 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/MappedAccessorSyntaxWaveTests.cs` | 250 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/MappedNonNullableIndexTests.cs` | 23 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/MappedTypeHeritageRegressionTests.cs` | 45 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/MappedTypeReadonlyRequiredWaveTests.cs` | 193 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/MappedTypeUnionRegressionTests.cs` | 148 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/MappedUndefinedExclusionTests.cs` | 57 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/MappedUnionCompatibilityRegressionTests.cs` | 217 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/MapperInstantiationWave11Tests.cs` | 241 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/MemberResolutionWaveTests.cs` | 310 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/MergedClassInterfaceDefaultsWaveTests.cs` | 80 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/MetaPropertyWaveTests.cs` | 57 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/MethodBivarianceRegressionTests.cs` | 35 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/MethodLazyCacheReturnTypeRegressionTests.cs` | 29 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/MissingPropertyFlowWaveTests.cs` | 28 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/MissingReturnInferenceWaveTests.cs` | 78 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ModernClassFeatureEmitterTests.cs` | 200 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ModernCommonJsEmitterTests.cs` | 164 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ModernEmitterPrecisionTests.cs` | 395 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ModernJavaScriptEmitterTests.cs` | 142 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ModernJsxEmitterTests.cs` | 107 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ModernLogicalAssignmentTests.cs` | 111 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ModernStatementEmitterTests.cs` | 92 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ModernUsingAndDecoratorEmitterTests.cs` | 171 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ModuleAugmentationWaveTests.cs` | 380 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ModuleEmitterGroundTruthTests.cs` | 190 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ModuleGraphDirectiveScanWaveTests.cs` | 267 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ModuleNamespaceImplementsRegressionTests.cs` | 91 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ModuleOptionWave1Tests.cs` | 928 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ModuleTests.cs` | 842 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/MutableDiscriminantAliasFlowRegressionTests.cs` | 110 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/NamedTupleMemberResolutionWaveTests.cs` | 34 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/NamespaceClassScopeRegressionTests.cs` | 377 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/NamespaceEmitterWave6Tests.cs` | 324 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/NamespaceMemberMergeWave11Tests.cs` | 98 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/NamespaceMemberMergeWave12Tests.cs` | 269 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/NamespaceMemberRecoveryAndLibraryMergeWaveTests.cs` | 126 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/NamespaceMemberTypeScopeRegressionTests.cs` | 25 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/NamespacePropertyFlowNarrowingRegressionTests.cs` | 361 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/NamespaceSiblingTypeResolutionWaveTests.cs` | 64 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/NamespaceTypeConflictWave12Tests.cs` | 360 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/NamespaceVisibilityWave11Tests.cs` | 166 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/NestedGenericInferenceWaveTests.cs` | 250 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/NestedNamespaceImportResolutionWaveTests.cs` | 77 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/NoUncheckedIndexedAccessRegressionTests.cs` | 172 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/NodeExportEqualsDefaultImportTests.cs` | 99 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/NodeFlagsAlignmentTests.cs` | 82 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/NodeNextJsonModuleRegressionTests.cs` | 306 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/NonNullAssertionReturnInferenceRegressionTests.cs` | 226 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/NonNullDiscriminantFlowRegressionTests.cs` | 51 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/NonNullEqualityNarrowingWaveTests.cs` | 49 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/NonNullableArrayIndexRegressionTests.cs` | 149 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/NonNullableIndexedOptionalRegressionTests.cs` | 38 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/NonNullableInferenceWave7Tests.cs` | 40 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/NonNullableNormalizationWave12Tests.cs` | 214 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/NumericEnumMemberValueWaveTests.cs` | 63 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ObjectFlagsAlignmentTests.cs` | 53 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ObjectFlagsClassifierTests.cs` | 80 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ObjectLiteralContextAllocationRegressionTests.cs` | 100 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ObjectLiteralContextCertificateTests.cs` | 107 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ObjectLiteralDiagnosticsRegressionTests.cs` | 163 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ObjectLiteralFastPathMatchingTests.cs` | 51 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ObjectRestAndSpreadBindingTests.cs` | 137 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ObjectRestLoweringWaveTests.cs` | 540 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ObjectSpreadDuplicateDiagnosticWaveTests.cs` | 94 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/OptionalArgumentWaveTests.cs` | 42 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/OptionalChainNullishDownlevelWaveTests.cs` | 341 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/OptionalPropertyRelationRegressionTests.cs` | 111 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/OptionalTupleRegressionTests.cs` | 51 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/OptionalUnionPropertyNarrowingRegressionTests.cs` | 49 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/OverloadRelationWave12Tests.cs` | 212 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/OverloadedContextualArrowWave11Tests.cs` | 37 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/OverloadedContextualMethodWave11Tests.cs` | 194 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/PackageModuleResolverTests.cs` | 146 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ParallelEmitWaveTests.cs` | 81 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ParallelModuleCheckingTests.cs` | 193 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ParenthesizedTrailingCommentRegressionTests.cs` | 69 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ParserAdvancedAndRecoveryTests.cs` | 360 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ParserAmbiguousTypeArgumentTests.cs` | 30 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ParserDeclarationTests.cs` | 344 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ParserDeepRecursionWaveTests.cs` | 221 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ParserExtraWaveTests.cs` | 280 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ParserFuzzRobustnessTests.cs` | 256 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ParserGenericArrowTemplateTests.cs` | 134 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ParserModifierStorageRegressionTests.cs` | 91 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ParserRecoveryTests.cs` | 267 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ParserScannerPerformanceTests.cs` | 230 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ParserTemplateRegexTests.cs` | 176 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ParserTests.cs` | 86 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ParserWave2SyntaxTests.cs` | 475 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/PerformanceSyntaxTests.cs` | 81 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/PositionMapTests.cs` | 58 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/PrimitivePropertyAlignmentTests.cs` | 76 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/PrimitiveWrapperAssignabilityWaveTests.cs` | 91 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/PrivateUnionVisibilityWave12Tests.cs` | 62 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ProgramGlobalTypeQueryRegressionTests.cs` | 56 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ProjectLoaderConfigWaveTests.cs` | 233 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/R5TypeOnlyModuleEmitTests.cs` | 149 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/React19JsxNamespaceRegressionTests.cs` | 164 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ReactHookFormDefaultAsyncArrowTests.cs` | 31 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ReactHookFormGetRegressionTests.cs` | 77 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ReadonlyIndexSignatureWave12Tests.cs` | 43 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ReadonlyTupleUnionAssignabilityRegressionTests.cs` | 82 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/RealProjectNonStrictSpreadRegressionTests.cs` | 28 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/RealProjectRegressionTests.cs` | 58 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/RealProjectSemanticWave2Tests.cs` | 251 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/RealProjectSemanticWaveTests.cs` | 38 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/RecursiveAliasBoundaryDiagnosticsTests.cs` | 168 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/RecursiveAnonymousWideningRegressionTests.cs` | 39 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/RecursiveConditionalInstantiationRegressionTests.cs` | 66 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/RecursiveFieldErrorsRelationRegressionTests.cs` | 97 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/RecursiveGenericAliasSubstitutionWaveTests.cs` | 79 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/RecursiveMappedOmitDepthRegressionTests.cs` | 77 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ReduceAndMemoInferenceWaveTests.cs` | 216 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ReduceOverloadSelectionRegressionTests.cs` | 164 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ReexportValueElisionWaveTests.cs` | 197 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ReferenceDirectiveDiagnosticWaveTests.cs` | 224 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ReferenceExpressionDiagnosticWaveTests.cs` | 57 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/RegisterOptionsCompatibilityRegressionTests.cs` | 128 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/RegularExpressionEscapeWaveTests.cs` | 38 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/RelationCacheAlignmentTests.cs` | 58 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/RelationFlagsAlignmentTests.cs` | 67 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/RequiredIntersectionMappedRegressionTests.cs` | 150 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ReverseMappedIntersectionContextualWaveTests.cs` | 272 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/RewriteRelativeImportExtensionsWaveTests.cs` | 162 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ScannerPerformanceWaveTests.cs` | 357 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ScannerTests.cs` | 59 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/SemanticBundleAndSmokeTests.cs` | 201 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/SemanticCheckerWave2Tests.cs` | 489 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/SemanticCliExitCodeTests.cs` | 78 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/SemanticConformanceTests.cs` | 98 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/SemanticGapWaveTests.cs` | 245 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/SemanticOptionWave6Tests.cs` | 564 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/SemanticTypeRelationsTests.cs` | 45 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/SemanticUnicodeModuleTests.cs` | 160 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/SemanticWave3ConformanceTests.cs` | 352 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/SetMapArrayLiteralWideningTests.cs` | 63 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/SkipLibCheckWaveTests.cs` | 123 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/SonnerRegressionWaveTests.cs` | 109 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/SourceDecodingTests.cs` | 191 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/SourceMapConformanceTests.cs` | 439 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/SourceMapDeclarationEmitTests.cs` | 247 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/SourceMapElseIfWaveTests.cs` | 44 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/SourceMapFidelityWaveTests.cs` | 159 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/SourceMapRealProjectRegressionTests.cs` | 102 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/SourceMapResidualWaveTests.cs` | 128 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/SourceMapTests.cs` | 86 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/SourceTextTests.cs` | 51 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/StandardDecoratorWaveTests.cs` | 698 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/StandardParameterDecoratorWaveTests.cs` | 72 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/StaticThisTypeWaveTests.cs` | 231 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/StrictPropertyInitializationWaveTests.cs` | 30 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/StrictSubtypeNarrowingRegressionTests.cs` | 100 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/StringIndexSignatureErrorWaveTests.cs` | 96 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/StringLiteralSemanticTests.cs` | 43 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/StringLiteralValueTests.cs` | 50 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/StringSymbolIndexSignatureRegressionTests.cs` | 100 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/SuppressedSyntaxDiagnosticRegressionTests.cs` | 120 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/SwitchCaseComparabilityWaveTests.cs` | 90 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/SwitchLoopReturnFlowWaveTests.cs` | 352 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/SymbolFlagsAlignmentTests.cs` | 522 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/SymbolLinksAlignmentTests.cs` | 78 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/SymbolMergeAlignmentWave10Tests.cs` | 238 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/SyntaxBundledLibrariesTests.cs` | 25 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/SyntaxKindAndScannerTests.cs` | 177 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/SyntaxTextRepresentationTests.cs` | 90 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/TemplateLiteralTypesWave12Tests.cs` | 283 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/TestCompiler.cs` | 143 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/TextLineStartHotPathTests.cs` | 73 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/TextPerformanceWaveTests.cs` | 105 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ThenableAwaitRegressionTests.cs` | 163 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ThisRelationWave11Tests.cs` | 164 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ThisSubstitutionCacheRegressionTests.cs` | 156 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/TruthinessVoidNarrowingWaveTests.cs` | 60 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/TsIgnoreWaveTests.cs` | 62 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/TsPatternGenericWaveTests.cs` | 165 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/TsPatternResidualWaveTests.cs` | 349 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/TsdocResidualWaveTests.cs` | 280 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/TypeAliasLinksAlignmentTests.cs` | 40 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/TypeDefaultArgumentWave10Tests.cs` | 58 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/TypeDirectiveResolutionWaveTests.cs` | 588 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/TypeFestConstraintRegressionTests.cs` | 205 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/TypeFlagsAlignmentTests.cs` | 372 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/TypeFlagsIntegrationWave10Tests.cs` | 82 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/TypeMapperAlignmentTests.cs` | 458 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/TypeParameterConstraintDiagnosticsWaveTests.cs` | 215 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/TypePredicateGenericFunctionNarrowingRegressionTests.cs` | 69 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/TypePredicateIntersectionNarrowingRegressionTests.cs` | 46 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/TypePredicateIntersectionNarrowingWaveTests.cs` | 271 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/TypeQueryGlobalSymbolResolutionRegressionTests.cs` | 103 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/TypeQueryIntersectionRegressionTests.cs` | 83 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/TypeReferencedPathExpansionTests.cs` | 82 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/TypeRelationsAllocationWaveTests.cs` | 158 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/TypeRelationsWave2Tests.cs` | 101 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/TypeRelationsWave3Tests.cs` | 149 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/TypeRelationsWave4Tests.cs` | 145 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/TypeRelationsWaveTests.cs` | 237 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/TypeRepresentationWave8Tests.cs` | 28 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/TypeResolutionCachingWaveTests.cs` | 296 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/TypeResolverObjectCacheTests.cs` | 84 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/TypeResolverSemanticRegressionTests.cs` | 170 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/TypeScriptCS.Tests.csproj` | 18 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/UmdGlobalTypeAccessWaveTests.cs` | 98 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/UnionConstructorAlignmentTests.cs` | 94 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/UnionInferenceAlignmentTests.cs` | 105 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/UnionIntersectionPropertyWave12Tests.cs` | 88 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/UnionOrIntersectionPropertyResolverTests.cs` | 555 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/UnionTypeConstructionStabilityWaveTests.cs` | 301 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/UniqueSymbolAwaitFlowRegressionTests.cs` | 74 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/UnknownNegatedPredicateRegressionTests.cs` | 57 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/UnusedPrivatePropertyRegressionTests.cs` | 195 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/UseFormHandleSubmitRegressionTests.cs` | 102 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/UseStateOverloadFlowRegressionTests.cs` | 235 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/Usings.cs` | 1 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/UtilityTypeAlignmentWave10Tests.cs` | 100 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/V5ParameterAndClassGrammarRegressionTests.cs` | 281 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/V7TopLevelAwaitReservedWordRegressionTests.cs` | 113 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/V8FlowNarrowingRegressionTests.cs` | 161 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ValtioFlowRegressionTests.cs` | 164 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ValtioResidualWaveTests.cs` | 217 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/VoidCallArityRegressionTests.cs` | 98 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/VoidEqualityNarrowingTests.cs` | 20 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/VoidFunctionReturnInferenceWaveTests.cs` | 66 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/VoidNullishAndArrayUnionRegressionTests.cs` | 173 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/VoidParameterArityTests.cs` | 30 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/VscodeInstantiationCycleRegressionTests.cs` | 158 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/VscodeModuleAugmentationRegressionTests.cs` | 269 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/VscodeParserClustersRegressionTests.cs` | 272 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/VueCallableSignatureRegressionTests.cs` | 141 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/VueHelperCallInferenceRegressionTests.cs` | 76 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/VueParserEnumRegressionTests.cs` | 110 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/VueVNodeMembersRegressionTests.cs` | 128 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/WatchComponentCastRegressionTests.cs` | 155 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/WatchInternalInferenceRegressionTests.cs` | 208 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/WorkMetricsTests.cs` | 38 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ZodContextualCallbackWaveTests.cs` | 67 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ZodEmitPrecisionWaveTests.cs` | 202 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ZodInterfaceConflictWaveTests.cs` | 239 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ZodPossiblyUndefinedWaveTests.cs` | 197 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ZodPromiseNarrowingWaveTests.cs` | 168 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ZodSemanticWaveTests.cs` | 86 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ZodV3ChecksWave5Tests.cs` | 152 | regression tests: registered | regression-suite |
+| `tests/TypeScriptCS.Tests/ZodV3EnumConstructorWaveTests.cs` | 299 | regression tests: registered | regression-suite |
+| `tools/Bench/README.md` | 155 | repository metadata: registered | wave-maintenance |
+| `tools/Bench/workloads.json` | 64 | repository metadata: registered | wave-maintenance |
+| `tools/Conformance/Baseline.cs` | 534 | product source: not-reviewed | SRC-114 / main |
+| `tools/Conformance/Common.cs` | 142 | product source: not-reviewed | SRC-115 / main |
+| `tools/Conformance/ConformanceRunner.cs` | 2216 | product source: not-reviewed | SRC-116 / main |
+| `tools/Conformance/Inventory.cs` | 183 | product source: not-reviewed | SRC-117 / main |
+| `tools/Conformance/Manifest.cs` | 141 | product source: not-reviewed | SRC-118 / main |
+| `tools/Conformance/Models.cs` | 560 | product source: not-reviewed | SRC-119 / main |
+| `tools/Conformance/OfficialTestParser.cs` | 224 | product source: not-reviewed | SRC-120 / main |
+| `tools/Conformance/Program.cs` | 820 | product source: not-reviewed | SRC-121 / main |
+| `tools/Conformance/Provenance.cs` | 157 | product source: not-reviewed | SRC-122 / main |
+| `tools/Conformance/RegressionGate.cs` | 845 | product source: not-reviewed | SRC-123 / main |
+| `tools/Conformance/SelfChecks.cs` | 1096 | product source: not-reviewed | SRC-124 / main |
+| `tools/Conformance/TestConfiguration.cs` | 604 | product source: not-reviewed | SRC-125 / main |
+| `tools/Conformance/TypeScriptCS.Conformance.csproj` | 9 | product source: not-reviewed | SRC-126 / main |
+| `tools/Conformance/heldout-v7.ps1` | 335 | product source: not-reviewed | SRC-127 / main |
+| `tools/Conformance/heldout-v8.ps1` | 479 | product source: not-reviewed | SRC-128 / main |
+| `tools/Generators/Diagnostics/Program.cs` | 129 | product source: not-reviewed | SRC-129 / main |
+| `tools/Generators/Diagnostics/TypeScriptCS.Generators.Diagnostics.csproj` | 9 | product source: not-reviewed | SRC-130 / main |
+| `tools/Harness/Program.cs` | 865 | product source: not-reviewed | SRC-131 / main |
+| `tools/Harness/README.md` | 64 | repository metadata: registered | wave-maintenance |
+| `tools/Harness/RobustnessCorpus.cs` | 659 | product source: not-reviewed | SRC-132 / main |
+| `tools/Harness/RobustnessOptions.cs` | 148 | product source: not-reviewed | SRC-133 / main |
+| `tools/Harness/RobustnessRunner.cs` | 853 | product source: not-reviewed | SRC-134 / main |
+| `tools/Harness/TypeScriptCS.Harness.csproj` | 9 | product source: not-reviewed | SRC-135 / main |
+| `upstream.lock.json` | 29 | product source: not-reviewed | SRC-136 / main |
+| `docs/research/feature-audit-status.md` | 0 | audit matrix: live | wave-maintenance |
+
+Registry generated for snapshot `74cf97b` at 2026-12-25T21:07:12+08:00.
+

@@ -154,11 +154,58 @@ public sealed class ModernCommonJsEmitterTests
             Emit(source));
     }
 
-    private static string Emit(string text)
+    [Fact]
+    public void WrapsImportedCalleesForTaggedTemplatesAndOptionalCalls()
+    {
+        const string taggedSource =
+            "import { tag } from \"./dep\";\n" +
+            "export const result = tag`x`;\n";
+        Assert.Equal(
+            "\"use strict\";\n" +
+            "Object.defineProperty(exports, \"__esModule\", { value: true });\n" +
+            "exports.result = void 0;\n" +
+            "const dep_1 = require(\"./dep\");\n" +
+            "exports.result = (0, dep_1.tag) `x`;\n",
+            Emit(taggedSource));
+
+        const string optionalSource =
+            "import { maybe } from \"./dep\";\n" +
+            "export const result = maybe?.();\n";
+        Assert.Equal(
+            "\"use strict\";\n" +
+            "Object.defineProperty(exports, \"__esModule\", { value: true });\n" +
+            "exports.result = void 0;\n" +
+            "const dep_1 = require(\"./dep\");\n" +
+            "exports.result = (0, dep_1.maybe)?.();\n",
+            Emit(optionalSource, "esnext"));
+    }
+
+    [Fact]
+    public void EmitsDefaultExportClassPostStatementsBeforeTheExportAssignment()
+    {
+        const string source =
+            "export default class D {\n" +
+            "  #x = 5;\n" +
+            "  set(value: number): void { this.#x = value; }\n" +
+            "  inc(): number { return this.#x++; }\n" +
+            "}\n";
+
+        var output = Emit(source);
+
+        Assert.Contains(
+            "var _D_x;\n" +
+            "Object.defineProperty(exports, \"__esModule\", { value: true });\n",
+            output);
+        Assert.True(
+            output.IndexOf("_D_x = new WeakMap();", StringComparison.Ordinal) <
+            output.IndexOf("exports.default = D;", StringComparison.Ordinal));
+    }
+
+    private static string Emit(string text, string target = "es2015")
     {
         var diagnostics = new DiagnosticBag();
         var file = Parser.ParseSourceFile(SourceText.FromString(text, "index.ts"), diagnostics);
         Assert.Empty(diagnostics.Diagnostics);
-        return new JavaScriptEmitter(new JavaScriptEmitOptions("commonjs", "es2015")).Emit(file);
+        return new JavaScriptEmitter(new JavaScriptEmitOptions("commonjs", target)).Emit(file);
     }
 }

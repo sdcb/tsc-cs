@@ -46,7 +46,6 @@ public sealed class StandardParameterDecoratorWaveTests
                 ["target"] = "es2015",
                 ["module"] = "commonjs",
                 ["experimentalDecorators"] = experimentalDecorators,
-                ["noTypesAndSymbols"] = true,
                 ["noEmit"] = true,
                 ["skipDefaultLibCheck"] = true,
             },

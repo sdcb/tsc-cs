@@ -105,6 +105,11 @@ public sealed partial class Checker
                 return afterBody;
             case LabeledStatementSyntax labeledStatement:
                 return AnalyzeSuperCallStatement(labeledStatement.Statement, superCalled);
+            case ClassDeclarationSyntax classDeclaration:
+                return AnalyzeSuperCallClassEvaluation(
+                    classDeclaration.HeritageClauses,
+                    classDeclaration.Members,
+                    superCalled);
             case WithStatementSyntax withStatement:
                 var afterWithExpression = AnalyzeSuperCallExpression(withStatement.Expression, superCalled);
                 return AnalyzeSuperCallStatement(withStatement.Statement, afterWithExpression);
@@ -113,9 +118,20 @@ public sealed partial class Checker
                 return AnalyzeSuperCallSwitch(switchStatement.CaseBlock, afterSwitchExpression);
             case TryStatementSyntax tryStatement:
                 var tryState = AnalyzeSuperCallStatement(tryStatement.TryBlock, superCalled);
-                var catchState = tryStatement.CatchClause is { } catchClause
-                    ? AnalyzeSuperCallStatement(catchClause.Block, superCalled)
-                    : superCalled;
+                var catchState = superCalled;
+                if (tryStatement.CatchClause is { } catchClause)
+                {
+                    if (catchClause.VariableDeclaration is { } catchVariable)
+                    {
+                        catchState = AnalyzeSuperCallName(catchVariable.Name, catchState);
+                        if (catchVariable.Initializer is { } catchInitializer)
+                        {
+                            catchState = AnalyzeSuperCallExpression(catchInitializer, catchState);
+                        }
+                    }
+
+                    catchState = AnalyzeSuperCallStatement(catchClause.Block, catchState);
+                }
                 var combinedState = tryState && catchState;
                 return tryStatement.FinallyBlock is { } finallyBlock
                     ? AnalyzeSuperCallStatement(finallyBlock, combinedState)
@@ -139,9 +155,84 @@ public sealed partial class Checker
     {
         foreach (var declaration in list.Declarations)
         {
+            superCalled = AnalyzeSuperCallName(declaration.Name, superCalled);
             if (declaration.Initializer is { } initializer)
             {
                 superCalled = AnalyzeSuperCallExpression(initializer, superCalled);
+            }
+        }
+
+        return superCalled;
+    }
+
+    private bool AnalyzeSuperCallName(NameSyntax name, bool superCalled)
+    {
+        switch (name)
+        {
+            case ObjectBindingPatternSyntax objectPattern:
+                foreach (var element in objectPattern.Elements)
+                {
+                    superCalled = AnalyzeSuperCallBindingElement(element, superCalled);
+                }
+
+                break;
+            case ArrayBindingPatternSyntax arrayPattern:
+                foreach (var element in arrayPattern.Elements)
+                {
+                    superCalled = AnalyzeSuperCallBindingElement(element, superCalled);
+                }
+
+                break;
+            case ComputedPropertyNameSyntax computedName:
+                superCalled = AnalyzeSuperCallExpression(computedName.Expression, superCalled);
+                break;
+        }
+
+        return superCalled;
+    }
+
+    private bool AnalyzeSuperCallBindingElement(BindingElementSyntax element, bool superCalled)
+    {
+        if (element.PropertyName is ComputedPropertyNameSyntax computedName)
+        {
+            superCalled = AnalyzeSuperCallExpression(computedName.Expression, superCalled);
+        }
+
+        superCalled = AnalyzeSuperCallName(element.Name, superCalled);
+        if (element.Initializer is { } initializer)
+        {
+            superCalled = AnalyzeSuperCallExpression(initializer, superCalled);
+        }
+
+        return superCalled;
+    }
+
+    private bool AnalyzeSuperCallClassEvaluation(
+        IReadOnlyList<HeritageClauseSyntax> heritageClauses,
+        IReadOnlyList<ClassElementSyntax> members,
+        bool superCalled)
+    {
+        foreach (var heritageClause in heritageClauses)
+        {
+            foreach (var heritageType in heritageClause.Types)
+            {
+                superCalled = AnalyzeSuperCallExpression(heritageType.Expression, superCalled);
+            }
+        }
+
+        foreach (var member in members)
+        {
+            NameSyntax? name = member switch
+            {
+                MethodDeclarationSyntax method => method.Name,
+                GetAccessorDeclarationSyntax getter => getter.Name,
+                SetAccessorDeclarationSyntax setter => setter.Name,
+                PropertyDeclarationSyntax property => property.Name,
+                _ => null,
+            };
+            if (name is ComputedPropertyNameSyntax computedName)
+            {
+                superCalled = AnalyzeSuperCallExpression(computedName.Expression, superCalled);
             }
         }
 
@@ -229,7 +320,7 @@ public sealed partial class Checker
                 var afterAssignmentLeft = AnalyzeSuperCallExpression(assignment.Left, superCalled);
                 return AnalyzeSuperCallExpression(assignment.Right, afterAssignmentLeft);
             case CallExpressionSyntax call:
-                if (UnwrapParentheses(call.Expression) is SuperExpressionSyntax)
+                if (call.Expression is SuperExpressionSyntax)
                 {
                     foreach (var argument in call.Arguments)
                     {
@@ -291,6 +382,33 @@ public sealed partial class Checker
                         case SpreadAssignmentSyntax spread:
                             afterObjectProperty = AnalyzeSuperCallExpression(spread.Expression, afterObjectProperty);
                             break;
+                        case MethodDeclarationSyntax method:
+                            if (method.Name is ComputedPropertyNameSyntax methodComputedName)
+                            {
+                                afterObjectProperty = AnalyzeSuperCallExpression(
+                                    methodComputedName.Expression,
+                                    afterObjectProperty);
+                            }
+
+                            break;
+                        case GetAccessorDeclarationSyntax getter:
+                            if (getter.Name is ComputedPropertyNameSyntax getterComputedName)
+                            {
+                                afterObjectProperty = AnalyzeSuperCallExpression(
+                                    getterComputedName.Expression,
+                                    afterObjectProperty);
+                            }
+
+                            break;
+                        case SetAccessorDeclarationSyntax setter:
+                            if (setter.Name is ComputedPropertyNameSyntax setterComputedName)
+                            {
+                                afterObjectProperty = AnalyzeSuperCallExpression(
+                                    setterComputedName.Expression,
+                                    afterObjectProperty);
+                            }
+
+                            break;
                     }
                 }
 
@@ -306,12 +424,70 @@ public sealed partial class Checker
             case TaggedTemplateExpressionSyntax taggedTemplate:
                 var afterTag = AnalyzeSuperCallExpression(taggedTemplate.Tag, superCalled);
                 return AnalyzeSuperCallExpression(taggedTemplate.Template, afterTag);
+            case JsxElementSyntax jsxElement:
+            {
+                var afterJsxOpen = AnalyzeSuperCallExpression(jsxElement.OpeningElement, superCalled);
+                foreach (var child in jsxElement.Children)
+                {
+                    afterJsxOpen = AnalyzeSuperCallExpression(child, afterJsxOpen);
+                }
+
+                return AnalyzeSuperCallExpression(jsxElement.ClosingElement, afterJsxOpen);
+            }
+            case JsxSelfClosingElementSyntax jsxSelfClosing:
+            {
+                var afterTagName = AnalyzeSuperCallExpression(jsxSelfClosing.TagName, superCalled);
+                return AnalyzeSuperCallJsxAttributes(jsxSelfClosing.Attributes, afterTagName);
+            }
+            case JsxOpeningElementSyntax jsxOpening:
+            {
+                var afterTagName = AnalyzeSuperCallExpression(jsxOpening.TagName, superCalled);
+                return AnalyzeSuperCallJsxAttributes(jsxOpening.Attributes, afterTagName);
+            }
+            case JsxClosingElementSyntax jsxClosing:
+                return AnalyzeSuperCallExpression(jsxClosing.TagName, superCalled);
+            case JsxFragmentSyntax jsxFragment:
+            {
+                var afterFragment = superCalled;
+                foreach (var child in jsxFragment.Children)
+                {
+                    afterFragment = AnalyzeSuperCallExpression(child, afterFragment);
+                }
+
+                return afterFragment;
+            }
+            case JsxAttributesSyntax jsxAttributes:
+                return AnalyzeSuperCallJsxAttributes(jsxAttributes, superCalled);
+            case JsxExpressionSyntax { Expression: { } jsxExpression }:
+                return AnalyzeSuperCallExpression(jsxExpression, superCalled);
             case ArrowFunctionSyntax:
             case FunctionExpressionSyntax:
-            case ClassExpressionSyntax:
                 return superCalled;
+            case ClassExpressionSyntax classExpression:
+                return AnalyzeSuperCallClassEvaluation(
+                    classExpression.HeritageClauses,
+                    classExpression.Members,
+                    superCalled);
             default:
                 return superCalled;
         }
+    }
+
+    private bool AnalyzeSuperCallJsxAttributes(JsxAttributesSyntax attributes, bool superCalled)
+    {
+        foreach (var attribute in attributes.Properties)
+        {
+            switch (attribute)
+            {
+                case JsxAttributeSyntax { Initializer: { } initializer }:
+                    superCalled = AnalyzeSuperCallExpression(initializer, superCalled);
+                    break;
+                case JsxSpreadAttributeSyntax spread:
+                    superCalled = AnalyzeSuperCallExpression(spread.Expression, superCalled);
+                    break;
+            }
+        }
+
+        return superCalled;
     }
 }

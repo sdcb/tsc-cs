@@ -108,4 +108,31 @@ public sealed class OptionalPropertyRelationRegressionTests
             "  Property 'delay' is optional in type '{ delay?: number; }' but required in type 'State'.",
             diagnostic.Message);
     }
+
+    [Fact]
+    public void ReportsWeakTypeCommonPropertyFailures()
+    {
+        const string source = """
+            interface Weak { a?: number; }
+            let objectSource = { c: 2 };
+            let objectTarget: Weak = objectSource;
+            let functionSource = () => 1;
+            let functionTarget: Weak = functionSource;
+            let literalTarget: Weak = 1;
+            """;
+
+        var diagnostics = TestCompiler.CompileDiagnosticsWithPositions(source, strict: true);
+        Assert.Equal(
+            [(3, 5, 2559), (5, 5, 2559), (6, 5, 2559)],
+            diagnostics.Select(static item => (item.Line, item.Column, item.Code)).ToArray());
+        Assert.Equal(
+            "Type '{ c: number; }' has no properties in common with type 'Weak'.",
+            diagnostics[0].Message);
+        Assert.Equal(
+            "Type '() => number' has no properties in common with type 'Weak'.",
+            diagnostics[1].Message);
+        Assert.Equal(
+            "Type '1' has no properties in common with type 'Weak'.",
+            diagnostics[2].Message);
+    }
 }

@@ -21,7 +21,7 @@ public sealed class OverloadedContextualArrowWave11Tests
                 <E, A>(predicate: (a: A) => boolean, onFalse: (a: A) => E): (a: A) => HKT<F, A>;
               }
             }
-            declare function build<F>(I: MonadThrow<F>): Holder<F> {
+            function build<F>(I: MonadThrow<F>): Holder<F> {
               const fromPredicate: Holder<F>["fromPredicate"] =
                 <E, A>(predicate: (a: A) => boolean, onFalse: (a: A) => E) =>
                 (a: A) => predicate(a) ? I.of(a) : I.throwError(onFalse(a));

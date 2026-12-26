@@ -38,9 +38,12 @@ public sealed partial class DeclarationEmitter
     }
 
     private Dictionary<string, DeclarationEntry>? _declarationsByNameStorage;
+    private Dictionary<string, Dictionary<string, ExpressionSyntax>>? _enumConstInitializersStorage;
+    private readonly List<string> _namespacePath = [];
     private Dictionary<string, ImportBinding>? _importBindingsByNameStorage;
     private HashSet<string>? _localExportNamesStorage;
     private HashSet<StatementSyntax>? _selectedStatementsStorage;
+    private HashSet<StatementSyntax>? _overloadImplementationStatementsStorage;
     private HashSet<string>? _usedImportLocalsStorage;
     private HashSet<string>? _statementReferencesStorage;
     private Dictionary<FunctionDeclarationSyntax, DeclaredType>? _functionReturnCacheStorage;
@@ -172,8 +175,10 @@ public sealed partial class DeclarationEmitter
         string? moduleKind = null,
         bool resolveJsonModule = true,
         ModuleResolver? moduleResolver = null,
-        DiagnosticBag? diagnostics = null)
+        DiagnosticBag? diagnostics = null,
+        string? newLine = null)
     {
+        _writer.NewLine = NormalizeNewLine(newLine);
         _strictNullChecks = strictNullChecks;
         _moduleKind = string.IsNullOrWhiteSpace(moduleKind) ? null : moduleKind.Trim().ToLowerInvariant();
         _resolveJsonModule = resolveJsonModule;
@@ -182,7 +187,11 @@ public sealed partial class DeclarationEmitter
         _projectFilesByPath = BuildProjectFileIndex(projectSyntax);
 
         _typePrinter = new TypePrinter(_writer, EnterNode, ExitNode);
-        _declaredTypePrinter = new DeclaredTypePrinter(_writer, _typePrinter, ResolveDeclaredTypeName);
+        _declaredTypePrinter = new DeclaredTypePrinter(
+            _writer,
+            _typePrinter,
+            ResolveDeclaredTypeName,
+            ResolveModuleNamespaceType);
     }
 
     internal DeclarationEmitter(
@@ -191,8 +200,10 @@ public sealed partial class DeclarationEmitter
         string? moduleKind,
         bool resolveJsonModule,
         ModuleResolver moduleResolver,
-        DiagnosticBag diagnostics)
+        DiagnosticBag diagnostics,
+        string? newLine = null)
     {
+        _writer.NewLine = NormalizeNewLine(newLine);
         _strictNullChecks = strictNullChecks;
         _moduleKind = string.IsNullOrWhiteSpace(moduleKind) ? null : moduleKind.Trim().ToLowerInvariant();
         _resolveJsonModule = resolveJsonModule;
@@ -200,8 +211,17 @@ public sealed partial class DeclarationEmitter
         _diagnostics = diagnostics;
         _projectFilesByPath = projectFilesByPath;
         _typePrinter = new TypePrinter(_writer, EnterNode, ExitNode);
-        _declaredTypePrinter = new DeclaredTypePrinter(_writer, _typePrinter, ResolveDeclaredTypeName);
+        _declaredTypePrinter = new DeclaredTypePrinter(
+            _writer,
+            _typePrinter,
+            ResolveDeclaredTypeName,
+            ResolveModuleNamespaceType);
     }
+
+    private static string NormalizeNewLine(string? value) =>
+        value == "\r\n" || string.Equals(value, "crlf", StringComparison.OrdinalIgnoreCase)
+            ? "\r\n"
+            : "\n";
 
     internal static Dictionary<string, SourceFileSyntax> BuildProjectFileIndex(IEnumerable<SourceFileSyntax>? projectSyntax)
     {
@@ -236,6 +256,8 @@ public sealed partial class DeclarationEmitter
     public string Emit(SourceFileSyntax sourceFile)
     {
         _sourceFile = sourceFile;
+        _overloadImplementationStatementsStorage?.Clear();
+        CollectFunctionOverloadImplementations(sourceFile.Statements);
         _currentDeclarationScope = CreateScopeVisibilityIfNeeded(
             sourceFile.Statements,
             isGlobalScript: !sourceFile.IsExternalModule,
@@ -858,6 +880,34 @@ public sealed partial class DeclarationEmitter
         FunctionDeclarationSyntax or ClassDeclarationSyntax or EnumDeclarationSyntax or
         ModuleDeclarationSyntax or ImportEqualsDeclarationSyntax;
 
+    private void CollectFunctionOverloadImplementations(IReadOnlyList<StatementSyntax> statements)
+    {
+        HashSet<string>? signatureNames = null;
+        foreach (var statement in statements)
+        {
+            if (statement is FunctionDeclarationSyntax { Body: null } signature &&
+                signature.Name.Span.Length > 0)
+            {
+                (signatureNames ??= new HashSet<string>(StringComparer.Ordinal)).Add(signature.Name.Value);
+            }
+        }
+
+        if (signatureNames is null)
+        {
+            return;
+        }
+
+        foreach (var statement in statements)
+        {
+            if (statement is FunctionDeclarationSyntax { Body: not null } implementation &&
+                implementation.Name.Span.Length > 0 &&
+                signatureNames.Contains(implementation.Name.Value))
+            {
+                (_overloadImplementationStatementsStorage ??= []).Add(implementation);
+            }
+        }
+    }
+
     private void EmitDeclarationStatement(
         StatementSyntax statement,
         bool inNamespace,
@@ -877,19 +927,29 @@ public sealed partial class DeclarationEmitter
                 EmitVariable(variable, inNamespace, keepExport, parentContext);
                 break;
             case FunctionDeclarationSyntax function:
-                EmitFunction(function, inNamespace, keepExport, parentContext);
+                if (_overloadImplementationStatementsStorage?.Contains(function) != true)
+                {
+                    EmitFunction(function, inNamespace, keepExport, parentContext);
+                }
+
                 break;
             case ClassDeclarationSyntax classDeclaration:
                 EmitClass(classDeclaration, inNamespace, keepExport, parentContext);
                 break;
             case EnumDeclarationSyntax enumDeclaration:
-                EmitEnum(enumDeclaration, inNamespace, keepExport);
+                EmitEnum(enumDeclaration, inNamespace, keepExport, inheritedAmbient);
                 break;
             case ModuleDeclarationSyntax moduleDeclaration:
                 EmitModule(moduleDeclaration, inNamespace, keepExport, inheritedAmbient, parentContext);
                 break;
             case ImportEqualsDeclarationSyntax importEquals:
                 EmitImportEquals(importEquals);
+                break;
+            case ExportDeclarationSyntax exportDeclaration:
+                EmitExport(exportDeclaration);
+                break;
+            case ExportAssignmentSyntax exportAssignment:
+                EmitExportAssignment(exportAssignment);
                 break;
         }
     }
@@ -1071,6 +1131,21 @@ public sealed partial class DeclarationEmitter
             if (map)
             {
                 EnterNode(parameter);
+            }
+
+            if ((parameter.Modifiers & SyntaxModifiers.Const) != 0)
+            {
+                _writer.Write("const ");
+            }
+
+            if ((parameter.Modifiers & SyntaxModifiers.In) != 0)
+            {
+                _writer.Write("in ");
+            }
+
+            if ((parameter.Modifiers & SyntaxModifiers.Out) != 0)
+            {
+                _writer.Write("out ");
             }
 
             MapSourcePosition(parameter.Name.Span.Start);
@@ -1358,9 +1433,11 @@ public sealed partial class DeclarationEmitter
             case LiteralExpressionSyntax literal when literal.Kind == SyntaxKind.StringLiteralExpression:
                 text = JsStringCodec.Quote(literal.CookedValue);
                 return true;
+            case LiteralExpressionSyntax literal when literal.Kind == SyntaxKind.NoSubstitutionTemplateLiteral:
+                text = JsStringCodec.Quote(literal.CookedValue);
+                return true;
             case LiteralExpressionSyntax literal when literal.Kind is SyntaxKind.NumericLiteralExpression or
-                SyntaxKind.TrueLiteralExpression or SyntaxKind.FalseLiteralExpression or SyntaxKind.BigIntLiteralExpression or
-                SyntaxKind.NoSubstitutionTemplateLiteral:
+                SyntaxKind.TrueLiteralExpression or SyntaxKind.FalseLiteralExpression or SyntaxKind.BigIntLiteralExpression:
                 text = literal.Source.ToString(literal.Span);
                 return true;
             case PrefixUnaryExpressionSyntax
@@ -1439,11 +1516,6 @@ public sealed partial class DeclarationEmitter
                 declaration.Span.Start,
                 declaration.Name.Span.Length > 0 ? declaration.Name.Span.Start : declaration.Span.End,
                 declaration.Modifiers));
-        if ((declaration.Modifiers & SyntaxModifiers.Async) != 0)
-        {
-            _writer.Write("async ");
-        }
-
         _writer.Write("function");
         if (declaration.Name.Span.Length > 0)
         {
@@ -1530,6 +1602,11 @@ public sealed partial class DeclarationEmitter
         {
             type = new SyntaxDeclaredType(parameter.Type);
         }
+        else if (parameter.Name is ObjectBindingPatternSyntax or ArrayBindingPatternSyntax &&
+                 ShouldInferBindingPatternType(parameter.Name, parameter.Initializer))
+        {
+            type = InferBindingPatternParameterType(parameter.Name, scope);
+        }
         else if (scope is not null && parameter.Name is IdentifierNameSyntax identifier && scope.TryGetLocal(identifier.Value, out var localType))
         {
             type = localType;
@@ -1537,10 +1614,6 @@ public sealed partial class DeclarationEmitter
         else if (parameter.Initializer is not null)
         {
             type = InferExpressionType(parameter.Initializer, scope);
-        }
-        else if (parameter.Name is ObjectBindingPatternSyntax or ArrayBindingPatternSyntax)
-        {
-            type = DeclaredBindingPattern.InferType(parameter.Name);
         }
         else if (parameter.IsRest)
         {
@@ -1555,7 +1628,12 @@ public sealed partial class DeclarationEmitter
         {
             type = AddUndefinedToDeclaredType(type);
         }
-        else if (optionalInDeclaration && includeParameterProperties && parameter.IsOptional && parameter.Type is not null && _strictNullChecks)
+        else if (optionalInDeclaration &&
+                 includeParameterProperties &&
+                 parameter.IsOptional &&
+                 parameter.Type is not null &&
+                 _strictNullChecks &&
+                 (parameter.Modifiers & (SyntaxModifiers.Public | SyntaxModifiers.Private | SyntaxModifiers.Protected | SyntaxModifiers.Readonly)) != 0)
         {
             type = AddUndefinedToDeclaredType(type);
         }
@@ -1580,6 +1658,13 @@ public sealed partial class DeclarationEmitter
 
         for (var i = index + 1; i < parameters.Count; i++)
         {
+            if (parameters[i].IsRest)
+            {
+                // A trailing rest parameter does not make an earlier defaulted parameter
+                // required in a declaration signature.
+                continue;
+            }
+
             if (!IsOptionalDeclarationParameter(parameters, i))
             {
                 return false;
@@ -1666,10 +1751,13 @@ public sealed partial class DeclarationEmitter
             _writer.WriteLine("#private;");
         }
 
+        var overloadImplementations = CollectClassOverloadImplementations(declaration.Members);
         var expandParameterProperties = true;
         if (expandParameterProperties)
         {
-            var constructor = declaration.Members.OfType<ConstructorDeclarationSyntax>().FirstOrDefault();
+            var constructor = declaration.Members.OfType<ConstructorDeclarationSyntax>()
+                .FirstOrDefault(static member => member.Body is not null) ??
+                declaration.Members.OfType<ConstructorDeclarationSyntax>().FirstOrDefault();
             if (constructor is not null)
             {
                 foreach (var parameter in constructor.Parameters)
@@ -1687,7 +1775,7 @@ public sealed partial class DeclarationEmitter
         var classScope = new InferenceScope { ClassDeclaration = declaration };
         foreach (var member in declaration.Members)
         {
-            if (IsPrivateIdentifierMember(member))
+            if (IsPrivateIdentifierMember(member) || overloadImplementations.Contains(member))
             {
                 continue;
             }
@@ -1700,6 +1788,52 @@ public sealed partial class DeclarationEmitter
         ExitNode(declaration);
         _writer.WriteLine();
     }
+
+    private static HashSet<ClassElementSyntax> CollectClassOverloadImplementations(
+        IReadOnlyList<ClassElementSyntax> members)
+    {
+        var result = new HashSet<ClassElementSyntax>();
+        var methodSignatures = new HashSet<string>(StringComparer.Ordinal);
+        var hasConstructorSignature = false;
+        foreach (var member in members)
+        {
+            switch (member)
+            {
+                case ConstructorDeclarationSyntax { Body: null }:
+                    hasConstructorSignature = true;
+                    break;
+                case MethodDeclarationSyntax { Body: null } signature:
+                    methodSignatures.Add(GetClassMemberOverloadName(signature.Name));
+                    break;
+            }
+        }
+
+        if (!hasConstructorSignature && methodSignatures.Count == 0)
+        {
+            return result;
+        }
+
+        foreach (var member in members)
+        {
+            switch (member)
+            {
+                case ConstructorDeclarationSyntax { Body: not null } when hasConstructorSignature:
+                    result.Add(member);
+                    break;
+                case MethodDeclarationSyntax { Body: not null } implementation when
+                    methodSignatures.Contains(GetClassMemberOverloadName(implementation.Name)):
+                    result.Add(member);
+                    break;
+            }
+        }
+
+        return result;
+    }
+
+    private static string GetClassMemberOverloadName(NameSyntax name) =>
+        name is ComputedPropertyNameSyntax computed
+            ? "[" + computed.Source.ToString(computed.Span) + "]"
+            : name.Value;
 
     private void EmitParameterProperty(ParameterSyntax parameter, TypePrintContext? context)
     {
@@ -2125,9 +2259,14 @@ public sealed partial class DeclarationEmitter
         _writer.Write(' ');
     }
 
-    private void EmitEnum(EnumDeclarationSyntax declaration, bool inNamespace = false, bool keepExport = false)
+    private void EmitEnum(
+        EnumDeclarationSyntax declaration,
+        bool inNamespace = false,
+        bool keepExport = false,
+        bool inheritedAmbient = false)
     {
         EnterNode(declaration);
+        var isConst = (declaration.Modifiers & SyntaxModifiers.Const) != 0;
         EmitDeclarationPrefix(
             declaration.Modifiers,
             inNamespace,
@@ -2150,13 +2289,14 @@ public sealed partial class DeclarationEmitter
                 declaration.Span.Start,
                 declaration.Name.Span.Start,
                 declaration.Modifiers));
-        _writer.Write("enum ");
+        _writer.Write(isConst ? "const enum " : "enum ");
         WriteIdentifier(declaration.Name);
         _writer.WriteLine(" {");
         _writer.Indent();
         var previousMembers = new Dictionary<string, EnumConstantValue>(StringComparer.Ordinal);
         var previousValue = EnumConstantValue.Unknown;
         var hasPrevious = false;
+        var isAmbient = inheritedAmbient || (declaration.Modifiers & SyntaxModifiers.Declare) != 0;
         for (var memberIndex = 0; memberIndex < declaration.Members.Count; memberIndex++)
         {
             var member = declaration.Members[memberIndex];
@@ -2165,11 +2305,21 @@ public sealed partial class DeclarationEmitter
             var value = EnumConstantValue.Unknown;
             if (member.Initializer is not null)
             {
-                if (EnumConstantEvaluator.TryEvaluate(member.Initializer, previousMembers, out value) && value.IsKnown)
+                if (EnumConstantEvaluator.TryEvaluate(
+                        member.Initializer,
+                        previousMembers,
+                        out value,
+                        declaration.Name.Value,
+                        ResolveEnumConstInitializer) &&
+                    value.IsKnown)
                 {
                     _writer.Write(" = ");
                     _writer.Write(value.ToLiteral());
                 }
+            }
+            else if (isAmbient && !isConst)
+            {
+                value = EnumConstantValue.Unknown;
             }
             else if (!hasPrevious)
             {
@@ -2205,10 +2355,92 @@ public sealed partial class DeclarationEmitter
 
     private static string GetEnumMemberName(NameSyntax name)
     {
-        var text = name.Text;
-        return name is LiteralNameSyntax && name.Kind == SyntaxKind.StringLiteral && text.Length >= 2
-            ? text[1..^1]
-            : text;
+        if (name is LiteralNameSyntax && name.Kind == SyntaxKind.StringLiteral)
+        {
+            var decoded = JsStringLiteralDecoder.DecodeQuoted(name.Source.Slice(name.Span));
+            return decoded.IsValid ? decoded.Value : name.Value[1..^1];
+        }
+
+        return name.Text;
+    }
+
+    private ExpressionSyntax? ResolveEnumConstInitializer(string name)
+    {
+        if (_enumConstInitializersStorage is null)
+        {
+            _enumConstInitializersStorage = new Dictionary<string, Dictionary<string, ExpressionSyntax>>(StringComparer.Ordinal);
+            if (_sourceFile is not null)
+            {
+                Collect(_sourceFile.Statements, string.Empty);
+            }
+
+            foreach (var file in _projectFilesByPath.Values)
+            {
+                if (file is not null && !ReferenceEquals(file, _sourceFile))
+                {
+                    Collect(file.Statements, string.Empty);
+                }
+            }
+        }
+
+        for (var length = _namespacePath.Count; length >= 0; length--)
+        {
+            var pathKey = string.Join('\0', _namespacePath.Take(length));
+            if (_enumConstInitializersStorage.TryGetValue(pathKey, out var scope) &&
+                scope.TryGetValue(name, out var initializer))
+            {
+                return initializer;
+            }
+        }
+
+        return null;
+
+        void Collect(IReadOnlyList<StatementSyntax> statements, string pathKey)
+        {
+            foreach (var statement in statements)
+            {
+                switch (statement)
+                {
+                    case VariableStatementSyntax variable
+                        when variable.DeclarationList.DeclarationKind == SyntaxKind.ConstKeyword:
+                        foreach (var declaration in variable.DeclarationList.Declarations)
+                        {
+                            if (declaration.Type is null &&
+                                declaration.Initializer is { } initializer &&
+                                declaration.Name is IdentifierNameSyntax identifier)
+                            {
+                                if (!_enumConstInitializersStorage.TryGetValue(pathKey, out var scope))
+                                {
+                                    scope = new Dictionary<string, ExpressionSyntax>(StringComparer.Ordinal);
+                                    _enumConstInitializersStorage[pathKey] = scope;
+                                }
+
+                                scope.TryAdd(identifier.Value, initializer);
+                            }
+                        }
+
+                        break;
+                    case ModuleDeclarationSyntax moduleDeclaration
+                        when moduleDeclaration.Name is IdentifierNameSyntax moduleName:
+                        var nestedPath = pathKey.Length == 0
+                            ? moduleName.Value
+                            : pathKey + "\0" + moduleName.Value;
+                        if (moduleDeclaration.Body is ModuleBlockSyntax moduleBlock)
+                        {
+                            Collect(moduleBlock.Statements, nestedPath);
+                        }
+                        else if (moduleDeclaration.Body is StatementSyntax nestedStatement)
+                        {
+                            Collect([nestedStatement], nestedPath);
+                        }
+
+                        break;
+                    case BlockSyntax block:
+                        Collect(block.Statements, pathKey);
+                        break;
+                }
+            }
+        }
     }
 
     private void EmitModule(
@@ -2268,7 +2500,15 @@ public sealed partial class DeclarationEmitter
         if (declaration.Body is ModuleBlockSyntax block)
         {
             var ambient = inheritedAmbient || (declaration.Modifiers & SyntaxModifiers.Declare) != 0;
-            EmitModuleBlock(block, ambient, SourceMapRanges.GetEnd(declaration), declaration);
+            _namespacePath.Add(declaration.NameText);
+            try
+            {
+                EmitModuleBlock(block, ambient, SourceMapRanges.GetEnd(declaration), declaration);
+            }
+            finally
+            {
+                _namespacePath.RemoveAt(_namespacePath.Count - 1);
+            }
         }
         else if (declaration.Body is ModuleDeclarationSyntax nested)
         {
@@ -2276,12 +2516,22 @@ public sealed partial class DeclarationEmitter
             WriteIdentifier(nested.Name);
             if (nested.Body is ModuleBlockSyntax nestedBlock)
             {
-                EmitModuleBlock(
-                    nestedBlock,
-                    inheritedAmbient || (declaration.Modifiers & SyntaxModifiers.Declare) != 0,
-                    SourceMapRanges.GetEnd(nested),
-                    nested,
-                    declaration);
+                _namespacePath.Add(declaration.NameText);
+                _namespacePath.Add(nested.NameText);
+                try
+                {
+                    EmitModuleBlock(
+                        nestedBlock,
+                        inheritedAmbient || (declaration.Modifiers & SyntaxModifiers.Declare) != 0,
+                        SourceMapRanges.GetEnd(nested),
+                        nested,
+                        declaration);
+                }
+                finally
+                {
+                    _namespacePath.RemoveAt(_namespacePath.Count - 1);
+                    _namespacePath.RemoveAt(_namespacePath.Count - 1);
+                }
             }
             else
             {
@@ -2301,6 +2551,7 @@ public sealed partial class DeclarationEmitter
 
     private void EmitModuleBlock(ModuleBlockSyntax block, bool ambient, int enclosingEnd = -1, params SyntaxNode[] closingNodes)
     {
+        CollectFunctionOverloadImplementations(block.Statements);
         _writer.Write(' ');
         MapSourcePosition(SourceMapRanges.GetStart(block));
         _writer.Write('{');
@@ -2318,7 +2569,8 @@ public sealed partial class DeclarationEmitter
             {
                 foreach (var statement in block.Statements)
                 {
-                    if (IsDeclarationStatement(statement))
+                    if (IsDeclarationStatement(statement) ||
+                        statement is ExportDeclarationSyntax or ExportAssignmentSyntax)
                     {
                         EmitNestedStatement(statement, keepExport: false, ambientNamespace: true);
                     }
@@ -2620,21 +2872,39 @@ public sealed partial class DeclarationEmitter
             return;
         }
 
-        _writer.Write(attributes.Keyword == SyntaxKind.AssertKeyword ? " assert { " : " with { ");
-        for (var i = 0; i < attributes.Attributes.Count; i++)
+        // Provenance: pinned typescript-go internal/transformers/declarations/transform.go
+        // tryGetResolutionModeOverride. Declarations retain only a valid resolution-mode
+        // override; arbitrary type/json attributes are erased.
+        var retained = attributes.Attributes.FirstOrDefault(IsResolutionModeOverrideAttribute);
+        if (retained is null)
         {
-            if (i > 0)
-            {
-                _writer.Write(", ");
-            }
-
-            var attribute = attributes.Attributes[i];
-            WriteIdentifier(attribute.Name);
-            _writer.Write(": ");
-            _writer.WriteUtf8(attribute.Value.Source.Slice(attribute.Value.Span));
+            return;
         }
 
+        _writer.Write(attributes.Keyword == SyntaxKind.AssertKeyword ? " assert { " : " with { ");
+        WriteIdentifier(retained.Name);
+        _writer.Write(": ");
+        _writer.WriteUtf8(retained.Value.Source.Slice(retained.Value.Span));
+
         _writer.Write(" }");
+    }
+
+    private static bool IsResolutionModeOverrideAttribute(ImportAttributeSyntax attribute)
+    {
+        var rawName = attribute.Name.Source.Slice(attribute.Name.Span);
+        var name = rawName.Length >= 2 && rawName[0] is (byte)'\'' or (byte)'"'
+            ? TypeScriptCS.StringUtil.JsStringLiteralDecoder.DecodeQuoted(rawName).Value
+            : attribute.Name.Value;
+        if (!string.Equals(name, "resolution-mode", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        return attribute.Value is LiteralExpressionSyntax
+        {
+            Kind: SyntaxKind.StringLiteralExpression or SyntaxKind.NoSubstitutionTemplateLiteral,
+            CookedValue: "import" or "require",
+        };
     }
 
     private void EmitExport(ExportDeclarationSyntax export)
@@ -2738,6 +3008,15 @@ public sealed partial class DeclarationEmitter
                 ExitNode(specifier);
             }
 
+            if (HasTrailingCommaBeforeClosing(
+                    export.Source,
+                    export.NamedExports[^1].Span,
+                    export.Span,
+                    '}'))
+            {
+                _writer.Write(',');
+            }
+
             _writer.Write(" }");
             if (closeBracePosition >= 0)
             {
@@ -2795,6 +3074,24 @@ public sealed partial class DeclarationEmitter
     private void EmitExportAssignment(ExportAssignmentSyntax assignment)
     {
         if (!assignment.IsExportEquals &&
+            IsDefaultExportLiteralInitializer(assignment.Expression))
+        {
+            var defaultName = AllocateDefaultExportName();
+            var literalExpression = UnwrapDefaultExportLiteralExpression(assignment.Expression);
+            _writer.Write("declare const ");
+            _writer.Write(defaultName);
+            _writer.Write(" = ");
+            EnterNode(literalExpression);
+            _writer.WriteUtf8(literalExpression.Source.Slice(literalExpression.Span));
+            ExitNode(literalExpression);
+            _writer.WriteLine(";");
+            _writer.Write("export default ");
+            _writer.Write(defaultName);
+            _writer.WriteLine(";");
+            return;
+        }
+
+        if (!assignment.IsExportEquals &&
             ShouldExpandDefaultExport(assignment.Expression, out var inferredDefaultType))
         {
             CheckSerializedType(inferredDefaultType, assignment.Span);
@@ -2826,6 +3123,122 @@ public sealed partial class DeclarationEmitter
         ExitNode(assignment.Expression);
         _writer.Write(';');
         _writer.WriteLine();
+    }
+
+    private static bool IsDefaultExportLiteralInitializer(ExpressionSyntax expression)
+    {
+        expression = UnwrapDefaultExportLiteralExpression(expression);
+        while (expression is ParenthesizedExpressionSyntax parenthesized)
+        {
+            expression = parenthesized.Expression;
+        }
+
+        if (expression is LiteralExpressionSyntax literal)
+        {
+            return literal.Kind is SyntaxKind.NumericLiteralExpression or
+                SyntaxKind.BigIntLiteralExpression or
+                SyntaxKind.StringLiteralExpression or
+                SyntaxKind.NoSubstitutionTemplateLiteral or
+                SyntaxKind.TrueLiteralExpression or
+                SyntaxKind.FalseLiteralExpression;
+        }
+
+        return expression is PrefixUnaryExpressionSyntax
+        {
+            OperatorToken: SyntaxKind.MinusToken,
+            Operand: LiteralExpressionSyntax
+            {
+                Kind: SyntaxKind.NumericLiteralExpression or SyntaxKind.BigIntLiteralExpression,
+            },
+        };
+    }
+
+    private static ExpressionSyntax UnwrapDefaultExportLiteralExpression(ExpressionSyntax expression)
+    {
+        while (true)
+        {
+            if (expression is ParenthesizedExpressionSyntax parenthesized)
+            {
+                expression = parenthesized.Expression;
+                continue;
+            }
+
+            if (expression is PrefixUnaryExpressionSyntax
+                {
+                    OperatorToken: SyntaxKind.PlusToken,
+                    Operand: LiteralExpressionSyntax { Kind: SyntaxKind.NumericLiteralExpression } operand,
+                })
+            {
+                expression = operand;
+                continue;
+            }
+
+            return expression;
+        }
+    }
+
+    internal static bool HasTrailingCommaBeforeClosing(
+        SourceText source,
+        TextSpan lastElementSpan,
+        TextSpan parentSpan,
+        char closingToken)
+    {
+        if (lastElementSpan.End < parentSpan.Start || lastElementSpan.End > parentSpan.End)
+        {
+            return false;
+        }
+
+        for (var position = lastElementSpan.End; position < parentSpan.End;)
+        {
+            var value = source[position];
+            if (value is (byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n' or (byte)'\f' or (byte)'\v')
+            {
+                position++;
+                continue;
+            }
+
+            if (value == (byte)'/' && position + 1 < parentSpan.End)
+            {
+                var next = source[position + 1];
+                if (next == (byte)'/')
+                {
+                    position += 2;
+                    while (position < parentSpan.End && source[position] is not ((byte)'\r' or (byte)'\n'))
+                    {
+                        position++;
+                    }
+
+                    continue;
+                }
+
+                if (next == (byte)'*')
+                {
+                    position += 2;
+                    while (position + 1 < parentSpan.End &&
+                           !(source[position] == (byte)'*' && source[position + 1] == (byte)'/'))
+                    {
+                        position++;
+                    }
+
+                    position = Math.Min(position + 2, parentSpan.End);
+                    continue;
+                }
+            }
+
+            if (value == (byte)',')
+            {
+                return true;
+            }
+
+            if (value == (byte)closingToken)
+            {
+                return false;
+            }
+
+            position++;
+        }
+
+        return false;
     }
 
     private string AllocateDefaultExportName()

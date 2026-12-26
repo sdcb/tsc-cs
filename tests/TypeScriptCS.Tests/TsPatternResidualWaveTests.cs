@@ -144,7 +144,7 @@ public sealed class TsPatternResidualWaveTests
               [marker](): { match: <I>(value: I | unknown) => { matched: boolean } };
             }
             declare function contextual<T>(value: T): T;
-            declare function selectImpl(): PatternMatcher {
+            function selectImpl(): PatternMatcher {
               return contextual({
                 [marker]() {
                   return { match: (value) => ({ matched: value !== null }) };
@@ -223,7 +223,7 @@ public sealed class TsPatternResidualWaveTests
             type Chainable<p, omitted extends string = never> = p & { readonly omitted?: omitted };
             declare function chainable<p extends AnyMatcher>(pattern: p): Chainable<p>;
             declare function whenPredicate<p extends AnyMatcher>(pattern: p): p;
-            declare function shape(pattern: unknown) {
+            function shape(pattern: unknown) {
               return chainable(whenPredicate(pattern as GuardMatcher));
             }
             """));

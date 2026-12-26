@@ -16,6 +16,8 @@ public sealed class CodeWriter
 
     public int IndentLevel { get; set; }
 
+    public string NewLine { get; set; } = "\n";
+
     public int CurrentLine => _line;
 
     public int NextWriteColumn => _column + (_atStartOfLine ? IndentLevel * 4 : 0);
@@ -37,12 +39,16 @@ public sealed class CodeWriter
             return;
         }
 
-        if (_length > 0 && _buffer![_length - 1] == '\n')
+        var newLine = NewLine;
+        if (_length >= newLine.Length &&
+            _buffer.AsSpan(_length - newLine.Length, newLine.Length).SequenceEqual(newLine.AsSpan()))
         {
             EnsureCapacityCore(_length + text.Length);
-            text.AsSpan().CopyTo(_buffer.AsSpan(_length - 1));
+            var insertionIndex = _length - newLine.Length;
+            _buffer.AsSpan(insertionIndex, newLine.Length)
+                .CopyTo(_buffer.AsSpan(insertionIndex + text.Length, newLine.Length));
+            text.AsSpan().CopyTo(_buffer.AsSpan(insertionIndex));
             _length += text.Length;
-            _buffer[_length - 1] = '\n';
             return;
         }
 
@@ -165,8 +171,13 @@ public sealed class CodeWriter
             Write(text);
         }
 
-        EnsureCapacityCore(_length + 1);
-        _buffer![_length++] = '\n';
+        var newLine = NewLine;
+        EnsureCapacityCore(_length + newLine.Length);
+        foreach (var character in newLine)
+        {
+            _buffer![_length++] = character;
+        }
+
         _atStartOfLine = true;
         _line++;
         _column = 0;

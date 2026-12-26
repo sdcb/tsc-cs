@@ -505,7 +505,7 @@ internal sealed class ConformanceRunner
                 ? PathUtil.ToSlash(Path.GetRelativePath(_options.TypeScriptSubmoduleRoot, errorsBaselinePath))
                 : null,
             DiagnosticsBaselineSha256 = errorsBaselineExists ? PathUtil.FileSha256(errorsBaselinePath) : null,
-            Diagnostics = DiagnosticTextParser.SortCanonical(expectedDiagnostics),
+            Diagnostics = expectedDiagnostics.ToList(),
             EmitBaselinePath = emitBaseline?.Exists == true
                 ? PathUtil.ToSlash(Path.GetRelativePath(_options.TypeScriptSubmoduleRoot, emitBaselinePath))
                 : null,
@@ -1316,7 +1316,7 @@ internal sealed class ConformanceRunner
             StandardError = normalizedStderr,
             StandardOutputSha256 = PathUtil.Sha256Hex(normalizedStdout),
             StandardErrorSha256 = PathUtil.Sha256Hex(normalizedStderr),
-            Diagnostics = DiagnosticTextParser.SortCanonical(parsed.Diagnostics),
+            Diagnostics = parsed.Diagnostics.ToList(),
             UnparsedOutput = parsed.UnparsedOutput,
             Artifacts = artifacts,
         };
@@ -2189,13 +2189,57 @@ internal sealed class ConformanceRunner
             version = null;
         }
 
+        var payload = BuildToolPayload(fullPath);
         return new ToolInfo
         {
             Path = PathUtil.ToSlash(fullPath),
             SizeBytes = new FileInfo(fullPath).Length,
             Sha256 = PathUtil.FileSha256(fullPath),
             Version = version,
+            PayloadDigest = payload.Digest,
+            Payload = payload.Entries,
         };
+    }
+
+    private static (List<ToolPayloadEntry> Entries, string Digest) BuildToolPayload(string executablePath)
+    {
+        var directory = Path.GetDirectoryName(executablePath)!;
+        var fileName = Path.GetFileName(executablePath);
+        var isManagedTscs = fileName.Equals("tscs.exe", StringComparison.OrdinalIgnoreCase) ||
+                            fileName.Equals("tscs.dll", StringComparison.OrdinalIgnoreCase);
+        var candidates = isManagedTscs
+            ? new[]
+            {
+                "tscs.exe",
+                "tscs.dll",
+                "TypeScriptCS.Core.dll",
+                "tscs.deps.json",
+                "tscs.runtimeconfig.json",
+            }
+            : new[] { fileName };
+        var entries = candidates
+            .Select(name => (Name: name, FullPath: Path.Combine(directory, name)))
+            .Where(static candidate => File.Exists(candidate.FullPath))
+            .OrderBy(static candidate => candidate.Name, StringComparer.Ordinal)
+            .Select(static candidate => new ToolPayloadEntry
+            {
+                Name = candidate.Name,
+                SizeBytes = new FileInfo(candidate.FullPath).Length,
+                Sha256 = PathUtil.FileSha256(candidate.FullPath),
+            })
+            .ToList();
+        var builder = new StringBuilder();
+        foreach (var entry in entries)
+        {
+            builder.Append(entry.Name)
+                .Append('\0')
+                .Append(entry.SizeBytes.ToString(System.Globalization.CultureInfo.InvariantCulture))
+                .Append('\0')
+                .Append(entry.Sha256)
+                .Append('\n');
+        }
+
+        return (entries, PathUtil.Sha256Hex(builder.ToString()));
     }
 
     private sealed class RawProcessResult

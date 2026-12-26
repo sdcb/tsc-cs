@@ -1,4 +1,6 @@
 using System.Runtime.CompilerServices;
+using System.Text;
+using TypeScriptCS.Diagnostics;
 using TypeScriptCS.StringUtil;
 using TypeScriptCS.Text;
 
@@ -114,7 +116,120 @@ public sealed class IdentifierNameSyntax : NameSyntax
 
     public bool IsKeyword => HasFlag(DerivedFlag1);
     public override string Text => Value;
-    public override string Value => _decodedText ??= Source.ToString(Span);
+    public override string Value => _decodedText ??= DecodeIdentifierValue(Source.ToString(Span));
+
+    private static string DecodeIdentifierValue(string text)
+    {
+        if (text.IndexOf('\\') < 0)
+        {
+            return text;
+        }
+
+        var builder = new StringBuilder(text.Length);
+        var index = 0;
+        while (index < text.Length)
+        {
+            if (text[index] != '\\' ||
+                !TryReadUnicodeEscape(text, ref index, out var codePoint))
+            {
+                builder.Append(text[index++]);
+                continue;
+            }
+
+            if (codePoint is >= 0xD800 and <= 0xDBFF &&
+                index < text.Length &&
+                text[index] == '\\')
+            {
+                var nextIndex = index;
+                if (TryReadUnicodeEscape(text, ref nextIndex, out var lowCodePoint) &&
+                    lowCodePoint is >= 0xDC00 and <= 0xDFFF)
+                {
+                    codePoint = 0x10000 + ((codePoint - 0xD800) << 10) + (lowCodePoint - 0xDC00);
+                    index = nextIndex;
+                }
+            }
+
+            if (codePoint <= 0xFFFF)
+            {
+                builder.Append((char)codePoint);
+            }
+            else
+            {
+                builder.Append(char.ConvertFromUtf32(codePoint));
+            }
+        }
+
+        return builder.ToString();
+    }
+
+    private static bool TryReadUnicodeEscape(string text, ref int index, out int codePoint)
+    {
+        codePoint = 0;
+        if (index + 2 >= text.Length || text[index] != '\\' || text[index + 1] != 'u')
+        {
+            return false;
+        }
+
+        var cursor = index + 2;
+        if (text[cursor] == '{')
+        {
+            cursor++;
+            var digits = 0;
+            while (cursor < text.Length)
+            {
+                if (text[cursor] == '}')
+                {
+                    if (digits == 0 || codePoint > 0x10FFFF)
+                    {
+                        return false;
+                    }
+
+                    index = cursor + 1;
+                    return true;
+                }
+
+                var value = HexValue(text[cursor]);
+                if (value < 0 || digits >= 6)
+                {
+                    return false;
+                }
+
+                codePoint = codePoint * 16 + value;
+                digits++;
+                cursor++;
+            }
+
+            return false;
+        }
+
+        if (cursor + 4 > text.Length)
+        {
+            return false;
+        }
+
+        for (var offset = 0; offset < 4; offset++)
+        {
+            var value = HexValue(text[cursor + offset]);
+            if (value < 0)
+            {
+                return false;
+            }
+
+            codePoint = codePoint * 16 + value;
+        }
+
+        index = cursor + 4;
+        return true;
+    }
+
+    private static int HexValue(char value) =>
+        value switch
+        {
+            >= '0' and <= '9' => value - '0',
+            >= 'a' and <= 'f' => value - 'a' + 10,
+            >= 'A' and <= 'F' => value - 'A' + 10,
+            _ => -1,
+        };
 }
 
 public sealed class LiteralNameSyntax(SourceText source, TextSpan span, SyntaxKind kind)
@@ -213,12 +328,16 @@ public sealed class SourceFileSyntax(
     SourceText source,
     IReadOnlyList<StatementSyntax> statements,
     bool isExternalModule,
-    bool hasAnyExport)
+    bool hasAnyExport,
+    IReadOnlyList<CommentDirective>? commentDirectives = null,
+    bool isNoCheck = false)
     : SyntaxNode(SyntaxKind.SourceFile, source, new TextSpan(0, source.Length))
 {
     public IReadOnlyList<StatementSyntax> Statements { get; } = statements;
     public bool IsExternalModule { get; } = isExternalModule;
     public bool HasAnyExport { get; } = hasAnyExport;
+    public IReadOnlyList<CommentDirective> CommentDirectives { get; } = commentDirectives ?? [];
+    public bool IsNoCheck { get; } = isNoCheck;
 }
 
 public sealed class TypeParameterSyntax(
@@ -564,7 +683,8 @@ public sealed class ImportDeclarationSyntax(
     ImportAttributesSyntax? importAttributes = null,
     bool isDeferred = false,
     TextSpan? importClauseSpan = null,
-    bool hasNamedImportsClause = false)
+    bool hasNamedImportsClause = false,
+    bool hasParseError = false)
     : StatementSyntax(SyntaxKind.ImportDeclaration, source, span)
 {
     public bool IsTypeOnly { get; } = isTypeOnly;
@@ -576,6 +696,7 @@ public sealed class ImportDeclarationSyntax(
     public bool IsDeferred { get; } = isDeferred;
     public TextSpan? ImportClauseSpan { get; } = importClauseSpan;
     public bool HasNamedImportsClause { get; } = hasNamedImportsClause;
+    public bool HasParseError { get; } = hasParseError;
 }
 
 public sealed class ExportSpecifierSyntax(SourceText source, TextSpan span, NameSyntax localName, NameSyntax exportedName, bool isTypeOnly = false)
@@ -593,7 +714,9 @@ public sealed class ExportDeclarationSyntax(
     IReadOnlyList<ExportSpecifierSyntax> namedExports,
     string? moduleSpecifier,
     NameSyntax? namespaceExport = null,
-    ImportAttributesSyntax? importAttributes = null)
+    ImportAttributesSyntax? importAttributes = null,
+    bool hasParseError = false,
+    bool hasNamedExportsClause = false)
     : StatementSyntax(SyntaxKind.ExportDeclaration, source, span)
 {
     public bool IsTypeOnly { get; } = isTypeOnly;
@@ -601,6 +724,8 @@ public sealed class ExportDeclarationSyntax(
     public string? ModuleSpecifier { get; } = moduleSpecifier;
     public NameSyntax? NamespaceExport { get; } = namespaceExport;
     public ImportAttributesSyntax? ImportAttributes { get; } = importAttributes;
+    public bool HasParseError { get; } = hasParseError;
+    public bool HasNamedExportsClause { get; } = hasNamedExportsClause;
 }
 
 public sealed class ExportAssignmentSyntax(SourceText source, TextSpan span, ExpressionSyntax expression, bool isExportEquals = false)
@@ -980,13 +1105,15 @@ public sealed class PropertySignatureSyntax(
     SyntaxModifiers modifiers,
     NameSyntax name,
     bool isOptional,
-    TypeSyntax? type)
+    TypeSyntax? type,
+    ExpressionSyntax? initializer = null)
     : TypeElementSyntax(SyntaxKind.PropertySignature, source, span)
 {
     public SyntaxModifiers Modifiers { get; } = modifiers;
     public NameSyntax Name { get; } = name;
     public bool IsOptional { get; } = isOptional;
     public TypeSyntax? Type { get; } = type;
+    public ExpressionSyntax? Initializer { get; } = initializer;
 }
 
 public sealed class MethodSignatureSyntax(
@@ -1079,14 +1206,18 @@ public sealed class MappedTypeSyntax(
     TypeSyntax constraint,
     TypeSyntax? nameType,
     SyntaxKind? questionToken,
-    TypeSyntax? type)
+    TypeSyntax? type,
+    SyntaxKind? readonlyModifierToken = null,
+    SyntaxKind? questionModifierToken = null)
     : TypeSyntax(SyntaxKind.MappedType, source, span)
 {
     public SyntaxModifiers Modifiers { get; } = modifiers;
+    public SyntaxKind? ReadonlyModifierToken { get; } = readonlyModifierToken;
     public IdentifierNameSyntax TypeParameterName { get; } = typeParameterName;
     public TypeSyntax Constraint { get; } = constraint;
     public TypeSyntax? NameType { get; } = nameType;
     public SyntaxKind? QuestionToken { get; } = questionToken;
+    public SyntaxKind? QuestionModifierToken { get; } = questionModifierToken;
     public TypeSyntax? Type { get; } = type;
 }
 
@@ -1143,13 +1274,15 @@ public sealed class FunctionTypeSyntax(
     IReadOnlyList<TypeParameterSyntax> typeParameters,
     IReadOnlyList<ParameterSyntax> parameters,
     TypeSyntax? returnType,
-    bool isConstructor = false)
+    bool isConstructor = false,
+    bool isAbstract = false)
     : TypeSyntax(isConstructor ? SyntaxKind.ConstructorType : SyntaxKind.FunctionType, source, span)
 {
     public IReadOnlyList<TypeParameterSyntax> TypeParameters { get; } = typeParameters;
     public IReadOnlyList<ParameterSyntax> Parameters { get; } = parameters;
     public TypeSyntax? ReturnType { get; } = returnType;
     public bool IsConstructor { get; } = isConstructor;
+    public bool IsAbstract { get; } = isAbstract;
 }
 
 public sealed class RestTypeSyntax(SourceText source, TextSpan span, TypeSyntax type)
@@ -1246,8 +1379,11 @@ public sealed class TemplateLiteralTypeSyntax(
 
 // Expression syntax.
 
-public sealed class IdentifierExpressionSyntax(SourceText source, TextSpan span)
-    : ExpressionSyntax(SyntaxKind.Identifier, source, span)
+public sealed class IdentifierExpressionSyntax(
+    SourceText source,
+    TextSpan span,
+    SyntaxKind kind = SyntaxKind.Identifier)
+    : ExpressionSyntax(kind, source, span)
 {
     private string? _decodedText;
 

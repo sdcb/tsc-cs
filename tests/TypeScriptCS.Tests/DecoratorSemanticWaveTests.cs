@@ -68,8 +68,131 @@ public sealed class DecoratorSemanticWaveTests
         Assert.Empty(diagnostics);
     }
 
-    private static (int Line, int Column, int Code, string Message)[] CompileCheck(string source) =>
-        TestCompiler.CompileDiagnosticsWithPositions(source, target: "esnext", strict: null, sortByFile: false, module: "esnext");
+    [Fact]
+    public void ReportsStandardClassDecoratorContractDiagnostics()
+    {
+        var diagnostics = CompileCheck("""
+            function badTarget(target: string) {}
+            function badReturn(target: Function, context: any) { return 1; }
+            function dec() {}
+            @badTarget
+            class A {}
+            @badReturn
+            class B {}
+            @dec
+            class C {}
+            """);
+
+        Assert.Equal(
+            [(4, 2, 1238), (6, 2, 1270), (8, 1, 1329)],
+            diagnostics.Select(static diagnostic => (diagnostic.Line, diagnostic.Column, diagnostic.Code)).ToArray());
+        Assert.Equal(
+            "Unable to resolve signature of class decorator when called as an expression.\n" +
+            "  Argument of type 'typeof A' is not assignable to parameter of type 'string'.",
+            diagnostics[0].Message);
+        Assert.Equal(
+            "Decorator function return type 'number' is not assignable to type 'void | typeof B'.",
+            diagnostics[1].Message);
+        Assert.StartsWith("'dec' accepts too few arguments", diagnostics[2].Message);
+    }
+
+    [Fact]
+    public void ReportsStandardMemberDecoratorContractDiagnostics()
+    {
+        var diagnostics = CompileCheck("""
+            function wrongTarget(target: string, context: string) {}
+            function wrongReturn(target: Function, context: any) { return 1; }
+            function zero() {}
+            class C {
+              @wrongTarget method() {}
+              @wrongReturn method2() {}
+              @zero method3() {}
+              @wrongTarget field = 1;
+            }
+            """);
+
+        Assert.Equal(
+            [(5, 4, 1241), (6, 4, 1270), (7, 3, 1329), (8, 4, 1240)],
+            diagnostics.Select(static diagnostic => (diagnostic.Line, diagnostic.Column, diagnostic.Code)).ToArray());
+        Assert.Equal(
+            "Unable to resolve signature of method decorator when called as an expression.\n" +
+            "  Argument of type '() => void' is not assignable to parameter of type 'string'.",
+            diagnostics[0].Message);
+        Assert.Equal(
+            "Decorator function return type 'number' is not assignable to type 'void | (() => void)'.",
+            diagnostics[1].Message);
+        Assert.Equal(
+            "Unable to resolve signature of property decorator when called as an expression.\n" +
+            "  Argument of type 'undefined' is not assignable to parameter of type 'string'.",
+            diagnostics[3].Message);
+    }
+
+    [Fact]
+    public void ReportsLegacyMemberAndParameterDecoratorContractDiagnostics()
+    {
+        var diagnostics = CompileCheck("""
+            function wrongTarget(target: string, key: string, descriptor: any) {}
+            function wrongReturn(target: any, key: any, descriptor: any) { return 1; }
+            function propReturn(target: any, key: any) { return 1; }
+            function paramIndex(target: any, key: any, index: 0) {}
+            function paramReturn(target: any, key: any, index: number) { return 1; }
+            class C {
+              @wrongTarget method() {}
+              @wrongReturn method2() {}
+              @propReturn field = 1;
+              constructor(@paramIndex b: number, @paramReturn a: number) {}
+            }
+            """, experimentalDecorators: true);
+
+        Assert.Equal(
+            [(7, 4, 1241), (8, 4, 1270), (9, 4, 1271), (10, 39, 1271)],
+            diagnostics.Select(static diagnostic => (diagnostic.Line, diagnostic.Column, diagnostic.Code)).ToArray());
+        Assert.Equal(
+            "Unable to resolve signature of method decorator when called as an expression.\n" +
+            "  Argument of type 'C' is not assignable to parameter of type 'string'.",
+            diagnostics[0].Message);
+        Assert.Equal(
+            "Decorator function return type 'number' is not assignable to type 'void | TypedPropertyDescriptor<() => void>'.",
+            diagnostics[1].Message);
+        Assert.Equal(
+            "Decorator function return type is 'number' but is expected to be 'void' or 'any'.",
+            diagnostics[2].Message);
+        Assert.Equal(diagnostics[2].Message, diagnostics[3].Message);
+    }
+
+    [Fact]
+    public void ReportsDecoratorGrammarAndLegacyOverloadDiagnostics()
+    {
+        var grammar = CompileCheck("""
+            declare function dec(): any;
+            @dec()()
+            class C {}
+            """);
+        var grammarDiagnostic = Assert.Single(grammar);
+        Assert.Equal((2, 2, 1497), (grammarDiagnostic.Line, grammarDiagnostic.Column, grammarDiagnostic.Code));
+
+        var overload = CompileCheck("""
+            function dec(target: any, key: any, descriptor: any) {}
+            class C {
+              @dec
+              method(value: string): void;
+              method(value: any) {}
+            }
+            """, experimentalDecorators: true);
+        var overloadDiagnostic = Assert.Single(overload);
+        Assert.Equal((3, 3, 1249), (overloadDiagnostic.Line, overloadDiagnostic.Column, overloadDiagnostic.Code));
+    }
+
+    private static (int Line, int Column, int Code, string Message)[] CompileCheck(
+        string source,
+        bool experimentalDecorators = false) =>
+        TestCompiler.CompileDiagnosticsWithPositions(
+            source,
+            target: "esnext",
+            strict: null,
+            sortByFile: false,
+            module: "esnext",
+            experimentalDecorators: experimentalDecorators);
 
     private sealed class TemporaryProject(string directory) : IDisposable
     {

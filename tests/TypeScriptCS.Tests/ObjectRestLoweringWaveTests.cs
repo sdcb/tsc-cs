@@ -490,6 +490,33 @@ public sealed class ObjectRestLoweringWaveTests
     }
 
     [Fact]
+    public void ObjectLiteralSpreadLowersToNestedObjectAssignBelowEs2018()
+    {
+        var source = Lines(
+            "const base = { a: 1 };",
+            "const src = { a: 2, b: 3 };",
+            "const obj = { __proto__: base, ...src, [\"b\"]: 4 };",
+            "const arr = [{ ...base }, { ...src, c: 5 }];",
+            "const f = () => ({ ...base, x: 1 });");
+
+        var output = Emit(source, new JavaScriptEmitOptions("esnext", "es2017"));
+
+        Assert.Equal(
+            Lines(
+                "\"use strict\";",
+                "const base = { a: 1 };",
+                "const src = { a: 2, b: 3 };",
+                "const obj = Object.assign(Object.assign({ __proto__: base }, src), { [\"b\"]: 4 });",
+                "const arr = [Object.assign({}, base), Object.assign(Object.assign({}, src), { c: 5 })];",
+                "const f = () => (Object.assign(Object.assign({}, base), { x: 1 }));"),
+            output);
+
+        Assert.Equal(
+            "\"use strict\";\n" + source,
+            Emit(source, new JavaScriptEmitOptions("esnext", "es2022")));
+    }
+
+    [Fact]
     public void SourceMapAndCrlfInputStayValidAndStable()
     {
         var source = Lines(

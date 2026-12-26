@@ -29,8 +29,9 @@ $challengeRoot = Join-Path $repoRoot 'artifacts\vscode-challenge'
 $vscodeRoot = Join-Path $challengeRoot 'vscode'
 $toolchainRoot = Join-Path $challengeRoot 'toolchain'
 
+$defaultCandidate = Join-Path $repoRoot 'src\TypeScriptCS.Cli\bin\Release\net11.0\tscs.exe'
 if ([string]::IsNullOrWhiteSpace($Candidate)) {
-    $Candidate = Join-Path $repoRoot 'artifacts\publish\win-x64-aot\tscs.exe'
+    $Candidate = $defaultCandidate
 }
 
 $vscodeRepoUrl = 'https://github.com/microsoft/vscode.git'
@@ -86,6 +87,55 @@ function Get-FileSha256([string]$Path) {
 function Get-StringSha256([string]$Text) {
     $bytes = [Text.Encoding]::UTF8.GetBytes($Text)
     return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes))
+}
+
+function Get-ToolIdentity([string]$Path) {
+    $fullPath = [IO.Path]::GetFullPath($Path)
+    $directory = Split-Path -Parent $fullPath
+    $fileName = Split-Path -Leaf $fullPath
+    $isManagedTscs = $fileName -ieq 'tscs.exe' -or $fileName -ieq 'tscs.dll'
+    $candidateNames = if ($isManagedTscs) {
+        @('tscs.exe', 'tscs.dll', 'TypeScriptCS.Core.dll', 'tscs.deps.json', 'tscs.runtimeconfig.json')
+    }
+    else {
+        @($fileName)
+    }
+
+    $entries = @()
+    foreach ($name in ($candidateNames | Sort-Object -Unique)) {
+        $entryPath = Join-Path $directory $name
+        if (-not (Test-Path -LiteralPath $entryPath -PathType Leaf)) { continue }
+        $entryInfo = Get-Item -LiteralPath $entryPath
+        $entries += [ordered]@{
+            name = $name
+            sizeBytes = [long]$entryInfo.Length
+            sha256 = Get-FileSha256 $entryPath
+        }
+    }
+
+    $orderedNames = [string[]]@($entries | ForEach-Object { $_.name })
+    [Array]::Sort($orderedNames, [StringComparer]::Ordinal)
+    $orderedEntries = @()
+    $builder = New-Object System.Text.StringBuilder
+    foreach ($name in $orderedNames) {
+        $entry = $entries | Where-Object { $_.name -ceq $name } | Select-Object -First 1
+        $orderedEntries += $entry
+        [void]$builder.Append($entry.name)
+        [void]$builder.Append([char]0)
+        [void]$builder.Append(([long]$entry.sizeBytes).ToString([Globalization.CultureInfo]::InvariantCulture))
+        [void]$builder.Append([char]0)
+        [void]$builder.Append($entry.sha256)
+        [void]$builder.Append("`n")
+    }
+
+    $info = Get-Item -LiteralPath $fullPath
+    return [ordered]@{
+        path = $fullPath
+        bytes = [long]$info.Length
+        sha256 = Get-FileSha256 $fullPath
+        payloadDigest = Get-StringSha256 $builder.ToString()
+        payload = $orderedEntries
+    }
 }
 
 function Invoke-Git([string[]]$Arguments, [string]$WorkDirectory = $null) {
@@ -272,19 +322,19 @@ function Initialize-Setup {
         throw "Generated Electron declaration SHA-256 mismatch."
     }
 
-    if (-not (Test-Path -LiteralPath $Candidate)) {
-        Write-Host '==> Candidate missing; publishing Native AOT win-x64 candidate'
+    if ($Candidate -eq $defaultCandidate) {
+        Write-Host '==> Building fresh Release CLI candidate'
         $dotnetVersion = (& dotnet --version).Trim()
         if ($dotnetVersion -ne '11.0.101') {
             throw "dotnet SDK is $dotnetVersion; expected 11.0.101."
         }
-        $publishDir = Split-Path -Parent $Candidate
-        Invoke-SetupCommand 'dotnet publish tscs candidate' dotnet @(
-            'publish', 'src\TypeScriptCS.Cli\TypeScriptCS.Cli.csproj',
-            '-c', 'Release', '-r', 'win-x64',
-            '-p:PublishAot=true', '--self-contained', 'true',
-            '-o', $publishDir, '--nologo'
+        Invoke-SetupCommand 'dotnet build tscs candidate' dotnet @(
+            'build', 'src\TypeScriptCS.Cli\TypeScriptCS.Cli.csproj',
+            '-c', 'Release', '--nologo'
         ) $repoRoot
+    }
+    elseif (-not (Test-Path -LiteralPath $Candidate)) {
+        throw "Candidate is missing: $Candidate"
     }
     if (-not (Test-Path -LiteralPath $Oracle)) {
         throw "Pinned oracle is missing: $Oracle"
@@ -681,6 +731,12 @@ try {
     try { $hostNpm = ((& npm --version) | Out-String).Trim() } catch { }
     $dotnetVersion = ((& dotnet --version) | Out-String).Trim()
     $gitVersion = ((& git --version) | Out-String).Trim()
+    $candidateIdentity = Get-ToolIdentity $Candidate
+    if ((Split-Path -Leaf $Candidate) -ieq 'tscs.exe' -and
+        (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $Candidate) 'tscs.dll')) -and
+        -not ($candidateIdentity.payload | Where-Object { $_.name -ieq 'TypeScriptCS.Core.dll' })) {
+        throw 'Framework-dependent candidate payload is missing TypeScriptCS.Core.dll.'
+    }
 
     $manifest = [ordered]@{
         schemaVersion = 1
@@ -712,7 +768,7 @@ try {
                 git = $gitVersion
             }
             candidateTargetFramework = 'net11.0'
-            candidatePublish = 'Release win-x64 Native AOT'
+            candidatePublish = 'Release net11.0 CoreCLR framework-dependent'
         }
         binaries = [ordered]@{
             oracle = [ordered]@{
@@ -721,9 +777,12 @@ try {
                 sha256 = Get-FileSha256 $Oracle
             }
             candidate = [ordered]@{
-                path = [IO.Path]::GetFullPath($Candidate)
+                path = $candidateIdentity.path
                 version = $expectedCandidateVersion
-                sha256 = Get-FileSha256 $Candidate
+                bytes = $candidateIdentity.bytes
+                sha256 = $candidateIdentity.sha256
+                payloadDigest = $candidateIdentity.payloadDigest
+                payload = $candidateIdentity.payload
             }
         }
         run = [ordered]@{
@@ -759,6 +818,8 @@ try {
     $report.Add("- Tag / commit: $vscodeTag / $vscodeCommit")
     $report.Add("- Tree: $vscodeTree")
     $report.Add("- Lockfile SHA-256: $lockfileSha256")
+    $report.Add("- Candidate executable SHA-256: $($candidateIdentity.sha256)")
+    $report.Add("- Candidate payload digest: $($candidateIdentity.payloadDigest)")
     $report.Add("- Toolchain: Node v$nodeVersion, npm $expectedNpmVersion, pnpm $pnpmVersion")
     $report.Add("- Suite: $Suite; skipLibCheck=$(-not $NoSkipLibCheck); arguments: ``$($compilerArguments -join ' ')``")
     $report.Add('')

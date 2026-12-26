@@ -225,7 +225,7 @@ public sealed class MemberResolutionWaveTests
 
         var diagnostic = Assert.Single(CompileCheck(source, strict: true));
         Assert.Equal(2322, diagnostic.Code);
-        Assert.Equal("Type 'boolean' is not assignable to type 'Inner'.", diagnostic.Message);
+        Assert.Equal("Type 'true' is not assignable to type 'Inner | undefined'.", diagnostic.Message);
     }
 
     [Fact]

@@ -77,6 +77,8 @@ internal sealed class SourceModule(
 
     public bool IsDeclarationFile { get; } = isGeneratedLibrary || IsDeclarationPath(filePath);
 
+    public bool IsTypeDirectiveFile { get; init; }
+
     /// <summary>
     /// True when top-level declarations live in an ambient context (declaration files,
     /// ambient external modules, and ambient namespaces). Mirrors the binder's ambient

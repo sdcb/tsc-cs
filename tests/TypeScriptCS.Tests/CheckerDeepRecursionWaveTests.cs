@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 using TypeScriptCS.Compilation;
 using TypeScriptCS.Project;
@@ -66,7 +67,33 @@ public sealed class CheckerDeepRecursionWaveTests
         Assert.Empty(CompileCheck(source));
     }
 
-    private static (int Code, string Message)[] CompileCheck(string source)
+    [Fact]
+    public void ChecksAndEmitsDeepNestedIfBlocksWithoutLosingLaterGrammarDiagnostics()
+    {
+        const int depth = 1200;
+        var source = new StringBuilder("let value = 0;\n");
+        for (var index = 0; index < depth; index++)
+        {
+            source.Append("if (true) {\n");
+        }
+
+        source.Append("value = 1;\n");
+        source.Append('}', depth);
+        source.Append("\ninterface any {}\n");
+
+        var result = Compile(source.ToString(), emit: true);
+
+        var diagnostic = Assert.Single(result.Diagnostics);
+        Assert.Equal(2427, diagnostic.Code);
+        Assert.NotEmpty(result.EmittedFiles);
+    }
+
+    private static (int Code, string Message)[] CompileCheck(string source) =>
+        Compile(source, emit: false).Diagnostics
+            .Select(static diagnostic => (diagnostic.Code, diagnostic.Message))
+            .ToArray();
+
+    private static CompilationResult Compile(string source, bool emit)
     {
         var config = JsonSerializer.Serialize(new Dictionary<string, object?>
         {
@@ -74,7 +101,7 @@ public sealed class CheckerDeepRecursionWaveTests
             {
                 ["target"] = "es2018",
                 ["strict"] = true,
-                ["noEmit"] = true,
+                ["noEmit"] = !emit,
                 ["skipDefaultLibCheck"] = true,
             },
             ["files"] = new[] { "index.ts" },
@@ -85,10 +112,7 @@ public sealed class CheckerDeepRecursionWaveTests
         {
             File.WriteAllText(Path.Combine(directory, "tsconfig.json"), config);
             File.WriteAllText(Path.Combine(directory, "index.ts"), source);
-            var result = Compiler.CompileProject(ProjectLoader.Load(directory), emit: false);
-            return result.Diagnostics
-                .Select(static diagnostic => (diagnostic.Code, diagnostic.Message))
-                .ToArray();
+            return Compiler.CompileProject(ProjectLoader.Load(directory), emit);
         }
         finally
         {

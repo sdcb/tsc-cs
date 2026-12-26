@@ -147,6 +147,8 @@ public sealed class Scanner
     private int _position;
     private bool _tokenContainsInvalidEscape;
     private bool _tokenUnterminated;
+    private List<CommentDirective>? _commentDirectives;
+    private HashSet<int>? _commentDirectiveStarts;
 
     public Scanner(SourceText source, DiagnosticBag diagnostics, int start = 0, bool isJsx = false)
     {
@@ -167,6 +169,8 @@ public sealed class Scanner
     public int Position => _position;
 
     public Token Token { get; private set; }
+
+    public IReadOnlyList<CommentDirective> CommentDirectives => _commentDirectives ?? [];
 
     internal void SetErrorReporter(Action<int, TextSpan, string>? reportError) => _reportError = reportError;
 
@@ -631,7 +635,9 @@ public sealed class Scanner
     public SyntaxKind ScanJsxIdentifier()
     {
         var token = Token;
-        if (token.Kind != SyntaxKind.Identifier && !token.Kind.IsKeyword())
+        if (token.Kind != SyntaxKind.Identifier &&
+            token.Kind != SyntaxKind.PrivateIdentifier &&
+            !token.Kind.IsKeyword())
         {
             return token.Kind;
         }
@@ -658,7 +664,9 @@ public sealed class Scanner
         }
 
         _position = position;
-        var kind = sawDash ? SyntaxKind.Identifier : token.Kind;
+        var kind = sawDash || token.Kind == SyntaxKind.PrivateIdentifier
+            ? SyntaxKind.Identifier
+            : token.Kind;
         Token = new Token(kind, token.FullStart, token.Start, position, token.PrecedingLineBreak)
         {
             ContainsInvalidEscape = token.ContainsInvalidEscape,
@@ -696,8 +704,14 @@ public sealed class Scanner
             return stringKind;
         }
 
+        // Provenance: pinned typescript-go internal/scanner/scanner.go ScanJsxAttributeValue
+        // delegates non-string values to Scan(), which resets FullStart after the initial
+        // whitespace and treats comments as ordinary trivia before the initializer token.
+        fullStart = tokenStart;
+        var precedingLineBreak = SkipTrivia();
+        tokenStart = _position;
         var kind = AtEnd ? SyntaxKind.EndOfFileToken : ScanToken();
-        Token = new Token(kind, fullStart, tokenStart, _position, false)
+        Token = new Token(kind, fullStart, tokenStart, _position, precedingLineBreak)
         {
             ContainsInvalidEscape = _tokenContainsInvalidEscape,
             Unterminated = _tokenUnterminated,
@@ -735,7 +749,8 @@ public sealed class Scanner
 
         var b = Current;
         var asciiClass = AsciiCharacterTable[b];
-        if ((asciiClass & AsciiIdentifierStart) != 0 || b >= 0x80 && IsUnicodeIdentifierStartAt(_position))
+        if ((asciiClass & AsciiIdentifierStart) != 0 ||
+            IsIdentifierStartAt(_position))
         {
             return ScanIdentifierOrKeyword();
         }
@@ -754,9 +769,9 @@ public sealed class Scanner
                 return ScanTemplateLiteral(reportErrors: false);
             case (byte)'#':
                 _position++;
-                if (!AtEnd && (IsAsciiIdentifierStart(Current) || Current >= 0x80 && IsUnicodeIdentifierStartAt(_position)))
+                if (!AtEnd && IsIdentifierStartAt(_position))
                 {
-                    ScanIdentifierCharacters();
+                    _ = ScanIdentifierCharacters();
                     return SyntaxKind.PrivateIdentifier;
                 }
 
@@ -1025,6 +1040,22 @@ public sealed class Scanner
                 _position++;
                 return SyntaxKind.CaretToken;
             default:
+                // Provenance: pinned typescript-go internal/scanner/scanner.go
+                // Scan main loop (utf8.RuneError check before scanInvalidCharacter).
+                // A UTF-8 decoding failure or a literal U+FFFD is the non-text file
+                // marker: report TS1490 once at the file start, consume the rest of the
+                // source, and let the parser apply its ordinary unexpected-token recovery.
+                if (b >= 0x80)
+                {
+                    var status = Rune.DecodeFromUtf8(_bytes.AsSpan(_position), out var rune, out _);
+                    if (status != OperationStatus.Done || rune.Value == 0xFFFD)
+                    {
+                        ReportError(1490, new TextSpan(0, 0), DiagnosticMessages.Format(1490));
+                        _position = _bytes.Length;
+                        return SyntaxKind.NonTextFileMarkerTrivia;
+                    }
+                }
+
                 ReportInvalidCharacterAtCurrent();
                 return SyntaxKind.Unknown;
         }
@@ -1033,8 +1064,13 @@ public sealed class Scanner
     private SyntaxKind ScanIdentifierOrKeyword()
     {
         var start = _position;
-        ScanIdentifierCharacters();
+        var hasEscape = ScanIdentifierCharacters();
         var length = _position - start;
+        if (hasEscape)
+        {
+            return SyntaxKind.Identifier;
+        }
+
         if ((uint)(length - 2) > 9)
         {
             return SyntaxKind.Identifier;
@@ -1068,30 +1104,69 @@ public sealed class Scanner
         return SyntaxKind.Identifier;
     }
 
-    private void ScanIdentifierCharacters()
+    private bool ScanIdentifierCharacters()
     {
         var bytes = _bytes;
         var length = bytes.Length;
         var position = _position;
-        // Every caller has already established _position as an identifier start.
-        if (position < length && bytes[position] < 0x80)
+        var hasEscape = false;
+        if (position >= length)
         {
-            position++;
-            var table = AsciiCharacterTable;
-            while (position < length && (table[bytes[position]] & AsciiIdentifierPart) != 0)
-            {
-                position++;
-            }
+            return false;
         }
 
-        if (position >= length || bytes[position] < 0x80)
+        if (bytes[position] == (byte)'\\')
         {
-            _position = position;
-            return;
+            if (!TryReadUnicodeEscapeAt(position, out var escapedStart, out var escapedLength) ||
+                !IsUnicodeIdentifierStart(escapedStart))
+            {
+                return false;
+            }
+
+            hasEscape = true;
+            position += escapedLength;
+        }
+        else if (bytes[position] < 0x80)
+        {
+            position++;
+        }
+        else
+        {
+            var status = Rune.DecodeFromUtf8(bytes.AsSpan(position), out var firstRune, out var consumed);
+            if (status != OperationStatus.Done || !IsUnicodeIdentifierStart(firstRune))
+            {
+                return false;
+            }
+
+            position += consumed;
         }
 
         while (position < length)
         {
+            if (bytes[position] == (byte)'\\')
+            {
+                if (!TryReadUnicodeEscapeAt(position, out var escapedPart, out var escapedLength) ||
+                    !IsUnicodeIdentifierPart(escapedPart))
+                {
+                    break;
+                }
+
+                hasEscape = true;
+                position += escapedLength;
+                continue;
+            }
+
+            if (bytes[position] < 0x80)
+            {
+                if ((AsciiCharacterTable[bytes[position]] & AsciiIdentifierPart) == 0)
+                {
+                    break;
+                }
+
+                position++;
+                continue;
+            }
+
             var status = Rune.DecodeFromUtf8(bytes.AsSpan(position), out var rune, out var consumed);
             if (status != OperationStatus.Done || !IsUnicodeIdentifierPart(rune))
             {
@@ -1102,6 +1177,7 @@ public sealed class Scanner
         }
 
         _position = position;
+        return hasEscape;
     }
 
     private SyntaxKind ScanNumber()
@@ -1128,6 +1204,8 @@ public sealed class Scanner
             }
         }
 
+        var fixedPartEnd = start;
+        var fixedPartAlreadyScanned = false;
         if (Current == '0' && !AtEnd)
         {
             var radix = Peek(1) switch
@@ -1161,27 +1239,71 @@ public sealed class Scanner
             {
                 ReportError(6188, new TextSpan(start + 1, 1), DiagnosticMessages.Format(6188));
                 _position = start;
+                ScanNumberFragment();
+                fixedPartEnd = _position;
+                fixedPartAlreadyScanned = true;
+            }
+            else
+            {
+                var digitsStart = start + 1;
+                var position = digitsStart;
+                var isOctal = true;
+                while (position < length && IsAsciiDigit(bytes[position]))
+                {
+                    if (bytes[position] > '7')
+                    {
+                        isOctal = false;
+                    }
+
+                    position++;
+                }
+
+                if (position > digitsStart)
+                {
+                    _position = position;
+                    if (!isOctal)
+                    {
+                        ReportError(
+                            1489,
+                            TextSpan.FromBounds(start, position),
+                            DiagnosticMessages.Format(1489));
+                        return SyntaxKind.NumericLiteral;
+                    }
+
+                    // Provenance: internal/scanner/scanner.go scanNumber reports TS1121 for
+                    // legacy octal literals and consumes the full literal before returning.
+                    var withMinus = Token.Kind == SyntaxKind.MinusToken && start > 0;
+                    var errorStart = withMinus ? start - 1 : start;
+                    var literal = NormalizeOctalDigits(bytes.AsSpan(digitsStart, position - digitsStart));
+                    ReportError(
+                        1121,
+                        TextSpan.FromBounds(errorStart, position),
+                        DiagnosticMessages.Format(1121, (withMinus ? "-" : string.Empty) + "0o" + literal));
+                    return SyntaxKind.NumericLiteral;
+                }
+
+                _position = start + 1;
+                fixedPartEnd = _position;
+                fixedPartAlreadyScanned = true;
             }
         }
 
-        var isInteger = true;
-        if (Current == '.')
+        if (!fixedPartAlreadyScanned)
         {
-            isInteger = false;
-            _position++;
+            ScanNumberFragment();
+            fixedPartEnd = _position;
         }
 
-        ScanNumberFragment();
-        if (isInteger && !AtEnd && Current == '.')
+        if (Current == '.')
         {
-            isInteger = false;
             _position++;
             ScanNumberFragment();
         }
 
+        var hasScientificNotation = false;
         if (!AtEnd && Current is (byte)'e' or (byte)'E')
         {
-            isInteger = false;
+            hasScientificNotation = true;
             _position++;
             if (!AtEnd && Current is (byte)'+' or (byte)'-')
             {
@@ -1196,19 +1318,70 @@ public sealed class Scanner
             }
         }
 
-        SyntaxKind result;
-        if (isInteger && !AtEnd && Current == 'n')
+        var result = SyntaxKind.NumericLiteral;
+        if (fixedPartEnd == _position && !AtEnd && Current == 'n')
         {
             _position++;
             result = SyntaxKind.BigIntLiteral;
         }
-        else
+
+        if (AtEnd || !IsIdentifierStartAt(_position))
         {
-            result = SyntaxKind.NumericLiteral;
+            return result;
         }
 
-        ScanTrailingIdentifierAfterNumber();
+        // Provenance: internal/scanner/scanner.go scanNumber classifies a lone trailing `n`
+        // as TS1352/TS1353 before falling back to the general TS1351 identifier diagnostic.
+        var identifierStart = _position;
+        _ = ScanIdentifierCharacters();
+        var identifierEnd = _position;
+        if (result != SyntaxKind.BigIntLiteral &&
+            identifierEnd - identifierStart == 1 &&
+            bytes[identifierStart] == (byte)'n')
+        {
+            if (hasScientificNotation)
+            {
+                ReportError(
+                    1352,
+                    TextSpan.FromBounds(start, identifierEnd),
+                    DiagnosticMessages.Format(1352));
+                return result;
+            }
+
+            if (fixedPartEnd < identifierStart)
+            {
+                ReportError(
+                    1353,
+                    TextSpan.FromBounds(start, identifierEnd),
+                    DiagnosticMessages.Format(1353));
+                return result;
+            }
+        }
+
+        ReportError(
+            1351,
+            TextSpan.FromBounds(identifierStart, identifierEnd),
+            DiagnosticMessages.Format(1351));
+        _position = identifierStart;
         return result;
+    }
+
+    private static string NormalizeOctalDigits(ReadOnlySpan<byte> digits)
+    {
+        var value = 0L;
+        foreach (var digitByte in digits)
+        {
+            var digit = digitByte - (byte)'0';
+            if (value > (long.MaxValue - digit) / 8)
+            {
+                value = long.MaxValue;
+                break;
+            }
+
+            value = value * 8 + digit;
+        }
+
+        return Convert.ToString(value, 8);
     }
 
     private int ScanHexDigits()
@@ -1356,25 +1529,6 @@ public sealed class Scanner
         }
 
         _position = position;
-    }
-
-    private void ScanTrailingIdentifierAfterNumber()
-    {
-        if (AtEnd)
-        {
-            return;
-        }
-
-        var current = Current;
-        if (!IsAsciiIdentifierStart(current) && !(current >= 0x80 && IsUnicodeIdentifierStartAt(_position)))
-        {
-            return;
-        }
-
-        var identifierStart = _position;
-        ScanIdentifierCharacters();
-        ReportError(1351, TextSpan.FromBounds(identifierStart, _position), DiagnosticMessages.Format(1351));
-        _position = identifierStart;
     }
 
     private SyntaxKind ScanString()
@@ -1708,12 +1862,15 @@ public sealed class Scanner
                 var next = bytes[position + 1];
                 if (next == '/')
                 {
+                    var commentStart = position;
                     position = SkipSingleLineComment(bytes, position + 2, length);
+                    ProcessCommentDirective(bytes, commentStart, position, multiline: false);
                     continue;
                 }
 
                 if (next == '*')
                 {
+                    var commentStart = position;
                     position += 2;
                     var segmentStart = position;
                     var terminated = false;
@@ -1739,6 +1896,9 @@ public sealed class Scanner
                         _position = position;
                         ReportError(1010, new TextSpan(position, 0), DiagnosticMessages.Format(1010, "*/"));
                     }
+
+                    var lastLineStart = FindLastLineStart(bytes, commentStart, position);
+                    ProcessCommentDirective(bytes, lastLineStart, position, multiline: true);
                     continue;
                 }
 
@@ -1764,7 +1924,7 @@ public sealed class Scanner
             }
 
             var status = Rune.DecodeFromUtf8(bytes.AsSpan(position), out var rune, out var consumed);
-            if (status == OperationStatus.Done && Rune.GetUnicodeCategory(rune) == UnicodeCategory.SpaceSeparator)
+            if (status == OperationStatus.Done && IsWhiteSpaceSingleLineRune(rune))
             {
                 position += consumed;
                 continue;
@@ -1799,6 +1959,104 @@ public sealed class Scanner
         }
 
         return position;
+    }
+
+    private void ProcessCommentDirective(byte[] bytes, int start, int end, bool multiline)
+    {
+        // Provenance: pinned typescript-go internal/scanner/scanner.go
+        // processCommentDirective. Only a directive that begins the comment (after
+        // delimiters and spaces/tabs) is recognized; substring mentions are inert.
+        var position = start;
+        if (multiline)
+        {
+            while (position < end && bytes[position] is (byte)' ' or (byte)'\t')
+            {
+                position++;
+            }
+
+            while (position < end && bytes[position] is (byte)'/' or (byte)'*')
+            {
+                position++;
+            }
+        }
+        else
+        {
+            position += 2;
+            while (position < end && bytes[position] == '/')
+            {
+                position++;
+            }
+        }
+
+        while (position < end && bytes[position] is (byte)' ' or (byte)'\t')
+        {
+            position++;
+        }
+
+        if (position >= end || bytes[position] != (byte)'@')
+        {
+            return;
+        }
+
+        position++;
+        CommentDirectiveKind kind;
+        if (HasAsciiPrefix(bytes, position, end, "ts-expect-error"u8))
+        {
+            kind = CommentDirectiveKind.ExpectError;
+        }
+        else if (HasAsciiPrefix(bytes, position, end, "ts-ignore"u8))
+        {
+            kind = CommentDirectiveKind.Ignore;
+        }
+        else
+        {
+            return;
+        }
+
+        _commentDirectives ??= [];
+        _commentDirectiveStarts ??= [];
+        if (_commentDirectiveStarts.Add(start))
+        {
+            _commentDirectives.Add(new CommentDirective(new TextSpan(start, end - start), kind));
+        }
+    }
+
+    private static bool HasAsciiPrefix(byte[] bytes, int position, int end, ReadOnlySpan<byte> prefix) =>
+        position + prefix.Length <= end &&
+        bytes.AsSpan(position, prefix.Length).SequenceEqual(prefix);
+
+    private static int FindLastLineStart(byte[] bytes, int start, int end)
+    {
+        var lastLineStart = start;
+        var position = start;
+        while (position < end)
+        {
+            var current = bytes[position];
+            if (current == '\r')
+            {
+                position += position + 1 < end && bytes[position + 1] == '\n' ? 2 : 1;
+                lastLineStart = position;
+            }
+            else if (current == '\n')
+            {
+                position++;
+                lastLineStart = position;
+            }
+            else if (current == 0xE2 &&
+                     position + 2 < end &&
+                     bytes[position + 1] == 0x80 &&
+                     bytes[position + 2] is 0xA8 or 0xA9)
+            {
+                position += 3;
+                lastLineStart = position;
+            }
+            else
+            {
+                position++;
+            }
+        }
+
+        return lastLineStart;
     }
 
     private static bool ContainsLineBreak(byte[] bytes, int start, int end)
@@ -1863,7 +2121,7 @@ public sealed class Scanner
         }
 
         size = 1;
-        return new Rune(_bytes[position]);
+        return Rune.ReplacementChar;
     }
 
     private static bool IsIdentifierPartRune(Rune rune) => rune.IsAscii
@@ -1872,7 +2130,14 @@ public sealed class Scanner
 
     private static bool IsLineBreakRune(Rune rune) => rune.Value is '\r' or '\n' or 0x2028 or 0x2029;
 
-    private static bool IsWhiteSpaceLike(Rune rune) => Rune.IsWhiteSpace(rune) || IsLineBreakRune(rune);
+    private static bool IsWhiteSpaceSingleLineRune(Rune rune) => rune.Value is
+        ' ' or '\t' or '\v' or '\f' or
+        0x0085 or 0x00A0 or 0x1680 or
+        >= 0x2000 and <= 0x200B or
+        0x202F or 0x205F or 0x3000 or 0xFEFF;
+
+    private static bool IsWhiteSpaceLike(Rune rune) =>
+        IsWhiteSpaceSingleLineRune(rune) || IsLineBreakRune(rune);
 
     private bool IsLineBreakAt(int position)
     {
@@ -2054,6 +2319,119 @@ public sealed class Scanner
 
         var status = Rune.DecodeFromUtf8(_bytes.AsSpan(position), out var rune, out _);
         return status == OperationStatus.Done && IsUnicodeIdentifierStart(rune);
+    }
+
+    private bool IsIdentifierStartAt(int position)
+    {
+        if (position >= _bytes.Length)
+        {
+            return false;
+        }
+
+        var value = _bytes[position];
+        if (IsAsciiIdentifierStart(value))
+        {
+            return true;
+        }
+
+        if (value == (byte)'\\')
+        {
+            return TryReadUnicodeEscapeAt(position, out var escaped, out _) &&
+                IsUnicodeIdentifierStart(escaped);
+        }
+
+        return value >= 0x80 && IsUnicodeIdentifierStartAt(position);
+    }
+
+    private bool TryReadUnicodeEscapeAt(int position, out Rune rune, out int escapedLength)
+    {
+        rune = default;
+        escapedLength = 0;
+        if (!TryReadUnicodeEscapeRawAt(position, out var codePoint, out escapedLength))
+        {
+            return false;
+        }
+
+        if (codePoint is >= 0xD800 and <= 0xDBFF)
+        {
+            var lowPosition = position + escapedLength;
+            if (!TryReadUnicodeEscapeRawAt(lowPosition, out var lowCodePoint, out var lowLength) ||
+                lowCodePoint is < 0xDC00 or > 0xDFFF)
+            {
+                return false;
+            }
+
+            codePoint = 0x10000 + ((codePoint - 0xD800) << 10) + (lowCodePoint - 0xDC00);
+            escapedLength += lowLength;
+        }
+        else if (codePoint is >= 0xDC00 and <= 0xDFFF)
+        {
+            return false;
+        }
+
+        rune = new Rune((int)codePoint);
+        return true;
+    }
+
+    private bool TryReadUnicodeEscapeRawAt(int position, out uint codePoint, out int escapedLength)
+    {
+        codePoint = 0;
+        escapedLength = 0;
+        var bytes = _bytes;
+        if (position + 2 >= bytes.Length ||
+            bytes[position] != (byte)'\\' ||
+            bytes[position + 1] != (byte)'u')
+        {
+            return false;
+        }
+
+        var cursor = position + 2;
+        if (cursor < bytes.Length && bytes[cursor] == (byte)'{')
+        {
+            cursor++;
+            var digitCount = 0;
+            while (cursor < bytes.Length && IsAsciiHexDigit(bytes[cursor]))
+            {
+                if (digitCount >= 6)
+                {
+                    return false;
+                }
+
+                codePoint = codePoint * 16 + (uint)HexValue(bytes[cursor]);
+                digitCount++;
+                cursor++;
+            }
+
+            if (digitCount == 0 ||
+                cursor >= bytes.Length ||
+                bytes[cursor] != (byte)'}' ||
+                codePoint > 0x10FFFF)
+            {
+                return false;
+            }
+
+            escapedLength = cursor + 1 - position;
+            return true;
+        }
+
+        if (cursor + 4 > bytes.Length)
+        {
+            return false;
+        }
+
+        for (var index = 0; index < 4; index++)
+        {
+            var digit = bytes[cursor + index];
+            if (!IsAsciiHexDigit(digit))
+            {
+                return false;
+            }
+
+            codePoint = codePoint * 16 + (uint)HexValue(digit);
+        }
+
+        escapedLength = 6;
+        return true;
     }
 
     private static bool IsUnicodeIdentifierStart(Rune rune) => Rune.GetUnicodeCategory(rune) is

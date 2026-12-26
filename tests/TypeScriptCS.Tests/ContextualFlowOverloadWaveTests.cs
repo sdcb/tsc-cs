@@ -235,7 +235,7 @@ public sealed class ContextualFlowOverloadWaveTests
             interface Option<A> { readonly _tag: "Some"; readonly value: A }
             declare const some: <A>(a: A) => Option<A>;
 
-            declare function lift<F>(F: Pointed<F>): <A>(a: A) => HKT<F, Option<A>> {
+            function lift<F>(F: Pointed<F>): <A>(a: A) => HKT<F, Option<A>> {
               return flow(some, F.of);
             }
             """;

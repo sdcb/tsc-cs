@@ -1,5 +1,6 @@
 using TypeScriptCS.Syntax;
 using TypeScriptCS.Text;
+using TypeScriptCS.StringUtil;
 using System.Globalization;
 using System.Runtime.CompilerServices;
 
@@ -177,16 +178,22 @@ public abstract class TypeSymbol(string name, TextSpan span) : TsSymbol(name, sp
                 EnumType enumType => "enum:" + enumType.Name + "@" + RuntimeHelpers.GetHashCode(enumType),
                 ArrayType array => (array.IsReadonly ? "roarray<" : "array<") +
                     InstantiationKeyPart(array.ElementType, active, depth + 1) + ">",
-                TupleType tuple => "tuple:" + (tuple.IsReadonly ? "r" : string.Empty) + "[" +
+                TupleType tuple => "tuple:" + (tuple.AliasDisplayName ?? string.Empty) + ":" +
+                    (tuple.IsReadonly ? "r" : string.Empty) + "[" +
                     string.Join(",", tuple.ElementTypes.Select(element => InstantiationKeyPart(element, active, depth + 1))) + "]" +
                     (tuple.OptionalElements is null
                         ? string.Empty
                         : "?" + string.Concat(tuple.OptionalElements.Select(optional => optional ? "1" : "0"))) +
+                    (tuple.RestElements is null
+                        ? string.Empty
+                        : "!" + string.Concat(tuple.RestElements.Select(rest => rest ? "1" : "0"))) +
                     (tuple.DeclaredElementTypes is null
                         ? string.Empty
                         : "=" + string.Join(",", tuple.DeclaredElementTypes.Select(element => InstantiationKeyPart(element, active, depth + 1)))),
-                UnionType union => "union:[" + string.Join(",", union.Types.Select(member => InstantiationKeyPart(member, active, depth + 1))) + "]",
-                IntersectionType intersection => "inter:[" + string.Join(",", intersection.Types.Select(member => InstantiationKeyPart(member, active, depth + 1))) + "]",
+                UnionType union => "union:" + (union.AliasDisplayName ?? string.Empty) + ":[" +
+                    string.Join(",", union.Types.Select(member => InstantiationKeyPart(member, active, depth + 1))) + "]",
+                IntersectionType intersection => "inter:" + (intersection.AliasDisplayName ?? string.Empty) + ":[" +
+                    string.Join(",", intersection.Types.Select(member => InstantiationKeyPart(member, active, depth + 1))) + "]",
                 ObjectType obj when obj.GenericSymbol is { } symbol && obj.GenericArguments is { Count: > 0 } genericArguments =>
                     "iface:" + symbol.Name + "@" + RuntimeHelpers.GetHashCode(symbol) + "<" +
                     string.Join(",", genericArguments.Select(argument => InstantiationKeyPart(argument, active, depth + 1))) + ">",
@@ -558,13 +565,22 @@ public sealed class InterfaceSymbol : TypeSymbol
             }
 
             var existingProperty = properties[existingIndex];
-            if (additional.OwnPropertyNames?.Contains(property.Name) == true &&
-                primary.OwnPropertyNames?.Contains(property.Name) != true)
+            var existingIsOwn = primary.OwnPropertyNames?.Contains(property.Name) == true;
+            var incomingIsOwn = additional.OwnPropertyNames?.Contains(property.Name) == true;
+            if (incomingIsOwn && !existingIsOwn)
             {
                 // An own member from a later merged interface declaration overrides a member
                 // inherited from an earlier declaration's base interface (for example
                 // NodeListOf<TNode>.[Symbol.iterator] overriding NodeList.[Symbol.iterator]).
                 properties[existingIndex] = property;
+                continue;
+            }
+
+            if (existingIsOwn && !incomingIsOwn)
+            {
+                // Provenance: pinned typescript-go internal/checker/checker.go
+                // addInheritedMembers only imports a base member when the merged declared
+                // member table has no entry for that name, regardless of declaration order.
                 continue;
             }
 
@@ -1275,7 +1291,7 @@ public sealed class EnumSymbol : TypeSymbol
             for (var memberIndex = 0; memberIndex < declarationMembers.Count; memberIndex++)
             {
                 var member = declarationMembers[memberIndex];
-                var name = member.Name.Value;
+                var name = GetEnumMemberName(member.Name);
                 if (member.Initializer is null)
                 {
                     if (nextValue is { } next)
@@ -1292,7 +1308,7 @@ public sealed class EnumSymbol : TypeSymbol
                     continue;
                 }
 
-                if (member.Initializer is LiteralExpressionSyntax { Kind: SyntaxKind.StringLiteralExpression })
+                if (member.Initializer is LiteralExpressionSyntax { Kind: SyntaxKind.StringLiteralExpression or SyntaxKind.NoSubstitutionTemplateLiteral })
                 {
                     hasStringValues = true;
                     nextValue = null;
@@ -1330,6 +1346,20 @@ public sealed class EnumSymbol : TypeSymbol
         return new EnumType(declarations[0].Name.Value, knownValues, hasUnknownValues, isNumeric: !hasStringValues);
     }
 
+    private static string GetEnumMemberName(NameSyntax name)
+    {
+        if (name is LiteralNameSyntax { Kind: SyntaxKind.StringLiteral } literal)
+        {
+            var decoded = JsStringLiteralDecoder.DecodeQuoted(JsStringCodec.FromUtf16String(literal.Value));
+            if (decoded.IsValid)
+            {
+                return decoded.Value;
+            }
+        }
+
+        return name.Value;
+    }
+
     private static bool TryEvaluateNumeric(ExpressionSyntax expression, IReadOnlyDictionary<string, double> members, out double value)
     {
         switch (expression)
@@ -1337,7 +1367,7 @@ public sealed class EnumSymbol : TypeSymbol
             case ParenthesizedExpressionSyntax parenthesized:
                 return TryEvaluateNumeric(parenthesized.Expression, members, out value);
             case LiteralExpressionSyntax literal when literal.Kind == SyntaxKind.NumericLiteralExpression && literal.Text is { } text:
-                return double.TryParse(text.Replace("_", string.Empty, StringComparison.Ordinal), NumberStyles.Float, CultureInfo.InvariantCulture, out value);
+                return TryParseEnumNumericLiteral(text, out value);
             case IdentifierExpressionSyntax identifier when members.TryGetValue(identifier.Value, out value):
                 return true;
             case PrefixUnaryExpressionSyntax prefix when TryEvaluateNumeric(prefix.Operand, members, out var operand):
@@ -1403,6 +1433,43 @@ public sealed class EnumSymbol : TypeSymbol
         value = 0;
         return false;
     }
+
+    private static bool TryParseEnumNumericLiteral(string text, out double value)
+    {
+        var normalized = text.Replace("_", string.Empty, StringComparison.Ordinal);
+        if (normalized.Length > 2 && normalized[0] == '0' && normalized[1] is 'x' or 'X' or 'b' or 'B' or 'o' or 'O')
+        {
+            var radix = normalized[1] switch
+            {
+                'x' or 'X' => 16,
+                'b' or 'B' => 2,
+                _ => 8,
+            };
+            System.Numerics.BigInteger parsed = System.Numerics.BigInteger.Zero;
+            for (var i = 2; i < normalized.Length; i++)
+            {
+                var digit = normalized[i] switch
+                {
+                    >= '0' and <= '9' => normalized[i] - '0',
+                    >= 'a' and <= 'f' => normalized[i] - 'a' + 10,
+                    >= 'A' and <= 'F' => normalized[i] - 'A' + 10,
+                    _ => -1,
+                };
+                if (digit < 0 || digit >= radix)
+                {
+                    value = 0;
+                    return false;
+                }
+
+                parsed = parsed * radix + digit;
+            }
+
+            value = (double)parsed;
+            return true;
+        }
+
+        return double.TryParse(normalized, NumberStyles.Float, CultureInfo.InvariantCulture, out value);
+    }
 }
 
 internal sealed class LocalEnumMemberTypeSymbol(string name, TextSpan span, TsType type) : TypeSymbol(name, span)
@@ -1459,6 +1526,13 @@ public class ValueSymbol(string name, TextSpan span) : TsSymbol(name, span)
     public bool IsFunction { get; set; }
 
     public VariableDeclarationSyntax? VariableDeclaration { get; init; }
+
+    /// <summary>
+    /// True for a simple parameter or catch binding with an explicit type annotation.
+    /// Mirrors the explicit-annotation lookup used by assertion call-target flow in
+    /// pinned typescript-go (getExplicitTypeOfSymbol).
+    /// </summary>
+    public bool HasExplicitTypeAnnotation { get; init; }
 
     public FunctionDeclarationSyntax? FunctionDeclaration { get; set; }
 

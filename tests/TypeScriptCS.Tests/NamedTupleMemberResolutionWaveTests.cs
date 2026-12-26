@@ -22,7 +22,7 @@ public sealed class NamedTupleMemberResolutionWaveTests
 
             type OptionalNamed = [name: string, count?: number];
             const optional: OptionalNamed = ["ok"];
-            const name: string = optional[0];
+            const tupleName: string = optional[0];
             const count: number | undefined = optional[1];
             """;
 

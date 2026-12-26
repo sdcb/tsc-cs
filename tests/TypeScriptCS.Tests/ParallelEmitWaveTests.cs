@@ -20,6 +20,7 @@ public sealed class ParallelEmitWaveTests
                 {
                     ["target"] = "es2022",
                     ["module"] = "commonjs",
+                    ["rootDir"] = "src",
                     ["outDir"] = "out",
                     ["sourceMap"] = true,
                     ["declaration"] = true,

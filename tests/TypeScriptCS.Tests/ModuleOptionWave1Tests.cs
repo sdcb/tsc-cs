@@ -204,6 +204,7 @@ public sealed class ModuleOptionWave1Tests
               "compilerOptions": {
                 "target": "es2017",
                 "module": "esnext",
+                "rootDir": "src",
                 "outDir": "out",
                 "skipLibCheck": true,
                 "useDefineForClassFields": true,
@@ -243,6 +244,7 @@ public sealed class ModuleOptionWave1Tests
               "compilerOptions": {
                 "target": "es2017",
                 "module": "esnext",
+                "rootDir": "src",
                 "outDir": "out",
                 "skipLibCheck": true,
                 "useDefineForClassFields": false
@@ -548,7 +550,8 @@ public sealed class ModuleOptionWave1Tests
             ("main.ts", "import type { PureType } from \"./types\";\nexport const item: PureType = { value: 1 };\n"));
 
         var typeOnlyResult = Compiler.CompileProject(ProjectLoader.Load(typeOnlyProject.Directory), emit: false);
-        Assert.Empty(typeOnlyResult.Diagnostics);
+        var typeOnlyVerbatimDiagnostic = Assert.Single(typeOnlyResult.Diagnostics);
+        Assert.Equal(1287, typeOnlyVerbatimDiagnostic.Code);
     }
 
     [Fact]
@@ -689,7 +692,7 @@ public sealed class ModuleOptionWave1Tests
         var loaded = ProjectLoader.Load(project.Directory);
 
         Assert.Equal(
-            ["src/a.mts", "src/b.cts"],
+            ["src/a.mts", "src/b.cts", "src/b.d.cts"],
             loaded.SourceFiles.Select(path => Path.GetRelativePath(project.Directory, path).Replace('\\', '/')).ToArray());
     }
 
@@ -791,7 +794,7 @@ public sealed class ModuleOptionWave1Tests
             }
             """,
             ("index.tsx",
-                "declare namespace JSX { interface IntrinsicElements { [name: string]: any; } }\n" +
+                "declare global { namespace JSX { interface IntrinsicElements { [name: string]: any; } } }\n" +
                 "declare const Preact: any;\n" +
                 "export const el = <div />;\n"));
 

@@ -6,7 +6,7 @@ param(
     [string]$Upstream = (Join-Path $PSScriptRoot '..\.reference\typescript-go'),
     [string]$LockFile = (Join-Path $PSScriptRoot '..\upstream.lock.json'),
     [string]$Oracle = (Join-Path $PSScriptRoot '..\artifacts\tools\tsgo.exe'),
-    [string]$Candidate = (Join-Path $PSScriptRoot '..\artifacts\publish\win-x64-aot\tscs.exe'),
+    [string]$Candidate = (Join-Path $PSScriptRoot '..\src\TypeScriptCS.Cli\bin\Release\net11.0\tscs.exe'),
     [string]$OutputDirectory = (Join-Path $PSScriptRoot '..\artifacts\conformance\latest'),
     [string]$Baseline = (Join-Path $PSScriptRoot '..\benchmarks\conformance\wave1-baseline.json'),
     [string]$GateBaseline = (Join-Path $PSScriptRoot '..\benchmarks\conformance\wave6-baseline.json'),
@@ -122,16 +122,20 @@ try {
                 throw "Oracle executable not found: $Oracle. Run ./eng/bootstrap-oracle.ps1 first."
             }
 
-            $defaultCandidate = [IO.Path]::GetFullPath((Join-Path $repoRoot 'artifacts\publish\win-x64-aot\tscs.exe'))
-            if (-not (Test-Path -LiteralPath $Candidate -PathType Leaf)) {
-                if ($NoBuild -or $Candidate -ne $defaultCandidate) {
-                    throw "Candidate executable not found: $Candidate"
+            $defaultCandidate = [IO.Path]::GetFullPath((Join-Path $repoRoot 'src\TypeScriptCS.Cli\bin\Release\net11.0\tscs.exe'))
+            if ($Candidate -eq $defaultCandidate) {
+                if ($NoBuild) {
+                    if (-not (Test-Path -LiteralPath $Candidate -PathType Leaf)) {
+                        throw "Candidate executable not found: $Candidate. Build the Release CLI or omit -NoBuild."
+                    }
                 }
-
-                dotnet publish (Join-Path $repoRoot 'src\TypeScriptCS.Cli\TypeScriptCS.Cli.csproj') `
-                    -c Release -r win-x64 -p:PublishAot=true --self-contained true `
-                    -o (Join-Path $repoRoot 'artifacts\publish\win-x64-aot') --nologo
-                if ($LASTEXITCODE -ne 0) { throw 'Native AOT candidate publish failed.' }
+                else {
+                    dotnet build (Join-Path $repoRoot 'src\TypeScriptCS.Cli\TypeScriptCS.Cli.csproj') -c Release --nologo
+                    if ($LASTEXITCODE -ne 0) { throw 'Release CLI candidate build failed.' }
+                }
+            }
+            elseif (-not (Test-Path -LiteralPath $Candidate -PathType Leaf)) {
+                throw "Candidate executable not found: $Candidate"
             }
 
             $arguments.Add('--oracle')

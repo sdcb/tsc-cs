@@ -140,7 +140,7 @@ public sealed class ProjectLoaderConfigWaveTests
     }
 
     [Fact]
-    public void CircularExtendsFailsWithConfigError()
+    public void CircularExtendsReportsConfigDiagnostics()
     {
         using var project = TemporaryProject.Create(
             [
@@ -148,8 +148,14 @@ public sealed class ProjectLoaderConfigWaveTests
                 ("b.json", """{ "extends": "./a.json" }"""),
             ]);
 
-        var exception = Assert.Throws<IOException>(() => ProjectLoader.Load(Path.Combine(project.Directory, "a.json")));
-        Assert.Contains("Circularity detected", exception.Message);
+        var loaded = ProjectLoader.Load(Path.Combine(project.Directory, "a.json"));
+
+        Assert.Equal(
+            [18000, 18003],
+            loaded.ConfigDiagnostics.Select(static diagnostic => diagnostic.Code).ToArray());
+        Assert.Equal(
+            "Circularity detected while resolving configuration: {0}",
+            loaded.ConfigDiagnostics[0].Message);
     }
 
     [Fact]
@@ -203,6 +209,108 @@ public sealed class ProjectLoaderConfigWaveTests
         Assert.Equal("es2021", loaded.Options.Target);
         Assert.False(loaded.Options.EffectiveStrict);
         Assert.Equal("esnext", loaded.Options.Module);
+    }
+
+    [Fact]
+    public void GlobMatchingHonorsHiddenFilesRunesAndExcludeTraversal()
+    {
+        using var hidden = TemporaryProject.Create(
+            ("tsconfig.json", """{"compilerOptions":{"noEmit":true},"include":["**/*.ts"]}"""),
+            (".hidden.ts", "const hidden = 1;\n"),
+            ("visible.ts", "const visible = 1;\n"));
+        Assert.Equal(
+            [Path.Combine(hidden.Directory, "visible.ts")],
+            ProjectLoader.Load(hidden.Directory).SourceFiles);
+
+        using var hiddenOnly = TemporaryProject.Create(
+            ("tsconfig.json", """{"compilerOptions":{"noEmit":true},"include":["**/*.ts"]}"""),
+            (".hidden.ts", "const hidden = 1;\n"));
+        var hiddenOnlyProject = ProjectLoader.Load(hiddenOnly.Directory);
+        Assert.Empty(hiddenOnlyProject.SourceFiles);
+        Assert.Contains(hiddenOnlyProject.ConfigDiagnostics, static diagnostic => diagnostic.Code == 18003);
+
+        if (OperatingSystem.IsWindows())
+        {
+            using var caseInclude = TemporaryProject.Create(
+                ("tsconfig.json", """{"compilerOptions":{"noEmit":true},"include":["**/*.TS"]}"""),
+                ("a.ts", "const a = 1;\n"));
+            Assert.Equal(
+                [Path.Combine(caseInclude.Directory, "a.ts")],
+                ProjectLoader.Load(caseInclude.Directory).SourceFiles);
+
+            using var caseDirectory = TemporaryProject.Create(
+                ("tsconfig.json", """{"compilerOptions":{"noEmit":true},"include":["SRC/**/*.ts"]}"""),
+                ("src/a.ts", "const a = 1;\n"));
+            Assert.Equal(
+                [Path.Combine(caseDirectory.Directory, "src", "a.ts")],
+                ProjectLoader.Load(caseDirectory.Directory).SourceFiles);
+
+            using var caseExclude = TemporaryProject.Create(
+                ("tsconfig.json", """{"compilerOptions":{"noEmit":true},"include":["**/*.ts"],"exclude":["A.TS"]}"""),
+                ("a.ts", "const a = 1;\n"));
+            var caseExcludeProject = ProjectLoader.Load(caseExclude.Directory);
+            Assert.Empty(caseExcludeProject.SourceFiles);
+            Assert.Contains(caseExcludeProject.ConfigDiagnostics, static diagnostic => diagnostic.Code == 18003);
+        }
+
+        using var astral = TemporaryProject.Create(
+            ("tsconfig.json", """{"compilerOptions":{"noEmit":true},"include":["?.ts"]}"""),
+            ("😀.ts", "const emoji = 1;\n"));
+        Assert.Equal(
+            [Path.Combine(astral.Directory, "😀.ts")],
+            ProjectLoader.Load(astral.Directory).SourceFiles);
+
+        using var hiddenDirectory = TemporaryProject.Create(
+            ("tsconfig.json", """{"compilerOptions":{"noEmit":true},"include":[".cache/**/*.ts"],"exclude":["**/skip.ts"]}"""),
+            (".cache/keep.ts", "const keep = 1;\n"),
+            (".cache/skip.ts", "const skip = 1;\n"));
+        Assert.Equal(
+            [Path.Combine(hiddenDirectory.Directory, ".cache", "keep.ts")],
+            ProjectLoader.Load(hiddenDirectory.Directory).SourceFiles);
+    }
+
+    [Fact]
+    public void CommandLineOverridesAffectDiscoveryBeforeFileSelection()
+    {
+        using var output = TemporaryProject.Create(
+            ("tsconfig.json", """{"compilerOptions":{"noEmit":true},"include":["**/*.ts"]}"""),
+            ("src/main.ts", "export const main = 1;\n"),
+            ("dist/stale.ts", "export const stale = 1;\n"));
+        var outputProject = ProjectLoader.Load(
+            output.Directory,
+            options => options.OutDir = Path.Combine(output.Directory, "dist"));
+        Assert.Equal(
+            [Path.Combine(output.Directory, "src", "main.ts")],
+            outputProject.SourceFiles);
+
+        using var mixed = TemporaryProject.Create(
+            ("tsconfig.json", """{"compilerOptions":{"noEmit":true},"include":["**/*"]}"""),
+            ("src/a.ts", "export const a = 1;\n"),
+            ("src/b.js", "export const b = 2;\n"),
+            ("data.json", "{\"value\":1}"));
+        var mixedProject = ProjectLoader.Load(
+            mixed.Directory,
+            options =>
+            {
+                options.AllowJs = true;
+                options.ResolveJsonModule = true;
+            });
+        Assert.Equal(
+            [
+                Path.Combine(mixed.Directory, "src", "a.ts"),
+                Path.Combine(mixed.Directory, "src", "b.js"),
+            ],
+            mixedProject.SourceFiles);
+
+        using var explicitJson = TemporaryProject.Create(
+            ("tsconfig.json", """{"compilerOptions":{"noEmit":true},"include":["data/*.json"]}"""),
+            ("data/value.json", "{\"value\":1}"));
+        var jsonProject = ProjectLoader.Load(
+            explicitJson.Directory,
+            options => options.ResolveJsonModule = true);
+        Assert.Equal(
+            [Path.Combine(explicitJson.Directory, "data", "value.json")],
+            jsonProject.SourceFiles);
     }
 
     private sealed class TemporaryProject : IDisposable

@@ -294,7 +294,7 @@ public sealed class ParserAdvancedAndRecoveryTests
 
         Assert.NotEmpty(diagnostics.Diagnostics);
         Assert.Contains(diagnostics.Diagnostics, static diagnostic => diagnostic.Code == 1005);
-        Assert.Contains(diagnostics.Diagnostics, static diagnostic => diagnostic.Code == 1003);
+        Assert.Contains(diagnostics.Diagnostics, static diagnostic => diagnostic.Code == 1110);
 
         var import = Assert.IsType<ImportDeclarationSyntax>(file.Statements[0]);
         Assert.Equal(2, import.NamedImports.Count);

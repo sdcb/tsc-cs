@@ -831,8 +831,10 @@ public sealed partial class JavaScriptEmitter
     private static bool HasRuntimeNamespaceStatement(StatementSyntax statement) => statement switch
     {
         InterfaceDeclarationSyntax or TypeAliasDeclarationSyntax => false,
-        VariableStatementSyntax variable => (variable.Modifiers & SyntaxModifiers.Declare) == 0 &&
-            variable.DeclarationList.Declarations.Any(static item => item.Initializer is not null),
+        // Provenance: pinned typescript-go internal/ast/utilities.go
+        // GetModuleInstanceState treats any non-ambient variable statement as instantiated,
+        // including uninitialized let/var declarations.
+        VariableStatementSyntax variable => (variable.Modifiers & SyntaxModifiers.Declare) == 0,
         FunctionDeclarationSyntax function => (function.Modifiers & SyntaxModifiers.Declare) == 0 && function.Body is not null,
         ClassDeclarationSyntax classDeclaration => (classDeclaration.Modifiers & SyntaxModifiers.Declare) == 0,
         EnumDeclarationSyntax enumDeclaration => (enumDeclaration.Modifiers & SyntaxModifiers.Declare) == 0 && enumDeclaration.Members.Count > 0,
@@ -866,11 +868,6 @@ public sealed partial class JavaScriptEmitter
         var exportToCommonJs = !nestedScope && parentNamespace is null &&
                                _cjsPlan?.IsActive == true &&
                                (declaration.Modifiers & SyntaxModifiers.Export) != 0;
-        if (!suppressExport && !exportToCommonJs)
-        {
-            EmitExportPrefix(declaration.Modifiers, declaration);
-        }
-
         var closeBracePosition = SourceMapRanges.FindLastByte(
             declaration.Source,
             declaration.Span.Start,
@@ -883,6 +880,11 @@ public sealed partial class JavaScriptEmitter
         var previouslyDeclared = declared;
         if (!declared)
         {
+            if (!suppressExport && !exportToCommonJs)
+            {
+                EmitExportPrefix(declaration.Modifiers, declaration);
+            }
+
             if (nestedScope)
             {
                 EnterNode(declaration);
@@ -1063,10 +1065,91 @@ public sealed partial class JavaScriptEmitter
                 EmitNamespaceExportAssignment(blockInfo, classDeclaration.Name, classDeclaration.Span.End);
                 break;
             case EnumDeclarationSyntax enumDeclaration when exported:
-                WriteEnumDeclaration(enumDeclaration, suppressExport: true, namespaceContainer: blockInfo.ContainerName);
+                WriteEnumDeclaration(
+                    enumDeclaration,
+                    suppressExport: true,
+                    namespaceContainer: blockInfo.ContainerName,
+                    suppressVariable: nestedDeclarations.Contains(enumDeclaration.Name.Value));
                 break;
             default:
                 EmitStatement(statement);
+                break;
+        }
+
+        RecordNestedNamespaceRuntimeDeclaration(statement, exported, nestedDeclarations);
+    }
+
+    private void RecordTopLevelRuntimeDeclaration(StatementSyntax statement)
+    {
+        if (!_hasNamespaceOrEnumSyntax || _blockScopedStatementDepth != 0)
+        {
+            return;
+        }
+
+        switch (statement)
+        {
+            case VariableStatementSyntax variable when (variable.Modifiers & SyntaxModifiers.Declare) == 0:
+                foreach (var declaration in variable.DeclarationList.Declarations)
+                {
+                    if (declaration.Name is IdentifierNameSyntax identifier)
+                    {
+                        _emittedNamespaceDeclarations.Add(identifier.Value);
+                    }
+                }
+
+                break;
+            case FunctionDeclarationSyntax { Body: not null } function when
+                (function.Modifiers & SyntaxModifiers.Declare) == 0 &&
+                function.Name.Value.Length > 0:
+                _emittedNamespaceDeclarations.Add(function.Name.Value);
+                break;
+            case ClassDeclarationSyntax classDeclaration when
+                (classDeclaration.Modifiers & SyntaxModifiers.Declare) == 0 &&
+                classDeclaration.Name is not null:
+                _emittedNamespaceDeclarations.Add(classDeclaration.Name.Value);
+                break;
+            case EnumDeclarationSyntax enumDeclaration when
+                (enumDeclaration.Modifiers & SyntaxModifiers.Declare) == 0 &&
+                ((enumDeclaration.Modifiers & SyntaxModifiers.Const) == 0 || _options.PreserveConstEnums):
+                _emittedNamespaceDeclarations.Add(enumDeclaration.Name.Value);
+                break;
+        }
+    }
+
+    private void RecordNestedNamespaceRuntimeDeclaration(
+        StatementSyntax statement,
+        bool exported,
+        HashSet<string> nestedDeclarations)
+    {
+        switch (statement)
+        {
+            case VariableStatementSyntax variable when !exported && (variable.Modifiers & SyntaxModifiers.Declare) == 0:
+                foreach (var declaration in variable.DeclarationList.Declarations)
+                {
+                    if (declaration.Name is IdentifierNameSyntax identifier)
+                    {
+                        nestedDeclarations.Add(identifier.Value);
+                    }
+                }
+
+                break;
+            case FunctionDeclarationSyntax { Body: not null } function when
+                (function.Modifiers & SyntaxModifiers.Declare) == 0 &&
+                function.Name.Value.Length > 0:
+                nestedDeclarations.Add(function.Name.Value);
+                break;
+            case ClassDeclarationSyntax classDeclaration when
+                (classDeclaration.Modifiers & SyntaxModifiers.Declare) == 0 &&
+                classDeclaration.Name is not null:
+                nestedDeclarations.Add(classDeclaration.Name.Value);
+                break;
+            case EnumDeclarationSyntax enumDeclaration when
+                (enumDeclaration.Modifiers & SyntaxModifiers.Declare) == 0 &&
+                ((enumDeclaration.Modifiers & SyntaxModifiers.Const) == 0 || _options.PreserveConstEnums):
+                nestedDeclarations.Add(enumDeclaration.Name.Value);
+                break;
+            case ModuleDeclarationSyntax module when module.Name is IdentifierNameSyntax identifier:
+                nestedDeclarations.Add(identifier.Value);
                 break;
         }
     }

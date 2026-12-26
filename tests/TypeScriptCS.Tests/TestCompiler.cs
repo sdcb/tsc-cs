@@ -20,9 +20,20 @@ internal static class TestCompiler
         bool sortByFile = true,
         string? module = null,
         bool experimentalDecorators = false,
-        bool exactOptionalPropertyTypes = false)
+        bool exactOptionalPropertyTypes = false,
+        bool? allowUnusedLabels = null,
+        bool? allowUnreachableCode = null)
     {
-        var result = CompileSingleFile(source, target, strict, noErrorTruncation, module, experimentalDecorators, exactOptionalPropertyTypes);
+        var result = CompileSingleFile(
+            source,
+            target,
+            strict,
+            noErrorTruncation,
+            module,
+            experimentalDecorators,
+            exactOptionalPropertyTypes,
+            allowUnusedLabels,
+            allowUnreachableCode);
         var diagnostics = sortByFile
             ? result.Diagnostics
                 .OrderBy(static diagnostic => diagnostic.FilePath, StringComparer.Ordinal)
@@ -42,9 +53,20 @@ internal static class TestCompiler
         bool sortByFile = true,
         string? module = null,
         bool experimentalDecorators = false,
-        bool exactOptionalPropertyTypes = false)
+        bool exactOptionalPropertyTypes = false,
+        bool? allowUnusedLabels = null,
+        bool? allowUnreachableCode = null)
     {
-        var result = CompileSingleFile(source, target, strict, noErrorTruncation, module, experimentalDecorators, exactOptionalPropertyTypes);
+        var result = CompileSingleFile(
+            source,
+            target,
+            strict,
+            noErrorTruncation,
+            module,
+            experimentalDecorators,
+            exactOptionalPropertyTypes,
+            allowUnusedLabels,
+            allowUnreachableCode);
         var diagnostics = sortByFile
             ? result.Diagnostics
                 .OrderBy(static diagnostic => diagnostic.FilePath, StringComparer.Ordinal)
@@ -89,7 +111,9 @@ internal static class TestCompiler
         bool noErrorTruncation,
         string? module,
         bool experimentalDecorators = false,
-        bool exactOptionalPropertyTypes = false)
+        bool exactOptionalPropertyTypes = false,
+        bool? allowUnusedLabels = null,
+        bool? allowUnreachableCode = null)
     {
         var compilerOptions = new Dictionary<string, object?>
         {
@@ -120,6 +144,16 @@ internal static class TestCompiler
         if (exactOptionalPropertyTypes)
         {
             compilerOptions["exactOptionalPropertyTypes"] = true;
+        }
+
+        if (allowUnusedLabels.HasValue)
+        {
+            compilerOptions["allowUnusedLabels"] = allowUnusedLabels.Value;
+        }
+
+        if (allowUnreachableCode.HasValue)
+        {
+            compilerOptions["allowUnreachableCode"] = allowUnreachableCode.Value;
         }
 
         var config = JsonSerializer.Serialize(new Dictionary<string, object?>

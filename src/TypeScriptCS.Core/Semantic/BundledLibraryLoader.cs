@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using System.Text;
 using System.Text.RegularExpressions;
 using TypeScriptCS.Bundled;
@@ -16,6 +17,12 @@ namespace TypeScriptCS.Semantic;
 internal sealed class BundledLibraryLoader(CompilerOptions options, IReadOnlyList<string>? additionalLibs = null)
 {
     private readonly IReadOnlyList<string> _additionalLibs = additionalLibs ?? [];
+
+    private static readonly FrozenDictionary<string, string> ReferenceLibraryMap = BuildReferenceLibraryMap();
+    private static readonly FrozenSet<string> ReferenceLibraryFileNames =
+        ReferenceLibraryMap.Values.Distinct(StringComparer.Ordinal).ToFrozenSet(StringComparer.Ordinal);
+    private static readonly string[] ReferenceLibraryKeys =
+        ReferenceLibraryMap.Keys.Order(StringComparer.Ordinal).ToArray();
 
     // Parallel checker workers are only admitted for modules that cannot resolve any
     // bundled-library symbol. Keep that invariant explicit so an eligibility regression
@@ -618,9 +625,12 @@ internal sealed class BundledLibraryLoader(CompilerOptions options, IReadOnlyLis
             return [];
         }
 
+        var directiveRoots = _additionalLibs
+            .Select(static name => TryResolveReferenceLibrary(name, out var fileName) ? fileName : null)
+            .OfType<string>();
         var roots = options.Lib.Count > 0
-            ? options.Lib.Select(NormalizeLibraryName).Concat(_additionalLibs.Select(NormalizeLibraryName)).ToArray()
-            : new[] { GetDefaultLibraryName(options.Target) }.Concat(_additionalLibs.Select(NormalizeLibraryName)).ToArray();
+            ? options.Lib.Select(NormalizeLibraryName).Concat(directiveRoots).ToArray()
+            : new[] { GetDefaultLibraryName(options.Target) }.Concat(directiveRoots).ToArray();
 
         var files = new List<string>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -637,7 +647,10 @@ internal sealed class BundledLibraryLoader(CompilerOptions options, IReadOnlyLis
             var text = GetText(fileName);
             foreach (Match match in ReferenceLibPattern.Matches(text))
             {
-                queue.Enqueue(NormalizeLibraryName(match.Groups["name"].Value));
+                if (TryResolveReferenceLibrary(match.Groups["name"].Value, out var referencedLibrary))
+                {
+                    queue.Enqueue(referencedLibrary);
+                }
             }
         }
 
@@ -670,6 +683,122 @@ internal sealed class BundledLibraryLoader(CompilerOptions options, IReadOnlyLis
         }
 
         return $"lib.{normalized}.d.ts";
+    }
+
+    internal static bool TryResolveReferenceLibrary(string name, out string fileName)
+    {
+        // Provenance: pinned typescript-go internal/tsoptions/enummaps.go GetLibFileName.
+        // Only an exact LibMap key or an exact mapped .d.ts filename is accepted after
+        // ToFileNameLowerCase; paths and missing extensions are not invented.
+        var normalized = name.ToLowerInvariant();
+        if (ReferenceLibraryFileNames.Contains(normalized))
+        {
+            fileName = normalized;
+            return true;
+        }
+
+        return ReferenceLibraryMap.TryGetValue(normalized, out fileName!);
+    }
+
+    internal static bool IsReferenceLibraryKey(string name) =>
+        ReferenceLibraryMap.ContainsKey(name.ToLowerInvariant());
+
+    internal static string GetReferenceLibrarySpellingSuggestion(string name)
+    {
+        // Provenance: pinned typescript-go internal/core/core.go GetSpellingSuggestionForStrings.
+        var runeName = name.EnumerateRunes().ToArray();
+        var maximumLengthDifference = Math.Max(2, (int)(runeName.Length * 0.34));
+        var bestDistance = Math.Floor(runeName.Length * 0.4) + 0.9;
+        string? bestCandidate = null;
+        foreach (var candidate in ReferenceLibraryKeys)
+        {
+            if (string.Equals(candidate, name, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            var candidateRunes = candidate.EnumerateRunes().ToArray();
+            var maximumLength = Math.Max(candidateRunes.Length, runeName.Length);
+            var minimumLength = Math.Min(candidateRunes.Length, runeName.Length);
+            if (candidateRunes.Length < 3 &&
+                !string.Equals(candidate, name, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (maximumLength - minimumLength > maximumLengthDifference)
+            {
+                continue;
+            }
+
+            var distance = LevenshteinDistance(runeName, candidateRunes);
+            if (distance < bestDistance ||
+                distance == bestDistance &&
+                (bestCandidate is null || string.CompareOrdinal(candidate, bestCandidate) < 0))
+            {
+                bestDistance = distance;
+                bestCandidate = candidate;
+            }
+        }
+
+        return bestCandidate ?? string.Empty;
+    }
+
+    private static int LevenshteinDistance(Rune[] left, Rune[] right)
+    {
+        var previous = new int[right.Length + 1];
+        var current = new int[right.Length + 1];
+        for (var j = 0; j <= right.Length; j++)
+        {
+            previous[j] = j;
+        }
+
+        for (var i = 1; i <= left.Length; i++)
+        {
+            current[0] = i;
+            for (var j = 1; j <= right.Length; j++)
+            {
+                var cost = left[i - 1] == right[j - 1] ? 0 : 1;
+                current[j] = Math.Min(
+                    Math.Min(current[j - 1] + 1, previous[j] + 1),
+                    previous[j - 1] + cost);
+            }
+
+            (previous, current) = (current, previous);
+        }
+
+        return previous[right.Length];
+    }
+
+    private static FrozenDictionary<string, string> BuildReferenceLibraryMap()
+    {
+        var map = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var fileName in BundledLibs.Names)
+        {
+            if (fileName == "lib.d.ts" ||
+                !fileName.StartsWith("lib.", StringComparison.Ordinal) ||
+                !fileName.EndsWith(".d.ts", StringComparison.Ordinal) ||
+                fileName.EndsWith(".full.d.ts", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            map[fileName[4..^5]] = fileName;
+        }
+
+        map["es6"] = "lib.es2015.d.ts";
+        map["es7"] = "lib.es2016.d.ts";
+        map["esnext.asynciterable"] = "lib.es2018.asynciterable.d.ts";
+        map["esnext.symbol"] = "lib.es2019.symbol.d.ts";
+        map["esnext.bigint"] = "lib.es2020.bigint.d.ts";
+        map["esnext.weakref"] = "lib.es2021.weakref.d.ts";
+        map["esnext.object"] = "lib.es2024.object.d.ts";
+        map["esnext.regexp"] = "lib.es2024.regexp.d.ts";
+        map["esnext.string"] = "lib.es2024.string.d.ts";
+        map["esnext.float16"] = "lib.es2025.float16.d.ts";
+        map["esnext.iterator"] = "lib.es2025.iterator.d.ts";
+        map["esnext.promise"] = "lib.es2025.promise.d.ts";
+        return map.ToFrozenDictionary(StringComparer.Ordinal);
     }
 
     private static string GetDefaultLibraryName(string target)

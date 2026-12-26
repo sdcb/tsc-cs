@@ -61,6 +61,8 @@ public sealed partial class JavaScriptEmitter
 
     private sealed record DeleteLegacy2020Ir(Legacy2020Ir Operand) : Legacy2020Ir;
 
+    private sealed record StaticSuperReceiverLegacy2020Ir : Legacy2020Ir;
+
     private readonly record struct PlannedLegacy2020Value(Legacy2020Ir Expression, Legacy2020Ir? ThisArg);
 
     private Dictionary<object, LegacyTempScopeSequence>? _legacyTempSequencesStorage;
@@ -95,6 +97,7 @@ public sealed partial class JavaScriptEmitter
 
     private object _currentLegacyTempScope = TopLevelLegacyTempScope;
     private bool _planningParameterInitializer;
+    private bool _planningStaticInitializer;
 
     private static bool IsFlaggedOptionalChainLink(ExpressionSyntax expression) => expression switch
     {
@@ -197,23 +200,18 @@ public sealed partial class JavaScriptEmitter
 
     private void PrepareOptionalChainNullish(SourceFileSyntax sourceFile, PreAnalyzeFeatures features)
     {
-        if (IsTargetAtLeast(2020))
-        {
-            return;
-        }
-
         ResetOptionalChainNullishFeatures();
-
-        if (features.HasOptionalChainSyntax)
+        if (!IsTargetAtLeast(2020) && features.HasOptionalChainSyntax)
         {
             PrepareOptionalChainPlans(sourceFile);
         }
 
-        if (features.HasNullishCoalescingSyntax)
+        if (!IsTargetAtLeast(2020) && features.HasNullishCoalescingSyntax)
         {
             PrepareNullishCoalescingPlans(sourceFile);
         }
 
+        PrepareAllPrivateOperationParameterHoists();
         FinalizeHoistedParameterPlans();
     }
 
@@ -477,6 +475,61 @@ public sealed partial class JavaScriptEmitter
         }
     }
 
+    private void FinalizeHoistedParameterPlansForScope(
+        object scopeKey,
+        IReadOnlyList<ParameterSyntax> parameters)
+    {
+        if (_legacyScopesNeedingParameterHoistStorage?.Contains(scopeKey) != true)
+        {
+            return;
+        }
+
+        var hoisted = new List<ParameterSyntax>();
+        foreach (var parameter in parameters)
+        {
+            if (parameter.IsRest)
+            {
+                continue;
+            }
+
+            var shouldHoist = parameter.Name switch
+            {
+                IdentifierNameSyntax => parameter.Initializer is not null,
+                ObjectBindingPatternSyntax or ArrayBindingPatternSyntax =>
+                    !IsObjectRestReplacedParameter(parameter) &&
+                    _hoistedParameterTempNamesStorage?.ContainsKey(parameter) == true,
+                _ => false,
+            };
+            if (!shouldHoist)
+            {
+                continue;
+            }
+
+            _hoistedParameterInitializers.Add(parameter);
+            hoisted.Add(parameter);
+        }
+
+        if (hoisted.Count == 0)
+        {
+            return;
+        }
+
+        if (_hoistedParameterProloguesByScope.TryGetValue(scopeKey, out var existing))
+        {
+            foreach (var parameter in hoisted)
+            {
+                if (!existing.Contains(parameter))
+                {
+                    existing.Add(parameter);
+                }
+            }
+        }
+        else
+        {
+            _hoistedParameterProloguesByScope[scopeKey] = hoisted;
+        }
+    }
+
     private bool HasScopeLegacyTemps(object scopeKey)
     {
         var hasTemps = ReferenceEquals(scopeKey, TopLevelLegacyTempScope)
@@ -485,8 +538,17 @@ public sealed partial class JavaScriptEmitter
                optional.TryGetValue(scopeKey, out var optionalNames) && optionalNames.Count > 0) ||
               (_scopedNullishTempDeclarationsStorage is { } scopedNullish &&
                scopedNullish.TryGetValue(scopeKey, out var nullish) && nullish.Count > 0);
-        return hasTemps || _hoistedParameterProloguesByScopeStorage?.ContainsKey(scopeKey) == true;
+        return hasTemps || HasPrivateOperationTemps(scopeKey) ||
+               GetSuperArrowTempDeclarations(scopeKey) is { Count: > 0 } ||
+               _hoistedParameterProloguesByScopeStorage?.ContainsKey(scopeKey) == true;
     }
+
+    private bool HasScopeTempPrelude(object scopeKey) =>
+        HasScopeLegacyTemps(scopeKey) ||
+        (scopeKey is BlockSyntax block &&
+         _scopedLogicalTempDeclarationsStorage is { } scopedLogical &&
+         scopedLogical.TryGetValue(block, out var logicalNames) &&
+         logicalNames.Count > 0);
 
     private static Legacy2020Ir MakeNotNullCondition(Legacy2020Ir left, Legacy2020Ir right, bool invert)
     {
@@ -571,17 +633,18 @@ public sealed partial class JavaScriptEmitter
     private void WriteExpressionForContext(
         ExpressionSyntax expression,
         bool parenthesizeLoweredConditional,
-        bool needsValue = true)
+        bool needsValue = true,
+        bool parenthesizePrivateUpdateResult = true)
     {
         if (parenthesizeLoweredConditional && ExpressionEmitsLoweredConditional(expression))
         {
             _writer.Write('(');
-            WriteExpression(expression, needsValue);
+            WriteExpression(expression, needsValue, parenthesizePrivateUpdateResult);
             _writer.Write(')');
             return;
         }
 
-        WriteExpression(expression, needsValue);
+        WriteExpression(expression, needsValue, parenthesizePrivateUpdateResult);
     }
 
     private void WriteLegacy2020Ir(Legacy2020Ir expression, bool needsValue = true)
@@ -596,6 +659,9 @@ public sealed partial class JavaScriptEmitter
                 break;
             case TokenLegacy2020Ir token:
                 _writer.Write(token.Text);
+                break;
+            case StaticSuperReceiverLegacy2020Ir:
+                _writer.Write(_staticBlockClassTempName ?? "this");
                 break;
             case ParenthesizedLegacy2020Ir parenthesized:
                 _writer.Write('(');
@@ -1000,7 +1066,20 @@ public sealed partial class JavaScriptEmitter
             {
                 case PropertyDeclarationSyntax property when IsStaticProperty(property):
                     PlanOptionalName(property.Name);
-                    if (property.Initializer is not null) PlanOptionalExpression(property.Initializer);
+                    if (property.Initializer is not null)
+                    {
+                        var previousStaticInitializer = _planningStaticInitializer;
+                        _planningStaticInitializer = true;
+                        try
+                        {
+                            PlanOptionalExpression(property.Initializer);
+                        }
+                        finally
+                        {
+                            _planningStaticInitializer = previousStaticInitializer;
+                        }
+                    }
+
                     break;
                 case PropertyDeclarationSyntax property:
                     PlanInLegacyTempScope(classNode, () => PlanOptionalName(property.Name));
@@ -1020,7 +1099,19 @@ public sealed partial class JavaScriptEmitter
                     PlanOptionalFunction(setter.Parameters, setter.Body, null);
                     break;
                 case ClassStaticBlockDeclarationSyntax staticBlock:
-                    PlanInLegacyTempScope(staticBlock.Body, () => PlanOptionalStatements(staticBlock.Body.Statements));
+                    PlanInLegacyTempScope(staticBlock.Body, () =>
+                    {
+                        var previousStaticInitializer = _planningStaticInitializer;
+                        _planningStaticInitializer = true;
+                        try
+                        {
+                            PlanOptionalStatements(staticBlock.Body.Statements);
+                        }
+                        finally
+                        {
+                            _planningStaticInitializer = previousStaticInitializer;
+                        }
+                    });
                     break;
             }
         }
@@ -1053,6 +1144,14 @@ public sealed partial class JavaScriptEmitter
                 return new RawLegacy2020Ir(expression);
 
             case CallExpressionSyntax call:
+                if (_planningStaticInitializer &&
+                    call.IsOptional &&
+                    IsStaticBlockSuperProperty(call.Expression))
+                {
+                    PlanOptionalArgumentList(call);
+                    return new RawLegacy2020Ir(call);
+                }
+
                 if (IsFlaggedOptionalChainLink(call))
                 {
                     var value = PlanOptionalChain(call, captureThisArg: false, isDelete: false);
@@ -1519,7 +1618,7 @@ public sealed partial class JavaScriptEmitter
                 if (i == 0 && leftThisArg is not null)
                 {
                     var callThisArg = leftThisArg is RawLegacy2020Ir { Expression: SuperExpressionSyntax }
-                        ? new TokenLegacy2020Ir("this")
+                        ? new StaticSuperReceiverLegacy2020Ir()
                         : leftThisArg;
                     rightExpression = new CallWithThisLegacy2020Ir(
                         rightExpression,
@@ -2059,10 +2158,23 @@ public sealed partial class JavaScriptEmitter
         }
     }
 
-    private void EmitScopeTempDeclarations(object scopeKey, bool singleLine = false)
+    private void EmitScopeTempDeclarations(
+        object scopeKey,
+        bool singleLine = false,
+        bool includePrivate = true)
     {
         EmitTempDeclarationGroupForScope(scopeKey, _scopedOptionalChainTempDeclarationsStorage, singleLine);
         EmitTempDeclarationGroupForScope(scopeKey, _scopedNullishTempDeclarationsStorage, singleLine);
+        if (includePrivate)
+        {
+            EmitPrivateOperationTempDeclarationsForScope(scopeKey, singleLine);
+        }
+
+        if (GetSuperArrowTempDeclarations(scopeKey) is { Count: > 0 } superTemps)
+        {
+            WriteTempDeclarationGroupInline(superTemps.ToList(), singleLine);
+        }
+
         if (scopeKey is BlockSyntax block &&
             _scopedLogicalTempDeclarationsStorage is { } scopedLogical &&
             scopedLogical.TryGetValue(block, out var logical))

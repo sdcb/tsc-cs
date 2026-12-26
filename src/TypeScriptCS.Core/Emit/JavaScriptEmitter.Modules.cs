@@ -887,25 +887,45 @@ public sealed partial class JavaScriptEmitter
                 break;
             case VariableStatementSyntax variable when plan.DirectExportedVariables.ContainsKey(variable):
                 EmitCommonJsExportedVariableStatement(variable, plan);
+                RecordTopLevelRuntimeDeclaration(variable);
                 break;
             case FunctionDeclarationSyntax function when plan.GeneratedFunctionNames.TryGetValue(function, out var functionName):
                 EmitFunctionDeclaration(function, suppressExport: true, nameOverride: functionName);
                 EmitAttachedExports(plan, function);
+                RecordTopLevelRuntimeDeclaration(function);
                 break;
             case ClassDeclarationSyntax classDeclaration when plan.GeneratedClassNames.TryGetValue(classDeclaration, out var className):
                 WriteClassDeclaration(classDeclaration, suppressExport: true, nameOverride: className);
-                EmitAttachedExports(plan, classDeclaration);
-                EmitDeferredClassPostStatements();
+                if ((classDeclaration.Modifiers & SyntaxModifiers.Default) != 0)
+                {
+                    EmitDeferredClassPostStatements();
+                    EmitAttachedExports(plan, classDeclaration);
+                }
+                else
+                {
+                    EmitAttachedExports(plan, classDeclaration);
+                    EmitDeferredClassPostStatements();
+                }
+
+                RecordTopLevelRuntimeDeclaration(classDeclaration);
                 break;
             case EnumDeclarationSyntax enumDeclaration when (enumDeclaration.Modifiers & SyntaxModifiers.Export) != 0:
                 var integratesEnumExport = TryGetDirectCommonJsEnumExport(plan, enumDeclaration, out var commonJsExportName);
+                var suppressEnumVariable = _emittedNamespaceDeclarations.Contains(enumDeclaration.Name.Value);
                 WriteEnumDeclaration(
                     enumDeclaration,
                     suppressExport: true,
-                    commonJsExportName: integratesEnumExport ? commonJsExportName : null);
+                    commonJsExportName: integratesEnumExport ? commonJsExportName : null,
+                    suppressVariable: suppressEnumVariable);
                 if (!integratesEnumExport)
                 {
                     EmitAttachedExports(plan, enumDeclaration);
+                }
+
+                if ((enumDeclaration.Modifiers & SyntaxModifiers.Declare) == 0 &&
+                    ((enumDeclaration.Modifiers & SyntaxModifiers.Const) == 0 || _options.PreserveConstEnums))
+                {
+                    _emittedNamespaceDeclarations.Add(enumDeclaration.Name.Value);
                 }
 
                 break;
@@ -1751,11 +1771,29 @@ public sealed partial class JavaScriptEmitter
                 CollectValueStatement(forStatement.Statement, names);
                 break;
             case ForInStatementSyntax forIn:
+                if (forIn.InitializerDeclaration is not null)
+                {
+                    foreach (var declaration in forIn.InitializerDeclaration.Declarations)
+                    {
+                        CollectValueName(declaration.Name, names);
+                        CollectValueExpression(declaration.Initializer, names);
+                    }
+                }
+
                 CollectValueExpression(forIn.InitializerExpression, names);
                 CollectValueExpression(forIn.Expression, names);
                 CollectValueStatement(forIn.Statement, names);
                 break;
             case ForOfStatementSyntax forOf:
+                if (forOf.InitializerDeclaration is not null)
+                {
+                    foreach (var declaration in forOf.InitializerDeclaration.Declarations)
+                    {
+                        CollectValueName(declaration.Name, names);
+                        CollectValueExpression(declaration.Initializer, names);
+                    }
+                }
+
                 CollectValueExpression(forOf.InitializerExpression, names);
                 CollectValueExpression(forOf.Expression, names);
                 CollectValueStatement(forOf.Statement, names);
@@ -1786,7 +1824,11 @@ public sealed partial class JavaScriptEmitter
                 break;
             case FunctionDeclarationSyntax function:
                 CollectValueParameters(function.Parameters, names);
-                if (function.Body is not null) CollectValueStatement(function.Body, names);
+                if (function.Body is not null)
+                {
+                    CollectValueScopedBlock(function.Body, function.Parameters, names);
+                }
+
                 break;
             case ClassDeclarationSyntax classDeclaration:
                 foreach (var decorator in classDeclaration.Decorators)
@@ -1858,22 +1900,38 @@ public sealed partial class JavaScriptEmitter
                     break;
                 case ConstructorDeclarationSyntax constructor:
                     CollectValueParameters(constructor.Parameters, names);
-                    if (constructor.Body is not null) CollectValueStatement(constructor.Body, names);
+                    if (constructor.Body is not null)
+                    {
+                        CollectValueScopedBlock(constructor.Body, constructor.Parameters, names);
+                    }
+
                     break;
                 case MethodDeclarationSyntax method:
                     CollectValueName(method.Name, names);
                     CollectValueParameters(method.Parameters, names);
-                    if (method.Body is not null) CollectValueStatement(method.Body, names);
+                    if (method.Body is not null)
+                    {
+                        CollectValueScopedBlock(method.Body, method.Parameters, names);
+                    }
+
                     break;
                 case GetAccessorDeclarationSyntax getter:
                     CollectValueName(getter.Name, names);
                     CollectValueParameters(getter.Parameters, names);
-                    if (getter.Body is not null) CollectValueStatement(getter.Body, names);
+                    if (getter.Body is not null)
+                    {
+                        CollectValueScopedBlock(getter.Body, getter.Parameters, names);
+                    }
+
                     break;
                 case SetAccessorDeclarationSyntax setter:
                     CollectValueName(setter.Name, names);
                     CollectValueParameters(setter.Parameters, names);
-                    if (setter.Body is not null) CollectValueStatement(setter.Body, names);
+                    if (setter.Body is not null)
+                    {
+                        CollectValueScopedBlock(setter.Body, setter.Parameters, names);
+                    }
+
                     break;
                 case ClassStaticBlockDeclarationSyntax staticBlock:
                     CollectValueStatement(staticBlock.Body, names);
@@ -1891,6 +1949,78 @@ public sealed partial class JavaScriptEmitter
             if (parameter.HasDecorators)
             {
                 foreach (var decorator in parameter.Decorators) CollectValueExpression(decorator.Expression, names);
+            }
+        }
+    }
+
+    private static void CollectValueScopedBlock(
+        BlockSyntax block,
+        IReadOnlyList<ParameterSyntax>? parameters,
+        HashSet<string> names)
+    {
+        var localNames = new HashSet<string>(StringComparer.Ordinal);
+        CollectValueStatement(block, localNames);
+        RemoveParameterNames(parameters, localNames);
+        RemoveBlockDeclaredNames(block.Statements, localNames);
+        names.UnionWith(localNames);
+    }
+
+    private static void CollectValueScopedExpression(
+        ExpressionSyntax expression,
+        IReadOnlyList<ParameterSyntax> parameters,
+        HashSet<string> names)
+    {
+        var localNames = new HashSet<string>(StringComparer.Ordinal);
+        CollectValueExpression(expression, localNames);
+        RemoveParameterNames(parameters, localNames);
+        names.UnionWith(localNames);
+    }
+
+    private static void RemoveParameterNames(
+        IReadOnlyList<ParameterSyntax>? parameters,
+        HashSet<string> names)
+    {
+        if (parameters is null)
+        {
+            return;
+        }
+
+        foreach (var parameter in parameters)
+        {
+            foreach (var name in EnumerateBindingNames(parameter.Name))
+            {
+                names.Remove(name);
+            }
+        }
+    }
+
+    private static void RemoveBlockDeclaredNames(
+        IReadOnlyList<StatementSyntax> statements,
+        HashSet<string> names)
+    {
+        foreach (var statement in statements)
+        {
+            switch (statement)
+            {
+                case VariableStatementSyntax variable:
+                    foreach (var declaration in variable.DeclarationList.Declarations)
+                    {
+                        foreach (var name in EnumerateBindingNames(declaration.Name))
+                        {
+                            names.Remove(name);
+                        }
+                    }
+
+                    break;
+                case FunctionDeclarationSyntax function:
+                    names.Remove(function.Name.Value);
+                    break;
+                case ClassDeclarationSyntax { Name: { } className }:
+                    names.Remove(className.Value);
+                    break;
+                case EnumDeclarationSyntax enumDeclaration:
+                    names.Remove(enumDeclaration.Name.Value);
+                    break;
             }
         }
     }
@@ -2136,12 +2266,23 @@ public sealed partial class JavaScriptEmitter
                 break;
             case ArrowFunctionSyntax arrow:
                 CollectValueParameters(arrow.Parameters, names);
-                if (arrow.Body is ExpressionSyntax arrowExpression) CollectValueExpression(arrowExpression, names);
-                else if (arrow.Body is BlockSyntax arrowBlock) CollectValueStatement(arrowBlock, names);
+                if (arrow.Body is ExpressionSyntax arrowExpression)
+                {
+                    CollectValueScopedExpression(arrowExpression, arrow.Parameters, names);
+                }
+                else if (arrow.Body is BlockSyntax arrowBlock)
+                {
+                    CollectValueScopedBlock(arrowBlock, arrow.Parameters, names);
+                }
+
                 break;
             case FunctionExpressionSyntax function:
                 CollectValueParameters(function.Declaration.Parameters, names);
-                if (function.Declaration.Body is not null) CollectValueStatement(function.Declaration.Body, names);
+                if (function.Declaration.Body is not null)
+                {
+                    CollectValueScopedBlock(function.Declaration.Body, function.Declaration.Parameters, names);
+                }
+
                 break;
             case ClassExpressionSyntax classExpression:
                 foreach (var decorator in classExpression.Decorators)

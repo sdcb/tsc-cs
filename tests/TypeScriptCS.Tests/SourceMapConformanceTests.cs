@@ -315,7 +315,7 @@ public sealed class SourceMapConformanceTests
             import Def from "./dep";
             import * as NS from "./dep";
             export const u: A = Def;
-            export const n: typeof NS;
+            export declare const n: typeof NS;
             """;
         const string dependency = """
             export interface A { x: number; }
@@ -348,7 +348,9 @@ public sealed class SourceMapConformanceTests
             export declare const n: typeof NS;
             //# sourceMappingURL=input.d.ts.map
             """;
-        const string expectedMap = """{"version":3,"file":"input.d.ts","sourceRoot":"","sources":["input.ts"],"names":[],"mappings":"AAAA,OAAO,KAAK,EAAE,CAAC,EAAE,MAAM,OAAO,CAAC;AAE/B,OAAO,KAAK,EAAE,MAAM,OAAO,CAAC;AAC5B,eAAO,MAAM,CAAC,EAAE,CAAO,CAAC;AACxB,eAAO,MAAM,CAAC,EAAE,OAAO,EAAE,CAAC"}""";
+        // The previous fixture omitted `declare`, which pinned tsgo rejects with TS1155.
+        // This map was captured from tsgo 7.1.0-dev for the valid ambient declaration.
+        const string expectedMap = """{"version":3,"file":"input.d.ts","sourceRoot":"","sources":["input.ts"],"names":[],"mappings":"AAAA,OAAO,KAAK,EAAE,CAAC,EAAE,MAAM,OAAO,CAAC;AAE/B,OAAO,KAAK,EAAE,MAAM,OAAO,CAAC;AAC5B,eAAO,MAAM,CAAC,EAAE,CAAO,CAAC;AACxB,MAAM,CAAC,OAAO,CAAC,MAAM,CAAC,EAAE,OAAO,EAAE,CAAC"}""";
         Assert.Equal(expectedDeclaration, File.ReadAllText(Path.Combine(project.Directory, "input.d.ts")));
         Assert.Equal(expectedMap, File.ReadAllText(Path.Combine(project.Directory, "input.d.ts.map")));
     }

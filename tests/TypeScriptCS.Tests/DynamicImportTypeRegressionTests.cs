@@ -169,7 +169,7 @@ public sealed class DynamicImportTypeRegressionTests
     }
 
     [Fact]
-    public void MissingAndNonLiteralDynamicImportSpecifiersKeepExistingBehavior()
+    public void MissingDynamicImportReportsTs2307WhileNonLiteralSpecifierKeepsAny()
     {
         const string config = """
             {
@@ -195,8 +195,81 @@ public sealed class DynamicImportTypeRegressionTests
 
         var (diagnostics, exitCode) = CompileProject(config, ("index.ts", source));
 
-        Assert.Equal(0, exitCode);
-        Assert.Empty(diagnostics);
+        Assert.Equal(2, exitCode);
+        var diagnostic = Assert.Single(diagnostics);
+        Assert.Equal(
+            new CompiledDiagnostic(
+                "index.ts",
+                2,
+                31,
+                2307,
+                "Cannot find module './not-present' or its corresponding type declarations."),
+            diagnostic);
+    }
+
+    [Fact]
+    public void DynamicImportUnderNoResolveReportsTs2307()
+    {
+        const string config = """
+            {
+              "compilerOptions": {
+                "target": "es2022",
+                "module": "esnext",
+                "noResolve": true,
+                "noEmit": true,
+                "skipDefaultLibCheck": true
+              },
+              "files": ["index.ts"]
+            }
+            """;
+
+        var (diagnostics, exitCode) = CompileProject(
+            config,
+            ("index.ts", "export async function load() { return import(\"./dep\"); }\n"),
+            ("dep.ts", "export const value = 1;\n"));
+
+        Assert.Equal(2, exitCode);
+        Assert.Equal(
+            new CompiledDiagnostic(
+                "index.ts",
+                1,
+                46,
+                2307,
+                "Cannot find module './dep' or its corresponding type declarations."),
+            Assert.Single(diagnostics));
+    }
+
+    [Fact]
+    public void DynamicImportOfScriptFileReportsTs2306()
+    {
+        const string config = """
+            {
+              "compilerOptions": {
+                "target": "es2022",
+                "module": "esnext",
+                "noEmit": true,
+                "skipDefaultLibCheck": true
+              },
+              "files": ["index.ts"]
+            }
+            """;
+        const string source = "export async function load() { return import(\"./dep\"); }\n";
+
+        using var project = TemporaryProject.Create(
+            config,
+            ("index.ts", source),
+            ("dep.ts", "const value = 1;\n"));
+        var loaded = ProjectLoader.Load(project.Directory);
+        var result = Compiler.CompileProject(loaded, emit: false);
+        var diagnostic = Assert.Single(result.Diagnostics);
+        var file = Assert.Single(result.Files, candidate => candidate.Source.FilePath == diagnostic.FilePath);
+        var position = file.Source.GetLinePosition(diagnostic.Span.Start);
+
+        Assert.Equal(2, CompilerExitCodes.FromResult(result, loaded.Options));
+        Assert.Equal((1, 46, 2306), (position.Line + 1, position.Character + 1, diagnostic.Code));
+        Assert.Equal(
+            $"File '{Path.Combine(project.Directory, "dep.ts").Replace('\\', '/')}' is not a module.",
+            diagnostic.Message);
     }
 
     private static (CompiledDiagnostic[] Diagnostics, int ExitCode) CompileProject(

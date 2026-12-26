@@ -21,7 +21,7 @@ public sealed class GrammarDiagnosticsAfterParseRecoveryWaveTests
     }
 
     [Fact]
-    public void KeepsModuleResolutionDiagnosticsWhenAnotherFileHasSyntaxErrors()
+    public void SuppressesModuleResolutionDiagnosticsWhenAFileHasSyntaxErrors()
     {
         var diagnostics = Compile(
             ("index.ts", """
@@ -29,8 +29,7 @@ public sealed class GrammarDiagnosticsAfterParseRecoveryWaveTests
                 const broken: = value;
                 """));
 
-        Assert.Contains(diagnostics, static diagnostic => diagnostic.Code is 1003 or 1110);
-        Assert.Contains(diagnostics, diagnostic => diagnostic.Code == 2307 && diagnostic.Message.Contains("'./missing'", StringComparison.Ordinal));
+        Assert.Equal([1110], diagnostics.Select(static diagnostic => diagnostic.Code));
     }
 
     [Fact]

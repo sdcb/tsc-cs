@@ -17,11 +17,13 @@ public sealed partial class Checker
     private sealed class ClassHeritageDeclarationInfo(
         ClassDeclarationSyntax declaration,
         IReadOnlyList<string> namespacePath,
+        ModuleBlockSyntax? namespaceBlock,
         bool inAmbientContext,
         bool isAmbient)
     {
         public ClassDeclarationSyntax Declaration { get; } = declaration;
         public IReadOnlyList<string> NamespacePath { get; } = namespacePath;
+        public ModuleBlockSyntax? NamespaceBlock { get; } = namespaceBlock;
         public bool IsInAmbientContext { get; } = inAmbientContext;
         public bool IsAmbient { get; } = isAmbient;
         public List<ClassHeritageBaseInfo> Bases { get; } = [];
@@ -32,6 +34,8 @@ public sealed partial class Checker
         public ExpressionWithTypeArgumentsSyntax Heritage { get; } = heritage;
         public ClassDeclarationSyntax? TargetClass { get; set; }
         public ClassSymbol? TargetClassSymbol { get; set; }
+        public IdentifierExpressionSyntax? MissingRoot { get; set; }
+        public IdentifierNameSyntax? MissingMember { get; set; }
         public List<ClassHeritageClassReference> ClassReferences { get; } = [];
     }
 
@@ -74,7 +78,12 @@ public sealed partial class Checker
         }
 
         var collected = new List<ClassHeritageDeclarationInfo>();
-        CollectClassHeritageDeclarations(_sourceFile.Statements, [], inAmbientContext: false, collected);
+        CollectClassHeritageDeclarations(
+            _sourceFile.Statements,
+            [],
+            inAmbientContext: false,
+            namespaceBlock: null,
+            collected);
 
         var declarations = new Dictionary<ClassDeclarationSyntax, ClassHeritageDeclarationInfo>(
             SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance);
@@ -86,7 +95,7 @@ public sealed partial class Checker
                 .SelectMany(static clause => clause.Types))
             {
                 var baseInfo = new ClassHeritageBaseInfo(heritage);
-                ResolveClassHeritageBase(heritage, info.NamespacePath, baseInfo);
+                ResolveClassHeritageBase(heritage, info.NamespacePath, info.NamespaceBlock, baseInfo);
                 info.Bases.Add(baseInfo);
             }
         }
@@ -100,6 +109,7 @@ public sealed partial class Checker
         IReadOnlyList<StatementSyntax> statements,
         IReadOnlyList<string> namespacePath,
         bool inAmbientContext,
+        ModuleBlockSyntax? namespaceBlock,
         List<ClassHeritageDeclarationInfo> collected)
     {
         foreach (var statement in statements)
@@ -110,6 +120,7 @@ public sealed partial class Checker
                     collected.Add(new ClassHeritageDeclarationInfo(
                         classDeclaration,
                         namespacePath,
+                        namespaceBlock,
                         inAmbientContext,
                         inAmbientContext || (classDeclaration.Modifiers & SyntaxModifiers.Declare) != 0));
                     break;
@@ -118,6 +129,7 @@ public sealed partial class Checker
                         moduleDeclaration,
                         namespacePath,
                         inAmbientContext,
+                        null,
                         collected);
                     break;
             }
@@ -128,6 +140,7 @@ public sealed partial class Checker
         ModuleDeclarationSyntax moduleDeclaration,
         IReadOnlyList<string> namespacePath,
         bool inAmbientContext,
+        ModuleBlockSyntax? namespaceBlock,
         List<ClassHeritageDeclarationInfo> collected)
     {
         if (moduleDeclaration.Keyword == SyntaxKind.GlobalKeyword ||
@@ -143,10 +156,10 @@ public sealed partial class Checker
         switch (moduleDeclaration.Body)
         {
             case ModuleBlockSyntax moduleBlock:
-                CollectClassHeritageDeclarations(moduleBlock.Statements, nestedPath, nestedAmbient, collected);
+                CollectClassHeritageDeclarations(moduleBlock.Statements, nestedPath, nestedAmbient, moduleBlock, collected);
                 break;
             case ModuleDeclarationSyntax nestedModule:
-                CollectClassHeritageModuleDeclaration(nestedModule, nestedPath, nestedAmbient, collected);
+                CollectClassHeritageModuleDeclaration(nestedModule, nestedPath, nestedAmbient, namespaceBlock, collected);
                 break;
         }
     }
@@ -154,6 +167,7 @@ public sealed partial class Checker
     private void ResolveClassHeritageBase(
         ExpressionWithTypeArgumentsSyntax heritage,
         IReadOnlyList<string> namespacePath,
+        ModuleBlockSyntax? namespaceBlock,
         ClassHeritageBaseInfo baseInfo)
     {
         if (!TryExtractHeritageEntityName(heritage.Expression, out var root, out var segments))
@@ -161,9 +175,10 @@ public sealed partial class Checker
             return;
         }
 
-        var rootResolution = ResolveHeritageRoot(root.Value, namespacePath);
+        var rootResolution = ResolveHeritageRoot(root.Value, namespacePath, namespaceBlock);
         if (!rootResolution.Found)
         {
+            baseInfo.MissingRoot = root;
             return;
         }
 
@@ -204,11 +219,13 @@ public sealed partial class Checker
             }
             else
             {
+                baseInfo.MissingMember = segment;
                 return;
             }
 
             if (!member.Found)
             {
+                baseInfo.MissingMember = segment;
                 return;
             }
 
@@ -226,6 +243,11 @@ public sealed partial class Checker
 
             if (!member.HasNamespace)
             {
+                if (i + 1 < segments.Count)
+                {
+                    baseInfo.MissingMember = segments[i + 1];
+                }
+
                 return;
             }
 
@@ -271,20 +293,38 @@ public sealed partial class Checker
 
     private HeritageRootResolution ResolveHeritageRoot(
         string name,
-        IReadOnlyList<string> namespacePath)
+        IReadOnlyList<string> namespacePath,
+        ModuleBlockSyntax? namespaceBlock)
     {
-        for (var length = namespacePath.Count; length > 0; length--)
+        var blockScope = namespaceBlock is null
+            ? null
+            : _resolver.FindNamespaceBlockScope(namespaceBlock);
+        if (blockScope is not null)
         {
-            var scope = _resolver.FindNamespaceScope(namespacePath.Take(length).ToArray());
-            if (scope is null)
+            foreach (var scope in _resolver.GetNamespaceLookupChain(blockScope))
             {
-                continue;
+                var resolution = ResolveHeritageRootInNamespaceScope(scope, name);
+                if (resolution.Found)
+                {
+                    return resolution;
+                }
             }
-
-            var resolution = ResolveHeritageRootInNamespaceScope(scope, name);
-            if (resolution.Found)
+        }
+        else
+        {
+            for (var length = namespacePath.Count; length > 0; length--)
             {
-                return resolution;
+                var scope = _resolver.FindNamespaceScope(namespacePath.Take(length).ToArray());
+                if (scope is null)
+                {
+                    continue;
+                }
+
+                var resolution = ResolveHeritageRootInNamespaceScope(scope, name);
+                if (resolution.Found)
+                {
+                    return resolution;
+                }
             }
         }
 
@@ -346,6 +386,11 @@ public sealed partial class Checker
         if (_resolver.FindGlobalNamespaceScope([name]) is { } globalScope)
         {
             return new HeritageRootResolution(true, null, globalScope, null, IsAlias: false);
+        }
+
+        if (TryLookupTypeIncludingGlobals(name, out _) || TryLookupValueIncludingGlobals(name, out _))
+        {
+            return new HeritageRootResolution(true, null, null, null, IsAlias: false);
         }
 
         return default;
@@ -440,6 +485,8 @@ public sealed partial class Checker
             {
                 return new HeritageRootResolution(true, null, null, null, IsAlias: false, importedClassSymbol);
             }
+
+            return new HeritageRootResolution(true, null, null, null, IsAlias: false);
         }
 
         return default;
@@ -819,6 +866,8 @@ public sealed partial class Checker
                 Report(className.Span, 2506, DiagnosticMessages.Format(2506, className.Value));
             }
 
+            ReportUnresolvedFirstClassHeritageName(info);
+
             foreach (var baseInfo in info.Bases)
             {
                 foreach (var reference in baseInfo.ClassReferences)
@@ -850,6 +899,53 @@ public sealed partial class Checker
         foreach (var baseInfo in info.Bases)
         {
             CheckClassHeritageTypeArgumentDiagnostics(baseInfo);
+        }
+    }
+
+    private void ReportUnresolvedFirstClassHeritageName(ClassHeritageDeclarationInfo info)
+    {
+        var firstExtends = info.Declaration.HeritageClauses
+            .FirstOrDefault(static clause => clause.Token == SyntaxKind.ExtendsKeyword)?
+            .Types.FirstOrDefault();
+        if (firstExtends is null)
+        {
+            return;
+        }
+
+        var baseInfo = info.Bases.FirstOrDefault(candidate => ReferenceEquals(candidate.Heritage, firstExtends));
+        if (baseInfo is null)
+        {
+            return;
+        }
+
+        if (baseInfo.MissingRoot is { } missingRoot)
+        {
+            Report(missingRoot.Span, 2304, DiagnosticMessages.Format(2304, missingRoot.Value));
+            return;
+        }
+
+        if (baseInfo.MissingMember is null ||
+            _diagnostics.Diagnostics.Any(diagnostic =>
+                diagnostic.Code is 2304 or 2339 or 2694 &&
+                diagnostic.Span.Start >= baseInfo.Heritage.Expression.Span.Start &&
+                diagnostic.Span.End <= baseInfo.Heritage.Expression.Span.End))
+        {
+            return;
+        }
+
+        var pushedScopes = _resolver.PushNamespaceLookupScopes(info.NamespaceBlock, info.NamespacePath);
+        try
+        {
+            _ = EvaluateHeritageExpression(
+                baseInfo.Heritage.Expression,
+                _resolver.CreateTypeArgumentMap(info.Declaration.TypeParameters));
+        }
+        finally
+        {
+            if (pushedScopes > 0)
+            {
+                _resolver.PopNamespaceScopes(pushedScopes);
+            }
         }
     }
 

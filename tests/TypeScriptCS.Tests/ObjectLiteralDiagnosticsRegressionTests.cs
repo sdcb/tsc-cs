@@ -64,7 +64,7 @@ public sealed class ObjectLiteralDiagnosticsRegressionTests
     }
 
     [Fact]
-    public void DuplicateAndSpreadDiagnosticsPreserveWholeObjectMismatchBehavior()
+    public void DuplicateAndSpreadDiagnosticsUseOracleSpansAndMessages()
     {
         const string source = """
             const dup: { a: number; b: number } = { a: 1, a: 2 };
@@ -75,13 +75,12 @@ public sealed class ObjectLiteralDiagnosticsRegressionTests
         var diagnostics = TestCompiler.CompileDiagnosticsWithPositions(source);
 
         Assert.Equal(
-            [(1, 7, 2741), (1, 47, 1117), (3, 7, 2322), (3, 45, 2783)],
+            [(1, 7, 2741), (1, 47, 1117), (3, 45, 2322), (3, 45, 2783)],
             diagnostics.Select(static diagnostic => (diagnostic.Line, diagnostic.Column, diagnostic.Code)).ToArray());
         Assert.Equal(
             "Property 'b' is missing in type '{ a: number; }' but required in type '{ a: number; b: number; }'.",
             diagnostics[0].Message);
-        Assert.Contains("not assignable to type '{ a: string; b?: number | undefined; }'", diagnostics[2].Message, StringComparison.Ordinal);
-        Assert.Contains("Types of property 'a' are incompatible.", diagnostics[2].Message, StringComparison.Ordinal);
+        Assert.Equal("Type 'number' is not assignable to type 'string'.", diagnostics[2].Message);
         Assert.Equal("'a' is specified more than once, so this usage will be overwritten.", diagnostics[3].Message);
     }
 

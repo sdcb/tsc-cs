@@ -26,17 +26,15 @@ public sealed class ObjectLiteralContextCertificateTests
     }
 
     [Fact]
-    public void SuppressedPropertyMismatchRetainsWholeObjectDiagnosticAtVariable()
+    public void PropertyMismatchDiagnosticUsesAuthoredPropertySpan()
     {
         const string source = """
             const bad: { count: number; text: string } = { count: 'wrong', text: 'ok' };
             """;
 
         var diagnostic = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions(source));
-        Assert.Equal((1, 7, 2322), (diagnostic.Line, diagnostic.Column, diagnostic.Code));
-        Assert.Contains("not assignable to type '{ count: number; text: string; }'", diagnostic.Message);
-        Assert.Contains("Types of property 'count' are incompatible.", diagnostic.Message);
-        Assert.Contains("Type 'string' is not assignable to type 'number'.", diagnostic.Message);
+        Assert.Equal((1, 48, 2322), (diagnostic.Line, diagnostic.Column, diagnostic.Code));
+        Assert.Equal("Type 'string' is not assignable to type 'number'.", diagnostic.Message);
     }
 
     [Fact]
@@ -86,9 +84,8 @@ public sealed class ObjectLiteralContextCertificateTests
             """;
 
         var diagnostic = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions(source));
-        Assert.Equal((5, 7, 2322), (diagnostic.Line, diagnostic.Column, diagnostic.Code));
-        Assert.Contains("not assignable to type 'Box<number>'", diagnostic.Message);
-        Assert.Contains("Types of property 'value' are incompatible.", diagnostic.Message);
+        Assert.Equal((5, 31, 2322), (diagnostic.Line, diagnostic.Column, diagnostic.Code));
+        Assert.Equal("Type 'string' is not assignable to type 'number'.", diagnostic.Message);
     }
 
     [Fact]
@@ -100,8 +97,7 @@ public sealed class ObjectLiteralContextCertificateTests
             """;
 
         var diagnostic = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions(source));
-        Assert.Equal((2, 7, 2322), (diagnostic.Line, diagnostic.Column, diagnostic.Code));
-        Assert.Contains("not assignable to type 'Target'", diagnostic.Message);
-        Assert.Contains("Types of property 'values' are incompatible.", diagnostic.Message);
+        Assert.Equal((2, 48, 2322), (diagnostic.Line, diagnostic.Column, diagnostic.Code));
+        Assert.Equal("Type 'string' is not assignable to type 'number'.", diagnostic.Message);
     }
 }

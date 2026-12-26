@@ -10,6 +10,14 @@ public enum DiagnosticSeverity
     Error,
 }
 
+public enum CommentDirectiveKind
+{
+    Ignore,
+    ExpectError,
+}
+
+public readonly record struct CommentDirective(TextSpan Span, CommentDirectiveKind Kind);
+
 public sealed record Diagnostic(
     string FilePath,
     TextSpan Span,
@@ -20,6 +28,9 @@ public sealed record Diagnostic(
 public sealed class DiagnosticBag
 {
     private readonly List<Diagnostic> _diagnostics = [];
+    private readonly HashSet<Diagnostic> _parseDiagnostics = new(ReferenceEqualityComparer.Instance);
+    private readonly HashSet<int> _usedExpectErrorDirectiveStarts = [];
+    private bool _reportedUnusedExpectErrorDirectives;
 
     public IReadOnlyList<Diagnostic> Diagnostics => _diagnostics;
 
@@ -41,6 +52,53 @@ public sealed class DiagnosticBag
         if (count < _diagnostics.Count)
         {
             _diagnostics.RemoveRange(count, _diagnostics.Count - count);
+        }
+
+        _parseDiagnostics.RemoveWhere(diagnostic => !_diagnostics.Contains(
+            diagnostic,
+            ReferenceEqualityComparer.Instance));
+    }
+
+    internal void ReplaceWith(IReadOnlyList<Diagnostic> diagnostics)
+    {
+        _diagnostics.Clear();
+        _diagnostics.AddRange(diagnostics);
+        _parseDiagnostics.RemoveWhere(diagnostic => !diagnostics.Contains(
+            diagnostic,
+            ReferenceEqualityComparer.Instance));
+    }
+
+    internal void MarkParseDiagnosticBoundary()
+    {
+        _parseDiagnostics.Clear();
+        foreach (var diagnostic in _diagnostics)
+        {
+            _parseDiagnostics.Add(diagnostic);
+        }
+    }
+
+    internal List<Diagnostic> ExtractParseGrammarDiagnostics()
+    {
+        var extracted = new List<Diagnostic>();
+        for (var index = _diagnostics.Count - 1; index >= 0; index--)
+        {
+            if (_diagnostics[index].Code is
+                1009 or 1029 or 1030 or 1044 or 1070 or 1071 or 1184 or 1231 or 1232 or 1233 or 1234 or 1235 or 1242 or 1243 or 1244 or 1253 or 1258 or 1275 or 1276 or 1319 or 2404 or 2483)
+            {
+                extracted.Add(_diagnostics[index]);
+                _diagnostics.RemoveAt(index);
+            }
+        }
+
+        extracted.Reverse();
+        return extracted;
+    }
+
+    internal void AppendRange(IReadOnlyList<Diagnostic> diagnostics)
+    {
+        if (diagnostics.Count > 0)
+        {
+            _diagnostics.AddRange(diagnostics);
         }
     }
 
@@ -64,139 +122,95 @@ public sealed class DiagnosticBag
         _diagnostics.AddRange(other._diagnostics);
     }
 
-    internal void RemoveSuppressedByComments(SourceText source)
+    internal void RemoveSuppressedByComments(
+        SourceText source,
+        IReadOnlyList<CommentDirective> directives,
+        bool reportUnused)
     {
         if (source.LineCount == 0)
         {
             return;
         }
 
-        HashSet<int>? directiveLines = null;
-        for (var line = 0; line < source.LineCount; line++)
+        Dictionary<int, CommentDirective>? directivesByLine = null;
+        foreach (var directive in directives)
         {
-            var start = source.GetLineStart(line);
-            var nextStart = line + 1 < source.LineCount ? source.GetLineStart(line + 1) : source.Length;
-            var end = nextStart;
-            while (end > start && source[end - 1] is (byte)'\r' or (byte)'\n')
-            {
-                end--;
-            }
-
-            var bytes = source.Bytes[start..end];
-            var directiveBytes = GetDirectiveCommentBytes(bytes);
-            if (directiveBytes.Length == 0)
-            {
-                continue;
-            }
-
-            directiveLines ??= [];
-            directiveLines.Add(line);
+            var line = source.GetLinePosition(directive.Span.Start).Line;
+            directivesByLine ??= [];
+            directivesByLine[line] = directive;
         }
 
-        if (directiveLines is null)
+        if (directivesByLine is not null)
         {
-            return;
-        }
-
-        for (var index = _diagnostics.Count - 1; index >= 0; index--)
-        {
-            var diagnostic = _diagnostics[index];
-            if (!string.Equals(diagnostic.FilePath, source.FilePath, StringComparison.OrdinalIgnoreCase))
+            for (var index = _diagnostics.Count - 1; index >= 0; index--)
             {
-                continue;
-            }
-
-            var diagnosticLine = source.GetLinePosition(diagnostic.Span.Start).Line;
-            for (var line = diagnosticLine - 1; line >= 0; line--)
-            {
-                if (directiveLines.Contains(line))
+                var diagnostic = _diagnostics[index];
+                if (!string.Equals(diagnostic.FilePath, source.FilePath, StringComparison.OrdinalIgnoreCase))
                 {
-                    _diagnostics.RemoveAt(index);
-                    break;
-                }
-
-                if (!IsBlankOrCommentOnlyLine(source, line))
-                {
-                    break;
-                }
-            }
-        }
-    }
-
-    private static ReadOnlySpan<byte> GetDirectiveCommentBytes(ReadOnlySpan<byte> bytes)
-    {
-        var firstNonWhitespace = 0;
-        while (firstNonWhitespace < bytes.Length && bytes[firstNonWhitespace] is (byte)' ' or (byte)'\t')
-        {
-            firstNonWhitespace++;
-        }
-
-        // Preserve block-comment directive support (including multi-line block comments whose
-        // opening line carries the directive).
-        if (firstNonWhitespace + 1 < bytes.Length &&
-            bytes[firstNonWhitespace] == '/' &&
-            bytes[firstNonWhitespace + 1] == '*')
-        {
-            return HasDirectiveMarker(bytes[firstNonWhitespace..])
-                ? bytes[firstNonWhitespace..]
-                : ReadOnlySpan<byte>.Empty;
-        }
-
-        // Line comments may follow code on the same line (for example `cond ? a : // @ts-expect-error`).
-        // Skip quoted strings and templates so directive-like text inside literals is ignored.
-        var inSingle = false;
-        var inDouble = false;
-        var inTemplate = false;
-        for (var i = 0; i < bytes.Length; i++)
-        {
-            var current = bytes[i];
-            if (inSingle || inDouble || inTemplate)
-            {
-                if (current == (byte)'\\')
-                {
-                    i++;
                     continue;
                 }
 
-                if (inSingle && current == (byte)'\'') inSingle = false;
-                else if (inDouble && current == (byte)'"') inDouble = false;
-                else if (inTemplate && current == (byte)'`') inTemplate = false;
-                continue;
-            }
-
-            if (current == (byte)'\'') inSingle = true;
-            else if (current == (byte)'"') inDouble = true;
-            else if (current == (byte)'`') inTemplate = true;
-            else if (current == (byte)'/' && i + 1 < bytes.Length && bytes[i + 1] == '/')
-            {
-                var comment = bytes[i..];
-                return HasDirectiveMarker(comment) ? comment : ReadOnlySpan<byte>.Empty;
-            }
-            else if (current == (byte)'/' && i + 1 < bytes.Length && bytes[i + 1] == '*')
-            {
-                var close = bytes[(i + 2)..].IndexOf("*/"u8);
-                if (close < 0)
+                if (_parseDiagnostics.Contains(diagnostic) &&
+                    diagnostic.Code is not (1009 or 1029 or 1030 or 1044 or 1070 or 1071 or 1184 or 1231 or 1232 or 1233 or 1234 or 1235 or 1242 or 1243 or 1244 or 1253 or 1258 or 1275 or 1276 or 1319 or 2404 or 2483))
                 {
-                    return ReadOnlySpan<byte>.Empty;
+                    continue;
                 }
 
-                var end = i + 2 + close + 2;
-                var comment = bytes[i..end];
-                if (HasDirectiveMarker(comment))
+                var diagnosticLine = source.GetLinePosition(diagnostic.Span.Start).Line;
+                for (var line = diagnosticLine - 1; line >= 0; line--)
                 {
-                    return comment;
-                }
+                    if (directivesByLine.TryGetValue(line, out var directive))
+                    {
+                        if (directive.Kind == CommentDirectiveKind.ExpectError)
+                        {
+                            _usedExpectErrorDirectiveStarts.Add(directive.Span.Start);
+                        }
 
-                i = end - 1;
+                        _diagnostics.RemoveAt(index);
+                        _parseDiagnostics.Remove(diagnostic);
+
+                        break;
+                    }
+
+                    if (!IsBlankOrCommentOnlyLine(source, line))
+                    {
+                        break;
+                    }
+                }
             }
         }
 
-        return ReadOnlySpan<byte>.Empty;
+        if (reportUnused && !_reportedUnusedExpectErrorDirectives && directivesByLine is not null)
+        {
+            _reportedUnusedExpectErrorDirectives = true;
+            var added = false;
+            // Provenance: pinned typescript-go internal/compiler/program.go returns
+            // directivesByLine and reports unused TS2578 entries from that final-per-line map.
+            // An earlier directive overwritten by a later same-line comment is not reported.
+            foreach (var directive in directivesByLine.Values)
+            {
+                if (directive.Kind != CommentDirectiveKind.ExpectError ||
+                    !_usedExpectErrorDirectiveStarts.Add(directive.Span.Start))
+                {
+                    continue;
+                }
+
+                _diagnostics.Add(new Diagnostic(
+                    source.FilePath,
+                    directive.Span,
+                    DiagnosticSeverity.Error,
+                    2578,
+                    DiagnosticMessages.Format(2578)));
+                added = true;
+            }
+
+            if (added)
+            {
+                SortAndDeduplicate();
+            }
+        }
     }
 
-    private static bool HasDirectiveMarker(ReadOnlySpan<byte> commentBytes) =>
-        commentBytes.IndexOf("@ts-ignore"u8) >= 0 ||
-        commentBytes.IndexOf("@ts-expect-error"u8) >= 0;
 
     private static bool IsBlankOrCommentOnlyLine(SourceText source, int line)
     {
@@ -221,8 +235,7 @@ public sealed class DiagnosticBag
 
         var current = source[position];
         var next = position + 1 < end ? source[position + 1] : (byte)0;
-        return current == '*' ||
-            current == '/' && (next == '/' || next == '*');
+        return current == '/' && next == '/';
     }
 
     public void SortAndDeduplicate()

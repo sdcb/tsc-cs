@@ -12,6 +12,11 @@ namespace TypeScriptCS.Compilation;
 
 internal sealed class ModuleGraph
 {
+    private static readonly string[] TypeScriptReferenceExtensions =
+        [".ts", ".tsx", ".d.ts", ".cts", ".d.cts", ".mts", ".d.mts"];
+    private static readonly string[] JavaScriptReferenceExtensions =
+        [".ts", ".tsx", ".d.ts", ".js", ".jsx", ".cts", ".d.cts", ".cjs", ".mts", ".d.mts", ".mjs"];
+
     private static readonly Regex ReferencePathPattern = new(
         "^\\s*///\\s*<reference\\s+path\\s*=\\s*(['\"])(?<path>[^'\"]+)\\1\\s*/>",
         RegexOptions.CultureInvariant | RegexOptions.Multiline);
@@ -22,7 +27,9 @@ internal sealed class ModuleGraph
 
     // Build scans each module's directives once; cache the per-module reference-lib matches so
     // GetReferencedLibraries can reuse them without decoding and rescanning every source file.
-    private static readonly ConditionalWeakTable<SourceModule, string[]> ReferencedLibraries = new();
+    internal readonly record struct LibraryReferenceDirective(string Name, TextSpan Span);
+
+    private static readonly ConditionalWeakTable<SourceModule, LibraryReferenceDirective[]> ReferencedLibraries = new();
 
     private ModuleGraph(ModuleLinkContext context)
     {
@@ -41,6 +48,7 @@ internal sealed class ModuleGraph
         var orderedModules = new List<SourceModule>(expectedModuleCount);
         var queued = new HashSet<string>(expectedModuleCount, comparer);
         var queue = new Queue<string>(project.SourceFiles.Count);
+        var noResolve = project.Options.NoResolve;
         DiagnosticBag? referencePathDiagnostics = null;
 
         var initialPaths = new List<string>(project.SourceFiles.Count);
@@ -67,7 +75,10 @@ internal sealed class ModuleGraph
                 {
                     try
                     {
-                        initialModules[index] = ParseModule(initialPaths[index], resolver);
+                        initialModules[index] = ParseModule(
+                            initialPaths[index],
+                            resolver,
+                            project.TypeDirectiveFiles.Contains(initialPaths[index]));
                     }
                     catch (Exception exception)
                     {
@@ -86,7 +97,10 @@ internal sealed class ModuleGraph
         {
             for (var index = 0; index < initialPaths.Count; index++)
             {
-                initialModules[index] = ParseModule(initialPaths[index], resolver);
+                initialModules[index] = ParseModule(
+                    initialPaths[index],
+                    resolver,
+                    project.TypeDirectiveFiles.Contains(initialPaths[index]));
             }
         }
 
@@ -95,7 +109,7 @@ internal sealed class ModuleGraph
             var module = initialModule!;
             modules[module.FilePath] = module;
             orderedModules.Add(module);
-            ProcessModule(module, queue, queued, resolver, ref referencePathDiagnostics);
+            ProcessModule(module, queue, queued, resolver, project.Options, noResolve, project.Options.NoCheck, ref referencePathDiagnostics);
         }
 
         while (queue.Count > 0)
@@ -109,7 +123,7 @@ internal sealed class ModuleGraph
             var module = ParseModule(filePath, resolver);
             modules[filePath] = module;
             orderedModules.Add(module);
-            ProcessModule(module, queue, queued, resolver, ref referencePathDiagnostics);
+            ProcessModule(module, queue, queued, resolver, project.Options, noResolve, project.Options.NoCheck, ref referencePathDiagnostics);
         }
 
         if (referencePathDiagnostics is not null)
@@ -133,24 +147,39 @@ internal sealed class ModuleGraph
             };
             modules[syntheticPath] = syntheticModule;
             orderedModules.Add(syntheticModule);
-            ReferencedLibraries.AddOrUpdate(syntheticModule, Array.Empty<string>());
+            ReferencedLibraries.AddOrUpdate(syntheticModule, Array.Empty<LibraryReferenceDirective>());
         }
 
         return new ModuleGraph(new ModuleLinkContext(orderedModules, project.Options));
     }
 
-    private static SourceModule ParseModule(string filePath, ModuleResolver resolver)
+    private static SourceModule ParseModule(
+        string filePath,
+        ModuleResolver resolver,
+        bool isTypeDirectiveFile = false)
     {
         var isJson = filePath.EndsWith(".json", StringComparison.OrdinalIgnoreCase);
-        var source = isJson
-            ? SourceText.FromString("export {};\n", filePath)
-            : SourceText.FromFile(filePath, filePath);
         var diagnostics = new DiagnosticBag();
-        var syntax = Parser.ParseSourceFile(source, diagnostics);
+        SourceText source;
+        SourceFileSyntax syntax;
+        if (isJson)
+        {
+            source = SourceText.FromFile(filePath, filePath);
+            JsonModuleParser.Parse(source, diagnostics);
+            var syntheticSource = SourceText.FromString("export {};\n", filePath);
+            syntax = Compiler.ParseSourceFileRobust(syntheticSource, new DiagnosticBag());
+        }
+        else
+        {
+            source = SourceText.FromFile(filePath, filePath);
+            syntax = Compiler.ParseSourceFileRobust(source, diagnostics);
+        }
+
         return new SourceModule(filePath, source, syntax, diagnostics)
         {
             ImpliedNodeFormat = resolver.GetFileModuleFormat(filePath),
             IsJsonFile = isJson,
+            IsTypeDirectiveFile = isTypeDirectiveFile,
         };
     }
 
@@ -159,11 +188,14 @@ internal sealed class ModuleGraph
         Queue<string> queue,
         HashSet<string> queued,
         ModuleResolver resolver,
+        CompilerOptions options,
+        bool noResolve,
+        bool globalNoCheck,
         ref DiagnosticBag? referencePathDiagnostics)
     {
         if (module.IsJsonFile)
         {
-            ReferencedLibraries.AddOrUpdate(module, Array.Empty<string>());
+            ReferencedLibraries.AddOrUpdate(module, Array.Empty<LibraryReferenceDirective>());
             return;
         }
 
@@ -171,9 +203,9 @@ internal sealed class ModuleGraph
         var source = module.Source;
         var syntax = module.Syntax;
         var directiveText = GetReferenceDirectiveText(source, out var hasPath, out var hasLib);
-        if (directiveText is not null && hasPath)
+        if (!noResolve && directiveText is not null && hasPath)
         {
-            foreach (Match match in ReferencePathPattern.Matches(directiveText))
+            foreach (var directive in EnumerateReferencePathDirectiveSpans(source))
             {
                 var directory = Path.GetDirectoryName(filePath);
                 if (string.IsNullOrEmpty(directory))
@@ -181,24 +213,43 @@ internal sealed class ModuleGraph
                     continue;
                 }
 
-                var pathGroup = match.Groups["path"];
-                var pathText = pathGroup.Value;
-                var referencedPath = Path.GetFullPath(Path.Combine(
-                    directory,
-                    pathText.Replace('/', Path.DirectorySeparatorChar)));
-                if (!File.Exists(referencedPath))
+                var resolution = ResolveReferencePath(directory, directive.PathText, options);
+                if (resolution.FilePath is null)
                 {
+                    // Provenance: pinned typescript-go internal/compiler/program.go
+                    // GetIncludeProcessorDiagnostics suppresses per-file include diagnostics when
+                    // SkipTypeChecking sees @ts-nocheck or --noCheck.
+                    if (globalNoCheck || syntax.IsNoCheck)
+                    {
+                        continue;
+                    }
+
                     referencePathDiagnostics ??= new DiagnosticBag();
-                    // Regex indices are UTF-16 code-unit offsets; SourceText spans are UTF-8 bytes.
-                    var utf16Start = pathGroup.Index;
-                    var utf16End = utf16Start + pathGroup.Length;
-                    var start = source.Utf16OffsetToUtf8Offset(utf16Start);
-                    var end = source.Utf16OffsetToUtf8Offset(utf16End);
                     referencePathDiagnostics.ReportError(
                         source,
-                        new TextSpan(start, end - start),
-                        6053,
-                        DiagnosticMessages.Format(6053, pathText.Replace('\\', '/')));
+                        directive.PathSpan,
+                        resolution.Code,
+                        resolution.Message);
+                    continue;
+                }
+
+                var referencedPath = resolution.FilePath;
+                if (HasFileExtension(directive.PathText) &&
+                    string.Equals(
+                        Path.GetFullPath(filePath),
+                        Path.GetFullPath(referencedPath),
+                        OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+                {
+                    if (!globalNoCheck && !syntax.IsNoCheck)
+                    {
+                        referencePathDiagnostics ??= new DiagnosticBag();
+                        referencePathDiagnostics.ReportError(
+                            source,
+                            directive.PathSpan,
+                            1006,
+                            DiagnosticMessages.Format(1006));
+                    }
+
                     continue;
                 }
 
@@ -212,20 +263,23 @@ internal sealed class ModuleGraph
         ReferencedLibraries.AddOrUpdate(
             module,
             directiveText is not null && hasLib
-                ? ExtractReferencedLibraries(directiveText)
-                : Array.Empty<string>());
+                ? ExtractReferencedLibraries(directiveText, source)
+                : Array.Empty<LibraryReferenceDirective>());
 
         var mayContainDynamicImports = source.Bytes.IndexOf("import"u8) >= 0;
+        // Provenance: pinned typescript-go internal/parser/references.go and
+        // internal/compiler/filesparser.go schedule all top-level static module references
+        // before dynamic import()/require() references, independent of source statement order.
         foreach (var statement in syntax.Statements)
         {
             var rawSpecifier = statement switch
             {
-                ImportDeclarationSyntax import => import.ModuleSpecifier,
+                ImportDeclarationSyntax { HasParseError: false } import => import.ModuleSpecifier,
                 ImportEqualsDeclarationSyntax { ModuleReference: ExternalModuleReferenceSyntax { Expression: LiteralExpressionSyntax literal } } => literal.Text,
-                ExportDeclarationSyntax { ModuleSpecifier: not null } export => export.ModuleSpecifier,
+                ExportDeclarationSyntax { ModuleSpecifier: not null, HasParseError: false } export => export.ModuleSpecifier,
                 _ => null,
             };
-            if (rawSpecifier is not null)
+            if (!string.IsNullOrEmpty(rawSpecifier))
             {
                 var specifier = Unquote(rawSpecifier);
                 AddEdge(
@@ -237,14 +291,39 @@ internal sealed class ModuleGraph
                     statement is ImportDeclarationSyntax or ImportEqualsDeclarationSyntax,
                     resolver,
                     queue,
-                    queued);
+                    queued,
+                    noResolve);
             }
+        }
 
-            if (!mayContainDynamicImports)
+        if (!mayContainDynamicImports)
+        {
+            return;
+        }
+
+        // Import type nodes are type-level dependencies and are not dynamic-import calls.
+        // Queue every conditional target selected by an explicit resolution-mode override as
+        // well as the containing file's default mode so the checker can link the resolved binder.
+        var importTypeText = Encoding.UTF8.GetString(source.Bytes);
+        foreach (Match match in Regex.Matches(
+            importTypeText,
+            @"\bimport\s*\(\s*(?<q>['""])(?<spec>(?:\\.|(?!\k<q>).)*)\k<q>",
+            RegexOptions.CultureInvariant))
+        {
+            var rawSpecifier = match.Groups["spec"].Value;
+            var specifier = Unquote(rawSpecifier);
+            foreach (var mode in new[] { ModuleFormat.None, ModuleFormat.EsModule, ModuleFormat.CommonJs })
             {
-                continue;
+                var resolution = noResolve ? null : resolver.Resolve(filePath, specifier, mode);
+                if (resolution is not null && queued.Add(resolution.FilePath))
+                {
+                    queue.Enqueue(resolution.FilePath);
+                }
             }
+        }
 
+        foreach (var statement in syntax.Statements)
+        {
             // Dynamic imports may appear in any expression position, including nested
             // functions, classes, JSX, and initializers.
             foreach (var call in EnumerateDynamicImportCalls(statement))
@@ -263,7 +342,8 @@ internal sealed class ModuleGraph
                     isImport: true,
                     resolver,
                     queue,
-                    queued);
+                    queued,
+                    noResolve);
             }
         }
     }
@@ -277,9 +357,10 @@ internal sealed class ModuleGraph
         bool isImport,
         ModuleResolver resolver,
         Queue<string> queue,
-        HashSet<string> queued)
+        HashSet<string> queued,
+        bool noResolve)
     {
-        var resolution = resolver.Resolve(module.FilePath, specifier);
+        var resolution = noResolve ? null : resolver.Resolve(module.FilePath, specifier);
         module.Edges[node] = new ModuleEdge(
             node,
             rawSpecifier,
@@ -700,6 +781,16 @@ internal sealed class ModuleGraph
 
     internal static IEnumerable<string> EnumerateReferencePathDirectives(SourceText source)
     {
+        foreach (var directive in EnumerateReferencePathDirectiveSpans(source))
+        {
+            yield return directive.PathText;
+        }
+    }
+
+    internal readonly record struct ReferencePathDirective(string PathText, TextSpan PathSpan);
+
+    internal static IEnumerable<ReferencePathDirective> EnumerateReferencePathDirectiveSpans(SourceText source)
+    {
         var directiveText = GetReferenceDirectiveText(source, out var hasPath, out _);
         if (directiveText is null || !hasPath)
         {
@@ -708,9 +799,94 @@ internal sealed class ModuleGraph
 
         foreach (Match match in ReferencePathPattern.Matches(directiveText))
         {
-            yield return match.Groups["path"].Value;
+            var pathGroup = match.Groups["path"];
+            var utf16Start = pathGroup.Index;
+            var utf16End = utf16Start + pathGroup.Length;
+            var start = source.Utf16OffsetToUtf8Offset(utf16Start);
+            var end = source.Utf16OffsetToUtf8Offset(utf16End);
+            yield return new ReferencePathDirective(pathGroup.Value, new TextSpan(start, end - start));
         }
     }
+
+    internal readonly record struct ReferencePathResolution(string? FilePath, int Code, string Message);
+
+    internal static ReferencePathResolution ResolveReferencePath(
+        string directory,
+        string pathText,
+        CompilerOptions options)
+    {
+        // Provenance: pinned typescript-go internal/compiler/fileloader.go
+        // getSourceFileFromReference. Supported extensions depend on allowJs; extensionless
+        // references probe the first supported extension group and otherwise report TS6231.
+        var displayPath = pathText.Replace('\\', '/');
+        var referencedPath = Path.GetFullPath(Path.Combine(
+            directory,
+            pathText.Replace('/', Path.DirectorySeparatorChar)));
+        var supported = options.AllowJs
+            ? JavaScriptReferenceExtensions
+            : TypeScriptReferenceExtensions;
+        var comparison = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+        if (HasFileExtension(referencedPath))
+        {
+            var supportedWithJson = options.EffectiveResolveJsonModule &&
+                referencedPath.EndsWith(".json", comparison);
+            if (!supportedWithJson &&
+                !supported.Any(extension => referencedPath.EndsWith(extension, comparison)))
+            {
+                if (IsJavaScriptFileExtension(referencedPath, comparison))
+                {
+                    return new ReferencePathResolution(
+                        null,
+                        6504,
+                        DiagnosticMessages.Format(6504, displayPath));
+                }
+
+                return new ReferencePathResolution(
+                    null,
+                    6054,
+                    DiagnosticMessages.Format(6054, displayPath, FormatExtensionList(supported)));
+            }
+
+            return File.Exists(referencedPath)
+                ? new ReferencePathResolution(referencedPath, 0, string.Empty)
+                : new ReferencePathResolution(null, 6053, DiagnosticMessages.Format(6053, displayPath));
+        }
+
+        var firstGroup = options.AllowJs
+            ? new[] { ".ts", ".tsx", ".d.ts", ".js", ".jsx" }
+            : new[] { ".ts", ".tsx", ".d.ts" };
+        foreach (var extension in firstGroup)
+        {
+            var candidate = referencedPath + extension;
+            if (File.Exists(candidate))
+            {
+                return new ReferencePathResolution(candidate, 0, string.Empty);
+            }
+        }
+
+        return new ReferencePathResolution(
+            null,
+            6231,
+            DiagnosticMessages.Format(6231, displayPath, FormatExtensionList(supported)));
+    }
+
+    private static bool HasFileExtension(string path)
+    {
+        var slash = path.LastIndexOfAny(['/', '\\']);
+        var baseName = slash >= 0 ? path[(slash + 1)..] : path;
+        return baseName.Contains('.');
+    }
+
+    private static bool IsJavaScriptFileExtension(string path, StringComparison comparison) =>
+        path.EndsWith(".js", comparison) ||
+        path.EndsWith(".jsx", comparison) ||
+        path.EndsWith(".cjs", comparison) ||
+        path.EndsWith(".mjs", comparison);
+
+    private static string FormatExtensionList(IReadOnlyList<string> extensions) =>
+        "'" + string.Join("', '", extensions) + "'";
 
     internal static IReadOnlyList<string> GetReferencedLibraries(IEnumerable<SourceModule> modules)
     {
@@ -718,22 +894,27 @@ internal sealed class ModuleGraph
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var module in modules)
         {
-            if (!ReferencedLibraries.TryGetValue(module, out var moduleLibraries))
+            foreach (var directive in GetReferencedLibraryDirectives(module))
             {
-                moduleLibraries = ScanReferencedLibraries(module.Source);
-                ReferencedLibraries.AddOrUpdate(module, moduleLibraries);
-            }
-
-            foreach (var name in moduleLibraries)
-            {
-                if (!string.IsNullOrWhiteSpace(name) && seen.Add(name))
+                if (!string.IsNullOrWhiteSpace(directive.Name) && seen.Add(directive.Name))
                 {
-                    libraries.Add(name);
+                    libraries.Add(directive.Name);
                 }
             }
         }
 
         return libraries;
+    }
+
+    internal static IReadOnlyList<LibraryReferenceDirective> GetReferencedLibraryDirectives(SourceModule module)
+    {
+        if (!ReferencedLibraries.TryGetValue(module, out var directives))
+        {
+            directives = ScanReferencedLibraries(module.Source);
+            ReferencedLibraries.AddOrUpdate(module, directives);
+        }
+
+        return directives;
     }
 
     private static string? GetReferenceDirectiveText(SourceText source, out bool hasPath, out bool hasLib)
@@ -759,23 +940,26 @@ internal sealed class ModuleGraph
         return source.ToString(new TextSpan(0, source.Length));
     }
 
-    private static string[] ScanReferencedLibraries(SourceText source)
+    private static LibraryReferenceDirective[] ScanReferencedLibraries(SourceText source)
     {
         var directiveText = GetReferenceDirectiveText(source, out _, out var hasLib);
         return directiveText is not null && hasLib
-            ? ExtractReferencedLibraries(directiveText)
-            : Array.Empty<string>();
+            ? ExtractReferencedLibraries(directiveText, source)
+            : Array.Empty<LibraryReferenceDirective>();
     }
 
-    private static string[] ExtractReferencedLibraries(string directiveText)
+    private static LibraryReferenceDirective[] ExtractReferencedLibraries(string directiveText, SourceText source)
     {
-        List<string>? libraries = null;
+        List<LibraryReferenceDirective>? libraries = null;
         foreach (Match match in ReferenceLibPattern.Matches(directiveText))
         {
+            var group = match.Groups["lib"];
+            var start = source.Utf16OffsetToUtf8Offset(group.Index);
+            var end = source.Utf16OffsetToUtf8Offset(group.Index + group.Length);
             libraries ??= [];
-            libraries.Add(match.Groups["lib"].Value);
+            libraries.Add(new LibraryReferenceDirective(group.Value, new TextSpan(start, end - start)));
         }
 
-        return libraries is null ? Array.Empty<string>() : libraries.ToArray();
+        return libraries is null ? Array.Empty<LibraryReferenceDirective>() : libraries.ToArray();
     }
 }

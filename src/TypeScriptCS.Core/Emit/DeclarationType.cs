@@ -4,7 +4,10 @@ namespace TypeScriptCS.Emit;
 
 internal abstract record DeclaredType;
 
-internal sealed record SyntaxDeclaredType(TypeSyntax Syntax, bool MapSource = true) : DeclaredType;
+internal sealed record SyntaxDeclaredType(
+    TypeSyntax Syntax,
+    bool MapSource = true,
+    IReadOnlyDictionary<string, string>? Renames = null) : DeclaredType;
 
 internal sealed record NamedDeclaredType(
     string Name,
@@ -18,15 +21,19 @@ internal sealed record NamedDeclaredType(
 
 internal sealed record ModuleNamespaceDeclaredType(SourceFileSyntax File) : DeclaredType;
 
+internal sealed record PromiseDeclaredType(DeclaredType ElementType) : DeclaredType;
+
 internal sealed record UniqueSymbolDeclaredType(
     string SymbolName,
     SourceFileSyntax? SourceFile = null) : DeclaredType;
 
 internal sealed record KeywordDeclaredType(string Keyword) : DeclaredType;
 
-internal sealed record ArrayDeclaredType(DeclaredType ElementType) : DeclaredType;
+internal sealed record ArrayDeclaredType(DeclaredType ElementType, bool IsReadonly = false) : DeclaredType;
 
-internal sealed record TupleDeclaredType(IReadOnlyList<DeclaredType> Types) : DeclaredType;
+internal sealed record TupleDeclaredType(
+    IReadOnlyList<DeclaredType> Types,
+    IReadOnlyList<bool>? OptionalElements = null) : DeclaredType;
 
 internal sealed record ObjectDeclaredType(IReadOnlyList<DeclaredProperty> Properties) : DeclaredType;
 
@@ -37,7 +44,13 @@ internal sealed record IntersectionDeclaredType(IReadOnlyList<DeclaredType> Type
 internal sealed record FunctionDeclaredType(
     IReadOnlyList<TypeParameterSyntax> TypeParameters,
     IReadOnlyList<ParameterSyntax> Parameters,
-    DeclaredType ReturnType) : DeclaredType;
+    DeclaredType ReturnType,
+    bool IsConstructor = false,
+    bool IsAbstract = false,
+    IReadOnlyList<DeclaredType?>? ParameterTypes = null) : DeclaredType;
+
+internal sealed record OverloadedFunctionDeclaredType(
+    IReadOnlyList<FunctionDeclaredType> Signatures) : DeclaredType;
 
 internal sealed record DeclaredProperty(
     string Name,
@@ -47,7 +60,9 @@ internal sealed record DeclaredProperty(
     bool ReuseTypeAnnotation = false,
     string? NonSerializablePropertyName = null,
     TypeSyntax? AnnotationSyntax = null,
-    bool MapNameNode = true);
+    bool MapNameNode = true,
+    bool IsMethod = false,
+    bool IsReadonly = false);
 
 internal static class DeclaredBindingPattern
 {
@@ -104,6 +119,15 @@ internal static class DeclaredBindingPattern
                     Write(writer, element.Name);
                 }
 
+                if (DeclarationEmitter.HasTrailingCommaBeforeClosing(
+                        objectPattern.Source,
+                        objectPattern.Elements[^1].Span,
+                        objectPattern.Span,
+                        '}'))
+                {
+                    writer.Write(',');
+                }
+
                 writer.Write(" }");
                 break;
             case ArrayBindingPatternSyntax arrayPattern:
@@ -127,6 +151,16 @@ internal static class DeclaredBindingPattern
                     }
 
                     Write(writer, element.Name);
+                }
+
+                if (arrayPattern.Elements.Count > 0 &&
+                    DeclarationEmitter.HasTrailingCommaBeforeClosing(
+                        arrayPattern.Source,
+                        arrayPattern.Elements[^1].Span,
+                        arrayPattern.Span,
+                        ']'))
+                {
+                    writer.Write(',');
                 }
 
                 writer.Write(']');
@@ -213,7 +247,8 @@ internal static class DeclaredBindingPattern
 internal sealed class DeclaredTypePrinter(
     CodeWriter writer,
     TypePrinter typePrinter,
-    Func<NamedDeclaredType, string>? resolveNamedType = null)
+    Func<NamedDeclaredType, string>? resolveNamedType = null,
+    Func<ModuleNamespaceDeclaredType, string>? resolveModuleNamespaceType = null)
 {
     public void Print(TypeSyntax syntax, TypePrintContext? context = null) => typePrinter.Print(syntax, context);
 
@@ -222,13 +257,18 @@ internal sealed class DeclaredTypePrinter(
         switch (type)
         {
             case SyntaxDeclaredType syntax:
+                var syntaxContext = syntax.Renames is { Count: > 0 }
+                    ? (context is null
+                        ? new TypePrintContext { Renames = new Dictionary<string, string>(syntax.Renames, StringComparer.Ordinal) }
+                        : context.WithRenames(syntax.Renames))
+                    : context;
                 if (syntax.MapSource)
                 {
-                    typePrinter.Print(syntax.Syntax, context);
+                    typePrinter.Print(syntax.Syntax, syntaxContext);
                 }
                 else
                 {
-                    typePrinter.PrintSynthesized(syntax.Syntax, context);
+                    typePrinter.PrintSynthesized(syntax.Syntax, syntaxContext);
                 }
 
                 break;
@@ -256,6 +296,14 @@ internal sealed class DeclaredTypePrinter(
                 }
 
                 break;
+            case ModuleNamespaceDeclaredType moduleNamespace:
+                writer.Write(resolveModuleNamespaceType?.Invoke(moduleNamespace) ?? "typeof import(\"\")");
+                break;
+            case PromiseDeclaredType promise:
+                writer.Write("Promise<");
+                Print(promise.ElementType, context);
+                writer.Write('>');
+                break;
             case UniqueSymbolDeclaredType:
                 // Inferred unique-symbol values widen to `symbol` during declaration serialization
                 // when the declaration itself is not the unique-symbol declaration.
@@ -265,7 +313,12 @@ internal sealed class DeclaredTypePrinter(
                 writer.Write(keyword.Keyword);
                 break;
             case ArrayDeclaredType array:
-                if (array.ElementType is UnionDeclaredType or FunctionDeclaredType)
+                if (array.IsReadonly)
+                {
+                    writer.Write("readonly ");
+                }
+
+                if (NeedsParenthesesInArrayElement(array.ElementType))
                 {
                     writer.Write('(');
                     Print(array.ElementType, context);
@@ -287,7 +340,24 @@ internal sealed class DeclaredTypePrinter(
                         writer.Write(", ");
                     }
 
-                    Print(tuple.Types[i], context);
+                    var optional = tuple.OptionalElements is { } optionalElements &&
+                        i < optionalElements.Count &&
+                        optionalElements[i];
+                    if (optional && NeedsParenthesesInOptionalTupleElement(tuple.Types[i]))
+                    {
+                        writer.Write('(');
+                        Print(tuple.Types[i], context);
+                        writer.Write(')');
+                    }
+                    else
+                    {
+                        Print(tuple.Types[i], context);
+                    }
+
+                    if (optional)
+                    {
+                        writer.Write('?');
+                    }
                 }
 
                 writer.Write(']');
@@ -303,7 +373,17 @@ internal sealed class DeclaredTypePrinter(
                         writer.Write(" | ");
                     }
 
-                    Print(union.Types[i], context);
+                    var member = union.Types[i];
+                    if (NeedsParenthesesInUnion(member))
+                    {
+                        writer.Write('(');
+                        Print(member, context);
+                        writer.Write(')');
+                    }
+                    else
+                    {
+                        Print(member, context);
+                    }
                 }
 
                 break;
@@ -316,7 +396,7 @@ internal sealed class DeclaredTypePrinter(
                     }
 
                     var member = intersection.Types[i];
-                    if (member is UnionDeclaredType or FunctionDeclaredType)
+                    if (NeedsParenthesesInIntersection(member))
                     {
                         writer.Write('(');
                         Print(member, context);
@@ -330,6 +410,16 @@ internal sealed class DeclaredTypePrinter(
 
                 break;
             case FunctionDeclaredType function:
+                if (function.IsConstructor)
+                {
+                    if (function.IsAbstract)
+                    {
+                        writer.Write("abstract ");
+                    }
+
+                    writer.Write("new ");
+                }
+
                 var functionContext = typePrinter.PrintTypeParameters(function.TypeParameters, context);
                 writer.Write('(');
                 for (var i = 0; i < function.Parameters.Count; i++)
@@ -352,7 +442,13 @@ internal sealed class DeclaredTypePrinter(
                     }
 
                     writer.Write(": ");
-                    if (parameter.Type is not null)
+                    if (function.ParameterTypes is { } parameterTypes &&
+                        i < parameterTypes.Count &&
+                        parameterTypes[i] is { } convertedParameterType)
+                    {
+                        Print(convertedParameterType, functionContext);
+                    }
+                    else if (parameter.Type is not null)
                     {
                         typePrinter.Print(parameter.Type, functionContext);
                     }
@@ -373,6 +469,34 @@ internal sealed class DeclaredTypePrinter(
         }
     }
 
+    private static bool NeedsParenthesesInArrayElement(DeclaredType type) =>
+        type is UnionDeclaredType or IntersectionDeclaredType or FunctionDeclaredType or
+        SyntaxDeclaredType
+        {
+            Syntax: UnionTypeSyntax or IntersectionTypeSyntax or FunctionTypeSyntax or ConditionalTypeSyntax,
+        };
+
+    private static bool NeedsParenthesesInOptionalTupleElement(DeclaredType type) =>
+        type is UnionDeclaredType or IntersectionDeclaredType or FunctionDeclaredType or
+        SyntaxDeclaredType
+        {
+            Syntax: UnionTypeSyntax or IntersectionTypeSyntax or FunctionTypeSyntax or ConditionalTypeSyntax,
+        };
+
+    private static bool NeedsParenthesesInUnion(DeclaredType type) =>
+        type is FunctionDeclaredType or
+        SyntaxDeclaredType
+        {
+            Syntax: FunctionTypeSyntax or ConditionalTypeSyntax,
+        };
+
+    private static bool NeedsParenthesesInIntersection(DeclaredType type) =>
+        type is UnionDeclaredType or FunctionDeclaredType or
+        SyntaxDeclaredType
+        {
+            Syntax: UnionTypeSyntax or FunctionTypeSyntax or ConditionalTypeSyntax,
+        };
+
     private void PrintObject(ObjectDeclaredType objectType, TypePrintContext? context)
     {
         if (objectType.Properties.Count == 0)
@@ -386,6 +510,11 @@ internal sealed class DeclaredTypePrinter(
         writer.Indent();
         foreach (var property in objectType.Properties)
         {
+            if (property.IsReadonly)
+            {
+                writer.Write("readonly ");
+            }
+
             if (property.NameNode is not null && property.MapNameNode)
             {
                 typePrinter.PrintSourceName(property.NameNode);
@@ -398,6 +527,57 @@ internal sealed class DeclaredTypePrinter(
             if (property.Optional)
             {
                 writer.Write('?');
+            }
+
+            if (property.IsMethod && property.Type is FunctionDeclaredType methodType)
+            {
+                var methodContext = typePrinter.PrintTypeParameters(methodType.TypeParameters, context);
+                writer.Write('(');
+                for (var i = 0; i < methodType.Parameters.Count; i++)
+                {
+                    if (i > 0)
+                    {
+                        writer.Write(", ");
+                    }
+
+                    var parameter = methodType.Parameters[i];
+                    if (parameter.IsRest)
+                    {
+                        writer.Write("...");
+                    }
+
+                    DeclaredBindingPattern.Write(writer, parameter.Name);
+                    if (parameter.IsOptional || parameter.Initializer is not null)
+                    {
+                        writer.Write('?');
+                    }
+
+                    writer.Write(": ");
+                    if (methodType.ParameterTypes is { } methodParameterTypes &&
+                        i < methodParameterTypes.Count &&
+                        methodParameterTypes[i] is { } convertedMethodParameterType)
+                    {
+                        Print(convertedMethodParameterType, methodContext);
+                    }
+                    else if (parameter.Type is not null)
+                    {
+                        typePrinter.Print(parameter.Type, methodContext);
+                    }
+                    else if (parameter.Initializer is null &&
+                             parameter.Name is ObjectBindingPatternSyntax or ArrayBindingPatternSyntax)
+                    {
+                        Print(DeclaredBindingPattern.InferType(parameter.Name), methodContext);
+                    }
+                    else
+                    {
+                        writer.Write("any");
+                    }
+                }
+
+                writer.Write("): ");
+                Print(methodType.ReturnType, methodContext);
+                writer.WriteLine(";");
+                continue;
             }
 
             writer.Write(": ");

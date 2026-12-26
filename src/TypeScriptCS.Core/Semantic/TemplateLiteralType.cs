@@ -203,9 +203,11 @@ internal static class TemplateLiteralFormatting
         return new LiteralType(new ExpressionSyntaxValue(rawText), PrimitiveType.BigInt);
     }
 
-    public static string GetStringLiteralValue(LiteralType literal)
+    public static string GetStringLiteralValue(LiteralType literal) =>
+        GetStringLiteralText(literal.Value);
+
+    private static string GetStringLiteralText(string raw)
     {
-        var raw = literal.Value;
         if (raw.Length >= 2 && raw[0] == '"' && raw[^1] == '"')
         {
             var decoded = JsStringLiteralDecoder.DecodeQuoted(JsStringCodec.FromUtf16String(raw));
@@ -233,10 +235,10 @@ internal static class TemplateLiteralFormatting
 
         return literal.BaseType.DisplayName switch
         {
-            "string" => GetStringLiteralValue(literal),
-            "number" => FormatNumberLiteral(literal.Value),
-            "bigint" => FormatBigIntValue(literal.Value),
-            "boolean" => literal.Value,
+            "string" => GetStringLiteralText(literal.UnderlyingValue ?? literal.Value),
+            "number" => FormatNumberLiteral(literal.UnderlyingValue ?? literal.Value),
+            "bigint" => FormatBigIntValue(literal.UnderlyingValue ?? literal.Value),
+            "boolean" => literal.UnderlyingValue ?? literal.Value,
             _ => string.Empty,
         };
     }
@@ -322,7 +324,7 @@ internal static class TemplateLiteralFormatting
         return true;
     }
 
-    private static bool TryParseNumberLiteral(string rawText, out double value)
+    internal static bool TryParseNumberLiteral(string rawText, out double value)
     {
         value = 0;
         var text = rawText.Replace("_", string.Empty, StringComparison.Ordinal);
@@ -381,7 +383,7 @@ internal static class TemplateLiteralFormatting
         return double.TryParse(sign < 0 ? "-" + text : text, NumberStyles.Float, CultureInfo.InvariantCulture, out value);
     }
 
-    private static string FormatJsNumber(double value)
+    internal static string FormatJsNumber(double value)
     {
         if (double.IsNaN(value))
         {
@@ -406,7 +408,9 @@ internal static class TemplateLiteralFormatting
         var abs = Math.Abs(value);
         if (abs >= 1e-6 && abs < 1e21)
         {
-            if (Math.Truncate(value) == value && abs <= long.MaxValue)
+            // Provenance: pinned typescript-go internal/jsnum/string.go Number.String
+            // uses the exact integer fast path only for the safe-integer range.
+            if (Math.Truncate(value) == value && abs <= 9007199254740991d)
             {
                 return ((long)value).ToString(CultureInfo.InvariantCulture);
             }
@@ -421,6 +425,191 @@ internal static class TemplateLiteralFormatting
         }
 
         return NormalizeJsExponent(value.ToString("R", CultureInfo.InvariantCulture));
+    }
+
+    // Provenance: pinned typescript-go internal/jsnum/jsnum.go Number.Exponentiate.
+    internal static double Exponentiate(double left, double right)
+    {
+        if (((left == 1d || left == -1d) && double.IsInfinity(right)) ||
+            (left == 1d && double.IsNaN(right)))
+        {
+            return double.NaN;
+        }
+
+        if (left >= long.MinValue &&
+            left <= long.MaxValue &&
+            left == Math.Truncate(left) &&
+            right >= 0 &&
+            right <= long.MaxValue &&
+            right == Math.Truncate(right) &&
+            !double.IsInfinity(right))
+        {
+            var magnitude = right * Math.Log2(Math.Abs(left));
+            if (magnitude > 53 && magnitude <= Math.Log2(double.MaxValue))
+            {
+                // Match Go's int64 conversion at the +2^63 boundary used by the
+                // pinned typescript-go jsnum.Exponentiate implementation.
+                var integerBase = left >= 9223372036854775808d
+                    ? long.MinValue
+                    : (long)left;
+                var exact = BigInteger.Pow(new BigInteger(integerBase), (int)right);
+                return (double)exact;
+            }
+        }
+
+        return GoPow(left, right);
+    }
+
+    // Provenance: pinned Go runtime math/pow.go pow implementation, used by
+    // typescript-go internal/jsnum Number.Exponentiate. The explicit edge cases
+    // above match ECMAScript's differences from Go for (-1)**Infinity and 1**NaN.
+    private static double GoPow(double x, double y)
+    {
+        if (y == 0 || x == 1)
+        {
+            return 1;
+        }
+
+        if (y == 1)
+        {
+            return x;
+        }
+
+        if (double.IsNaN(x) || double.IsNaN(y))
+        {
+            return double.NaN;
+        }
+
+        if (x == 0)
+        {
+            if (y < 0)
+            {
+                return IsNegativeZero(x) && IsOddInt(y)
+                    ? double.NegativeInfinity
+                    : double.PositiveInfinity;
+            }
+
+            if (y > 0)
+            {
+                return IsNegativeZero(x) && IsOddInt(y) ? x : 0;
+            }
+        }
+
+        if (double.IsInfinity(y))
+        {
+            if (x == -1)
+            {
+                return 1;
+            }
+
+            return (Math.Abs(x) < 1) == double.IsPositiveInfinity(y) ? 0 : double.PositiveInfinity;
+        }
+
+        if (double.IsInfinity(x))
+        {
+            if (double.IsNegativeInfinity(x))
+            {
+                return GoPow(1 / x, -y);
+            }
+
+            if (y < 0)
+            {
+                return 0;
+            }
+
+            if (y > 0)
+            {
+                return double.PositiveInfinity;
+            }
+        }
+
+        if (y == 0.5)
+        {
+            return Math.Sqrt(x);
+        }
+
+        if (y == -0.5)
+        {
+            return 1 / Math.Sqrt(x);
+        }
+
+        var absY = Math.Abs(y);
+        var yi = Math.Truncate(absY);
+        var yf = absY - yi;
+        if (yf != 0 && x < 0)
+        {
+            return double.NaN;
+        }
+
+        if (yi >= 9223372036854775808d)
+        {
+            if (x == -1)
+            {
+                return 1;
+            }
+
+            return (Math.Abs(x) < 1) == (y > 0) ? 0 : double.PositiveInfinity;
+        }
+
+        var a1 = 1.0;
+        var ae = 0;
+        if (yf != 0)
+        {
+            if (yf > 0.5)
+            {
+                yf -= 1;
+                yi += 1;
+            }
+
+            a1 = Math.Exp(yf * Math.Log(x));
+        }
+
+        var xe = Math.ILogB(Math.Abs(x)) + 1;
+        var x1 = Math.ScaleB(x, -xe);
+        for (var i = (long)yi; i != 0; i >>= 1)
+        {
+            if (xe < -4096 || xe > 4096)
+            {
+                ae += xe;
+                break;
+            }
+
+            if ((i & 1) != 0)
+            {
+                a1 *= x1;
+                ae += xe;
+            }
+
+            x1 *= x1;
+            xe <<= 1;
+            if (x1 < 0.5)
+            {
+                x1 += x1;
+                xe--;
+            }
+        }
+
+        if (y < 0)
+        {
+            a1 = 1 / a1;
+            ae = -ae;
+        }
+
+        return Math.ScaleB(a1, ae);
+    }
+
+    private static bool IsNegativeZero(double value) =>
+        value == 0 && BitConverter.DoubleToInt64Bits(value) < 0;
+
+    private static bool IsOddInt(double value)
+    {
+        if (Math.Abs(value) >= 9007199254740992d)
+        {
+            return false;
+        }
+
+        var integer = Math.Truncate(value);
+        return integer == value && ((long)integer & 1) != 0;
     }
 
     private static string ExpandExponent(string text)
@@ -640,6 +829,13 @@ internal static class TemplateLiteralTypes
 
                     text.Append(spanTexts[i + 1]);
                 }
+                else if (type is DeferredType)
+                {
+                    newTypes.Add(type);
+                    newTexts.Add(text.ToString());
+                    text.Clear();
+                    text.Append(spanTexts[i + 1]);
+                }
                 else if (IsGenericIndexType(type) || IsPatternLiteralPlaceholderType(type))
                 {
                     newTypes.Add(type);
@@ -689,13 +885,21 @@ internal static class TemplateLiteralTypes
         (TypeFlagsClassifier.GetFlags(type) & TypeFlags.Never) != 0;
 
     private static bool IsDistributivePlaceholder(TsType type) =>
-        type is UnionType { Types.Count: > 0 } or PrimitiveType { DisplayName: "boolean" };
+        type is UnionType { Types.Count: > 0 } or
+            PrimitiveType { DisplayName: "boolean" } or
+            EnumType { IsNumeric: true, HasUnknownValues: false, KnownNumericValues.Count: > 0 };
 
     private static IReadOnlyList<TsType> ExpandDistributivePlaceholder(TsType type) => type switch
     {
         UnionType union => union.Types,
         PrimitiveType { DisplayName: "boolean" } =>
             [TemplateLiteralFormatting.CreateBooleanLiteral(false), TemplateLiteralFormatting.CreateBooleanLiteral(true)],
+        EnumType { IsNumeric: true, HasUnknownValues: false, KnownNumericValues.Count: > 0 } enumType =>
+            enumType.KnownNumericValues
+                .Select(static value => (TsType)new LiteralType(
+                    new ExpressionSyntaxValue(TemplateLiteralFormatting.FormatJsNumber(value)),
+                    PrimitiveType.Number))
+                .ToArray(),
         _ => [type],
     };
 
@@ -720,6 +924,10 @@ internal static class TemplateLiteralTypes
             else if (type is PrimitiveType { DisplayName: "boolean" })
             {
                 factor = 2;
+            }
+            else if (type is EnumType { IsNumeric: true, HasUnknownValues: false, KnownNumericValues.Count: > 0 } enumType)
+            {
+                factor = enumType.KnownNumericValues.Count;
             }
 
             if (factor == 0)

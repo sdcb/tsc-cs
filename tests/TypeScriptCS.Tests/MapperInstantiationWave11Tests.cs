@@ -53,7 +53,7 @@ public sealed class MapperInstantiationWave11Tests
         const string source = """
             type Box<T> = { value: T };
             type Project<T> = { [K in keyof T]: Box<T[K]> };
-            type At<T> = T["a"];
+            type At<T extends { a: unknown }> = T["a"];
             type ExpectedProject = { a: Box<string>; b: Box<number> };
             type WrongProject = { a: Box<number>; b: Box<number> };
             """;

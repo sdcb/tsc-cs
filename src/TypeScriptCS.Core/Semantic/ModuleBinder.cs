@@ -108,7 +108,8 @@ internal static class ModuleScopeVarScanner
     {
         for (var i = 0; i < statements.Count; i++)
         {
-            if (VisitForPrivateVar(statements[i], isDirect: true, isGlobalScript, isAmbientScope))
+            if (CanContainHoistedVarDeclarations(statements[i]) &&
+                VisitForPrivateVar(statements[i], isDirect: true, isGlobalScript, isAmbientScope))
             {
                 return true;
             }
@@ -125,7 +126,23 @@ internal static class ModuleScopeVarScanner
     {
         for (var i = 0; i < statements.Count; i++)
         {
-            Visit(statements[i], isDirect: true, isGlobalScript, isAmbientScope, results);
+            var statement = statements[i];
+            if (statement is VariableStatementSyntax variableStatement &&
+                variableStatement.DeclarationList.DeclarationKind == SyntaxKind.VarKeyword)
+            {
+                foreach (var declaration in variableStatement.DeclarationList.Declarations)
+                {
+                    results.Add(new ModuleScopedVarDeclaration(
+                        declaration,
+                        variableStatement.Modifiers,
+                        IsDeclarationVisible: true,
+                        IsDirectVariableStatement: true));
+                }
+            }
+            else if (CanContainHoistedVarDeclarations(statement))
+            {
+                Visit(statement, isDirect: true, isGlobalScript, isAmbientScope, results);
+            }
         }
     }
 
@@ -150,104 +167,105 @@ internal static class ModuleScopeVarScanner
         bool isAmbientScope,
         List<ModuleScopedVarDeclaration> results)
     {
-        switch (statement)
+        var pending = new Stack<(StatementSyntax Statement, bool IsDirect)>();
+        pending.Push((statement, isDirect));
+        while (pending.Count > 0)
         {
-            case VariableStatementSyntax variableStatement
-                when variableStatement.DeclarationList.DeclarationKind == SyntaxKind.VarKeyword:
-                foreach (var declaration in variableStatement.DeclarationList.Declarations)
-                {
-                    results.Add(new ModuleScopedVarDeclaration(
-                        declaration,
-                        variableStatement.Modifiers,
-                        IsDeclarationVisible: isDirect,
-                        IsDirectVariableStatement: isDirect));
-                }
-
-                break;
-            case ForStatementSyntax forStatement:
-                if (forStatement.InitializerDeclaration is { DeclarationKind: SyntaxKind.VarKeyword } forInitializer)
-                {
-                    AddForInitializer(
-                        forInitializer,
-                        isDirect && (isGlobalScript || isAmbientScope),
-                        results);
-                }
-
-                Visit(forStatement.Statement, isDirect: false, isGlobalScript, isAmbientScope, results);
-                break;
-            case ForInStatementSyntax forInStatement:
-                if (forInStatement.InitializerDeclaration is { DeclarationKind: SyntaxKind.VarKeyword } forInInitializer)
-                {
-                    AddForInitializer(
-                        forInInitializer,
-                        isDirect && (isGlobalScript || isAmbientScope),
-                        results,
-                        isForInInitializer: true);
-                }
-
-                Visit(forInStatement.Statement, isDirect: false, isGlobalScript, isAmbientScope, results);
-                break;
-            case ForOfStatementSyntax forOfStatement:
-                if (forOfStatement.InitializerDeclaration is { DeclarationKind: SyntaxKind.VarKeyword } forOfInitializer)
-                {
-                    AddForInitializer(
-                        forOfInitializer,
-                        isDirect && (isGlobalScript || isAmbientScope),
-                        results);
-                }
-
-                Visit(forOfStatement.Statement, isDirect: false, isGlobalScript, isAmbientScope, results);
-                break;
-            case BlockSyntax block:
-                foreach (var child in block.Statements)
-                {
-                    Visit(child, isDirect: false, isGlobalScript, isAmbientScope, results);
-                }
-
-                break;
-            case IfStatementSyntax ifStatement:
-                Visit(ifStatement.ThenStatement, isDirect: false, isGlobalScript, isAmbientScope, results);
-                if (ifStatement.ElseStatement is not null)
-                {
-                    Visit(ifStatement.ElseStatement, isDirect: false, isGlobalScript, isAmbientScope, results);
-                }
-
-                break;
-            case WhileStatementSyntax whileStatement:
-                Visit(whileStatement.Statement, isDirect: false, isGlobalScript, isAmbientScope, results);
-                break;
-            case DoStatementSyntax doStatement:
-                Visit(doStatement.Statement, isDirect: false, isGlobalScript, isAmbientScope, results);
-                break;
-            case WithStatementSyntax withStatement:
-                Visit(withStatement.Statement, isDirect: false, isGlobalScript, isAmbientScope, results);
-                break;
-            case LabeledStatementSyntax labeledStatement:
-                Visit(labeledStatement.Statement, isDirect: false, isGlobalScript, isAmbientScope, results);
-                break;
-            case TryStatementSyntax tryStatement:
-                Visit(tryStatement.TryBlock, isDirect: false, isGlobalScript, isAmbientScope, results);
-                if (tryStatement.CatchClause is { } catchClause)
-                {
-                    Visit(catchClause.Block, isDirect: false, isGlobalScript, isAmbientScope, results);
-                }
-
-                if (tryStatement.FinallyBlock is { } finallyBlock)
-                {
-                    Visit(finallyBlock, isDirect: false, isGlobalScript, isAmbientScope, results);
-                }
-
-                break;
-            case SwitchStatementSyntax switchStatement:
-                foreach (var clause in switchStatement.CaseBlock.Clauses)
-                {
-                    foreach (var child in clause.Statements)
+            var (current, currentIsDirect) = pending.Pop();
+            switch (current)
+            {
+                case VariableStatementSyntax variableStatement
+                    when variableStatement.DeclarationList.DeclarationKind == SyntaxKind.VarKeyword:
+                    foreach (var declaration in variableStatement.DeclarationList.Declarations)
                     {
-                        Visit(child, isDirect: false, isGlobalScript, isAmbientScope, results);
+                        results.Add(new ModuleScopedVarDeclaration(
+                            declaration,
+                            variableStatement.Modifiers,
+                            IsDeclarationVisible: currentIsDirect,
+                            IsDirectVariableStatement: currentIsDirect));
                     }
-                }
 
-                break;
+                    break;
+                case ForStatementSyntax forStatement:
+                    if (forStatement.InitializerDeclaration is { DeclarationKind: SyntaxKind.VarKeyword } forInitializer)
+                    {
+                        AddForInitializer(
+                            forInitializer,
+                            currentIsDirect && (isGlobalScript || isAmbientScope),
+                            results);
+                    }
+
+                    pending.Push((forStatement.Statement, false));
+                    break;
+                case ForInStatementSyntax forInStatement:
+                    if (forInStatement.InitializerDeclaration is { DeclarationKind: SyntaxKind.VarKeyword } forInInitializer)
+                    {
+                        AddForInitializer(
+                            forInInitializer,
+                            currentIsDirect && (isGlobalScript || isAmbientScope),
+                            results,
+                            isForInInitializer: true);
+                    }
+
+                    pending.Push((forInStatement.Statement, false));
+                    break;
+                case ForOfStatementSyntax forOfStatement:
+                    if (forOfStatement.InitializerDeclaration is { DeclarationKind: SyntaxKind.VarKeyword } forOfInitializer)
+                    {
+                        AddForInitializer(
+                            forOfInitializer,
+                            currentIsDirect && (isGlobalScript || isAmbientScope),
+                            results);
+                    }
+
+                    pending.Push((forOfStatement.Statement, false));
+                    break;
+                case BlockSyntax block:
+                    PushStatements(pending, block.Statements);
+                    break;
+                case IfStatementSyntax ifStatement:
+                    if (ifStatement.ElseStatement is not null)
+                    {
+                        pending.Push((ifStatement.ElseStatement, false));
+                    }
+
+                    pending.Push((ifStatement.ThenStatement, false));
+                    break;
+                case WhileStatementSyntax whileStatement:
+                    pending.Push((whileStatement.Statement, false));
+                    break;
+                case DoStatementSyntax doStatement:
+                    pending.Push((doStatement.Statement, false));
+                    break;
+                case WithStatementSyntax withStatement:
+                    pending.Push((withStatement.Statement, false));
+                    break;
+                case LabeledStatementSyntax labeledStatement:
+                    pending.Push((labeledStatement.Statement, false));
+                    break;
+                case TryStatementSyntax tryStatement:
+                    if (tryStatement.FinallyBlock is { } finallyBlock)
+                    {
+                        pending.Push((finallyBlock, false));
+                    }
+
+                    if (tryStatement.CatchClause is { } catchClause)
+                    {
+                        pending.Push((catchClause.Block, false));
+                    }
+
+                    pending.Push((tryStatement.TryBlock, false));
+                    break;
+                case SwitchStatementSyntax switchStatement:
+                    for (var clauseIndex = switchStatement.CaseBlock.Clauses.Count - 1;
+                         clauseIndex >= 0;
+                         clauseIndex--)
+                    {
+                        PushStatements(pending, switchStatement.CaseBlock.Clauses[clauseIndex].Statements);
+                    }
+
+                    break;
+            }
         }
     }
 
@@ -257,86 +275,101 @@ internal static class ModuleScopeVarScanner
         bool isGlobalScript,
         bool isAmbientScope)
     {
-        switch (statement)
+        var pending = new Stack<(StatementSyntax Statement, bool IsDirect)>();
+        pending.Push((statement, isDirect));
+        while (pending.Count > 0)
         {
-            case VariableStatementSyntax variableStatement
-                when variableStatement.DeclarationList.DeclarationKind == SyntaxKind.VarKeyword:
-                return !isDirect;
-            case ForStatementSyntax forStatement:
-                if (forStatement.InitializerDeclaration is { DeclarationKind: SyntaxKind.VarKeyword } &&
-                    !(isDirect && (isGlobalScript || isAmbientScope)))
-                {
-                    return true;
-                }
-
-                return VisitForPrivateVar(forStatement.Statement, isDirect: false, isGlobalScript, isAmbientScope);
-            case ForInStatementSyntax forInStatement:
-                if (forInStatement.InitializerDeclaration is { DeclarationKind: SyntaxKind.VarKeyword } &&
-                    !(isDirect && (isGlobalScript || isAmbientScope)))
-                {
-                    return true;
-                }
-
-                return VisitForPrivateVar(forInStatement.Statement, isDirect: false, isGlobalScript, isAmbientScope);
-            case ForOfStatementSyntax forOfStatement:
-                if (forOfStatement.InitializerDeclaration is { DeclarationKind: SyntaxKind.VarKeyword } &&
-                    !(isDirect && (isGlobalScript || isAmbientScope)))
-                {
-                    return true;
-                }
-
-                return VisitForPrivateVar(forOfStatement.Statement, isDirect: false, isGlobalScript, isAmbientScope);
-            case BlockSyntax block:
-                foreach (var child in block.Statements)
-                {
-                    if (VisitForPrivateVar(child, isDirect: false, isGlobalScript, isAmbientScope))
+            var (current, currentIsDirect) = pending.Pop();
+            switch (current)
+            {
+                case VariableStatementSyntax variableStatement
+                    when variableStatement.DeclarationList.DeclarationKind == SyntaxKind.VarKeyword:
+                    return !currentIsDirect;
+                case ForStatementSyntax forStatement:
+                    if (forStatement.InitializerDeclaration is { DeclarationKind: SyntaxKind.VarKeyword } &&
+                        !(currentIsDirect && (isGlobalScript || isAmbientScope)))
                     {
                         return true;
                     }
-                }
 
-                return false;
-            case IfStatementSyntax ifStatement:
-                return VisitForPrivateVar(ifStatement.ThenStatement, isDirect: false, isGlobalScript, isAmbientScope) ||
-                       ifStatement.ElseStatement is not null &&
-                       VisitForPrivateVar(ifStatement.ElseStatement, isDirect: false, isGlobalScript, isAmbientScope);
-            case WhileStatementSyntax whileStatement:
-                return VisitForPrivateVar(whileStatement.Statement, isDirect: false, isGlobalScript, isAmbientScope);
-            case DoStatementSyntax doStatement:
-                return VisitForPrivateVar(doStatement.Statement, isDirect: false, isGlobalScript, isAmbientScope);
-            case WithStatementSyntax withStatement:
-                return VisitForPrivateVar(withStatement.Statement, isDirect: false, isGlobalScript, isAmbientScope);
-            case LabeledStatementSyntax labeledStatement:
-                return VisitForPrivateVar(labeledStatement.Statement, isDirect: false, isGlobalScript, isAmbientScope);
-            case TryStatementSyntax tryStatement:
-                if (VisitForPrivateVar(tryStatement.TryBlock, isDirect: false, isGlobalScript, isAmbientScope))
-                {
-                    return true;
-                }
-
-                if (tryStatement.CatchClause is { } catchClause &&
-                    VisitForPrivateVar(catchClause.Block, isDirect: false, isGlobalScript, isAmbientScope))
-                {
-                    return true;
-                }
-
-                return tryStatement.FinallyBlock is not null &&
-                       VisitForPrivateVar(tryStatement.FinallyBlock, isDirect: false, isGlobalScript, isAmbientScope);
-            case SwitchStatementSyntax switchStatement:
-                foreach (var clause in switchStatement.CaseBlock.Clauses)
-                {
-                    foreach (var child in clause.Statements)
+                    pending.Push((forStatement.Statement, false));
+                    break;
+                case ForInStatementSyntax forInStatement:
+                    if (forInStatement.InitializerDeclaration is { DeclarationKind: SyntaxKind.VarKeyword } &&
+                        !(currentIsDirect && (isGlobalScript || isAmbientScope)))
                     {
-                        if (VisitForPrivateVar(child, isDirect: false, isGlobalScript, isAmbientScope))
-                        {
-                            return true;
-                        }
+                        return true;
                     }
-                }
 
-                return false;
-            default:
-                return false;
+                    pending.Push((forInStatement.Statement, false));
+                    break;
+                case ForOfStatementSyntax forOfStatement:
+                    if (forOfStatement.InitializerDeclaration is { DeclarationKind: SyntaxKind.VarKeyword } &&
+                        !(currentIsDirect && (isGlobalScript || isAmbientScope)))
+                    {
+                        return true;
+                    }
+
+                    pending.Push((forOfStatement.Statement, false));
+                    break;
+                case BlockSyntax block:
+                    PushStatements(pending, block.Statements);
+                    break;
+                case IfStatementSyntax ifStatement:
+                    if (ifStatement.ElseStatement is not null)
+                    {
+                        pending.Push((ifStatement.ElseStatement, false));
+                    }
+
+                    pending.Push((ifStatement.ThenStatement, false));
+                    break;
+                case WhileStatementSyntax whileStatement:
+                    pending.Push((whileStatement.Statement, false));
+                    break;
+                case DoStatementSyntax doStatement:
+                    pending.Push((doStatement.Statement, false));
+                    break;
+                case WithStatementSyntax withStatement:
+                    pending.Push((withStatement.Statement, false));
+                    break;
+                case LabeledStatementSyntax labeledStatement:
+                    pending.Push((labeledStatement.Statement, false));
+                    break;
+                case TryStatementSyntax tryStatement:
+                    if (tryStatement.FinallyBlock is { } finallyBlock)
+                    {
+                        pending.Push((finallyBlock, false));
+                    }
+
+                    if (tryStatement.CatchClause is { } catchClause)
+                    {
+                        pending.Push((catchClause.Block, false));
+                    }
+
+                    pending.Push((tryStatement.TryBlock, false));
+                    break;
+                case SwitchStatementSyntax switchStatement:
+                    for (var clauseIndex = switchStatement.CaseBlock.Clauses.Count - 1;
+                         clauseIndex >= 0;
+                         clauseIndex--)
+                    {
+                        PushStatements(pending, switchStatement.CaseBlock.Clauses[clauseIndex].Statements);
+                    }
+
+                    break;
+            }
+        }
+
+        return false;
+    }
+
+    private static void PushStatements(
+        Stack<(StatementSyntax Statement, bool IsDirect)> pending,
+        IReadOnlyList<StatementSyntax> statements)
+    {
+        for (var index = statements.Count - 1; index >= 0; index--)
+        {
+            pending.Push((statements[index], false));
         }
     }
 
@@ -958,7 +991,7 @@ internal sealed class ModuleLinkContext
             var statement = statements[i];
             var rawSpecifier = statement switch
             {
-                ImportDeclarationSyntax import => import.ModuleSpecifier,
+                ImportDeclarationSyntax { HasParseError: false } import => import.ModuleSpecifier,
                 ImportEqualsDeclarationSyntax
                 {
                     ModuleReference: ExternalModuleReferenceSyntax
@@ -966,10 +999,10 @@ internal sealed class ModuleLinkContext
                         Expression: LiteralExpressionSyntax literal,
                     },
                 } => literal.Text,
-                ExportDeclarationSyntax { ModuleSpecifier: not null } export => export.ModuleSpecifier,
+                ExportDeclarationSyntax { ModuleSpecifier: not null, HasParseError: false } export => export.ModuleSpecifier,
                 _ => null,
             };
-            if (rawSpecifier is null)
+            if (string.IsNullOrEmpty(rawSpecifier))
             {
                 continue;
             }
@@ -1202,7 +1235,7 @@ internal sealed class ModuleLinkContext
         }
     }
 
-    private static void ReportCrossFileNamespaceMerges(IReadOnlyList<ModuleBinder> binders)
+    private void ReportCrossFileNamespaceMerges(IReadOnlyList<ModuleBinder> binders)
     {
         List<ModuleBinder>? scriptBinders = null;
         for (var i = 0; i < binders.Count; i++)
@@ -1252,11 +1285,16 @@ internal sealed class ModuleLinkContext
             var statements = binder.Module.Syntax.Statements;
             for (var statementIndex = 0; statementIndex < statements.Count; statementIndex++)
             {
-                if (statements[statementIndex] is ModuleDeclarationSyntax
-                    {
-                        Keyword: not SyntaxKind.GlobalKeyword,
-                        Name: IdentifierNameSyntax namespaceName,
-                    } &&
+                if (statements[statementIndex] is ModuleDeclarationSyntax namespaceDeclaration &&
+                    namespaceDeclaration.Keyword != SyntaxKind.GlobalKeyword &&
+                    namespaceDeclaration.Name is IdentifierNameSyntax namespaceName &&
+                    !binder.Module.IsAmbientContext &&
+                    !binder.Module.IsDeclarationFile &&
+                    (namespaceDeclaration.Modifiers & SyntaxModifiers.Declare) == 0 &&
+                    namespaceDeclaration.ModuleBlock is { } namespaceBlock &&
+                    SymbolFlagsAdapter.IsInstantiatedNamespace(
+                        namespaceBlock.Statements,
+                        Options.PreserveConstEnums == true || Options.EffectiveIsolatedModules) &&
                     otherValueNames.Contains(namespaceName.Value))
                 {
                     binder.Module.Diagnostics.ReportError(
@@ -1473,10 +1511,14 @@ internal sealed partial class ModuleBinder
                     break;
                 case ModuleDeclarationSyntax { Keyword: not SyntaxKind.GlobalKeyword, Name: IdentifierNameSyntax namespaceName } moduleDeclaration
                     when NamespaceDeclarationSyntaxHelpers.GetModuleBlock(moduleDeclaration) is { } namespaceBlock:
+                    var (suppressTypeExports, suppressValueExports) =
+                        GetTopLevelMixedNamespaceExportSuppression(moduleDeclaration, namespaceName.Value);
                     RegisterNamespaceDeclarations(
                         [namespaceName.Value],
                         namespaceBlock,
-                        _module.IsAmbientContext || (moduleDeclaration.Modifiers & SyntaxModifiers.Declare) != 0);
+                        _module.IsAmbientContext || (moduleDeclaration.Modifiers & SyntaxModifiers.Declare) != 0,
+                        suppressSharedTypeExports: suppressTypeExports,
+                        suppressSharedValueExports: suppressValueExports);
                     break;
             }
         }
@@ -1618,7 +1660,9 @@ internal sealed partial class ModuleBinder
                         NamespaceValueSymbols.Add(namespaceValue);
                     }
 
-                    var isInstantiatedNamespace = SymbolFlagsAdapter.IsInstantiatedNamespace(moduleBlock.Statements);
+                    var isInstantiatedNamespace = SymbolFlagsAdapter.IsInstantiatedNamespace(
+                        moduleBlock.Statements,
+                        Context.Options.PreserveConstEnums == true || Context.Options.EffectiveIsolatedModules);
                     if (RegisterValue(
                             namespaceValue,
                             namespaceName.Span,
@@ -1722,8 +1766,7 @@ internal sealed partial class ModuleBinder
 
                     break;
                 case ModuleDeclarationSyntax { Keyword: not SyntaxKind.GlobalKeyword, Name: IdentifierNameSyntax namespaceName } moduleDeclaration
-                    when NamespaceDeclarationSyntaxHelpers.GetModuleBlock(moduleDeclaration) is { } namespaceBlock &&
-                         SymbolFlagsAdapter.IsInstantiatedNamespace(namespaceBlock.Statements):
+                    when NamespaceDeclarationSyntaxHelpers.GetModuleBlock(moduleDeclaration) is not null:
                     AddValueExportDeclaration(
                         namespaceName.Value,
                         namespaceName.Span,
@@ -2148,7 +2191,13 @@ internal sealed partial class ModuleBinder
         var exportedProperties = new List<TsProperty>();
         try
         {
-            using var document = JsonDocument.Parse(File.ReadAllBytes(_module.FilePath));
+            using var document = JsonDocument.Parse(
+                File.ReadAllBytes(_module.FilePath),
+                new JsonDocumentOptions
+                {
+                    AllowTrailingCommas = true,
+                    CommentHandling = JsonCommentHandling.Skip,
+                });
             rootType = ConvertJsonType(document.RootElement, 0);
             if (document.RootElement.ValueKind == JsonValueKind.Object)
             {
@@ -2267,7 +2316,7 @@ internal sealed partial class ModuleBinder
                 continue;
             }
 
-            ValidateImportClause(import);
+            var importClauseHasGrammarError = ValidateImportClause(import);
             ValidateImportAttributes(import, import.ImportAttributes);
             if (!_module.Edges.TryGetValue(import, out var edge))
             {
@@ -2373,11 +2422,13 @@ internal sealed partial class ModuleBinder
             var validateTarget = target.Syntax.IsExternalModule;
             if (import.DefaultImport is { } defaultImport)
             {
+                var useNode20ModuleExports = ShouldUseNode20ModuleExportsDefault(target);
+                var defaultImportedName = useNode20ModuleExports ? "module.exports" : "default";
                 var exposeNamespaceValue = ShouldExposeTypeOnlyNamespaceValue(targetBinder, "default", defaultImport.Value);
                 var defaultValueAlias = BindAlias(
                     defaultImport.Value,
                     defaultImport.Span,
-                    "default",
+                    defaultImportedName,
                     import.IsTypeOnly && !exposeNamespaceValue,
                     targetBinder,
                     registerValue: !ShouldUseGlobalFallbackForImportedType(targetBinder, "default", defaultImport.Value));
@@ -2391,21 +2442,21 @@ internal sealed partial class ModuleBinder
                 ImportBindings.Add(new ImportBindingInfo(
                     edge,
                     target,
-                    "default",
+                    defaultImportedName,
                     defaultImport.Value,
                     defaultImport.Span,
                     import.IsTypeOnly,
                     IsDefault: true,
                     IsNamespace: false,
                     wrapNodeCjsDefault));
-                if (validateTarget)
+                if (validateTarget && !importClauseHasGrammarError)
                 {
                     ImportValidations.Add(new ImportValidation(
                         edge,
                         target,
-                        "default",
+                        defaultImportedName,
                         defaultImport.Span,
-                        IsDefault: true,
+                        IsDefault: !useNode20ModuleExports,
                         defaultValueAlias,
                         LocalName: defaultImport.Value));
                 }
@@ -2439,21 +2490,26 @@ internal sealed partial class ModuleBinder
             {
                 var specifier = namedImports[namedIndex];
                 var isTypeOnly = import.IsTypeOnly || specifier.IsTypeOnly;
+                var importedName = GetModuleExportName(specifier.ImportedName);
+                if (importedName == "default" && ShouldUseNode20ModuleExportsDefault(target))
+                {
+                    importedName = "module.exports";
+                }
                 var exposeNamespaceValue = ShouldExposeTypeOnlyNamespaceValue(
                     targetBinder,
-                    specifier.ImportedName.Value,
+                    importedName,
                     specifier.LocalName.Value);
                 var alias = BindAlias(
                     specifier.LocalName.Value,
                     specifier.LocalName.Span,
-                    specifier.ImportedName.Value,
+                    importedName,
                     isTypeOnly && !exposeNamespaceValue,
                     targetBinder,
                     registerValue: !ShouldUseGlobalFallbackForImportedType(
                         targetBinder,
-                        specifier.ImportedName.Value,
+                        importedName,
                         specifier.LocalName.Value));
-                var wrapNodeCjsDefault = specifier.ImportedName.Value == "default" && ShouldWrapNodeCjsDefault(target, isTypeOnly);
+                var wrapNodeCjsDefault = importedName == "default" && ShouldWrapNodeCjsDefault(target, isTypeOnly);
                 if (wrapNodeCjsDefault)
                 {
                     alias.UseNodeCjsDefaultWrapper = true;
@@ -2463,16 +2519,16 @@ internal sealed partial class ModuleBinder
                 ImportBindings.Add(new ImportBindingInfo(
                     edge,
                     target,
-                    specifier.ImportedName.Value,
+                    importedName,
                     specifier.LocalName.Value,
                     specifier.Span,
                     isTypeOnly,
                     IsDefault: false,
                     IsNamespace: false,
                     wrapNodeCjsDefault));
-                if (validateTarget)
+                if (validateTarget && !importClauseHasGrammarError)
                 {
-                    ImportValidations.Add(new ImportValidation(edge, target, specifier.ImportedName.Value, specifier.ImportedName.Span, IsDefault: false));
+                    ImportValidations.Add(new ImportValidation(edge, target, importedName, specifier.ImportedName.Span, IsDefault: false));
                 }
             }
         }
@@ -2958,11 +3014,11 @@ internal sealed partial class ModuleBinder
         attributes is not null &&
         GetResolutionModeOverride(attributes, reportErrors: false) != ModuleFormat.None;
 
-    private void ValidateImportClause(ImportDeclarationSyntax import)
+    private bool ValidateImportClause(ImportDeclarationSyntax import)
     {
         if (!import.IsDeferred)
         {
-            return;
+            return false;
         }
 
         // Provenance: pinned typescript-go internal/checker/grammarchecks.go
@@ -2971,19 +3027,22 @@ internal sealed partial class ModuleBinder
         if (import.DefaultImport is not null)
         {
             Report(span, 18058, DiagnosticMessages.Format(18058));
-            return;
+            return true;
         }
 
         if (import.HasNamedImportsClause || import.NamedImports.Count > 0)
         {
             Report(span, 18059, DiagnosticMessages.Format(18059));
-            return;
+            return true;
         }
 
         if (Context.Options.Module != "esnext" && Context.Options.Module != "preserve")
         {
             Report(span, 18060, DiagnosticMessages.Format(18060));
+            return true;
         }
+
+        return false;
     }
 
     private bool ShouldReportEsmCjsMismatch(SourceModule target) =>
@@ -2999,6 +3058,39 @@ internal sealed partial class ModuleBinder
         target.ImpliedNodeFormat == ModuleFormat.CommonJs &&
         target.Syntax.IsExternalModule &&
         !HasExportEqualsAssignment(target.Syntax);
+
+    private bool ShouldUseNode20ModuleExportsDefault(SourceModule target) =>
+        Context.Options.Module is "node20" or "nodenext" &&
+        _module.ImpliedNodeFormat == ModuleFormat.CommonJs &&
+        target.ImpliedNodeFormat == ModuleFormat.EsModule &&
+        target.Syntax.IsExternalModule &&
+        DeclaresModuleExportsExport(target.Syntax);
+
+    private static bool DeclaresModuleExportsExport(SourceFileSyntax syntax)
+    {
+        foreach (var statement in syntax.Statements)
+        {
+            if (statement is not ExportDeclarationSyntax
+                {
+                    ModuleSpecifier: null,
+                    IsTypeOnly: false,
+                } export)
+            {
+                continue;
+            }
+
+            foreach (var specifier in export.NamedExports)
+            {
+                if (!specifier.IsTypeOnly &&
+                    GetModuleExportName(specifier.ExportedName) == "module.exports")
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
 
     private bool ShouldWrapNodeCjsDefaultForReExport(ModuleExportDirective directive) =>
         directive.ImportedName == "default" &&
@@ -3092,6 +3184,25 @@ internal sealed partial class ModuleBinder
 
     private static bool IsJsonModuleTarget(SourceModule target) =>
         target.IsJsonFile || IsJsonDeclarationFileName(target.FilePath);
+
+    private static string GetModuleExportName(NameSyntax name)
+    {
+        if (name is LiteralNameSyntax { Kind: SyntaxKind.StringLiteral } literal)
+        {
+            var decoded = JsStringLiteralDecoder.DecodeQuoted(literal.Source.Slice(literal.Span));
+            if (decoded.IsValid)
+            {
+                return decoded.Value;
+            }
+
+            var raw = literal.Value;
+            return raw.Length >= 2 && (raw[0] == '\'' || raw[0] == '"') && raw[^1] == raw[0]
+                ? raw[1..^1]
+                : raw;
+        }
+
+        return name.Value;
+    }
 
     private static bool IsJsonDeclarationFileName(string filePath)
     {
@@ -3202,10 +3313,15 @@ internal sealed partial class ModuleBinder
 
         (string InputExtension, string OutputExtension)[] candidates =
         [
-            (".ts", ".js"),
-            (".tsx", string.Equals(Context.Options.Jsx, "preserve", StringComparison.OrdinalIgnoreCase) && Context.Options.HasExplicitJsx ? ".jsx" : ".js"),
             (".mts", ".mjs"),
+            (".ts", ".js"),
             (".cts", ".cjs"),
+            (".mjs", ".mjs"),
+            (".js", ".js"),
+            (".cjs", ".cjs"),
+            (".tsx", string.Equals(Context.Options.Jsx, "preserve", StringComparison.OrdinalIgnoreCase) && Context.Options.HasExplicitJsx ? ".jsx" : ".js"),
+            (".jsx", ".jsx"),
+            (".json", ".json"),
         ];
         foreach (var (inputExtension, outputExtension) in candidates)
         {
@@ -3305,6 +3421,29 @@ internal sealed partial class ModuleBinder
                         binding.NodeSpan,
                         1484,
                         DiagnosticMessages.Format(1484, binding.LocalName));
+                }
+            }
+        }
+
+        if (verbatim && cjsEmit && !_module.IsAmbientContext)
+        {
+            foreach (var statement in _module.Syntax.Statements)
+            {
+                var modifiers = statement switch
+                {
+                    VariableStatementSyntax variable => variable.Modifiers,
+                    FunctionDeclarationSyntax function => function.Modifiers,
+                    ClassDeclarationSyntax @class => @class.Modifiers,
+                    EnumDeclarationSyntax @enum => @enum.Modifiers,
+                    ModuleDeclarationSyntax module => module.Modifiers,
+                    _ => SyntaxModifiers.None,
+                };
+                if ((modifiers & SyntaxModifiers.Export) != 0 &&
+                    (modifiers & SyntaxModifiers.Declare) == 0 &&
+                    (statement is not ModuleDeclarationSyntax moduleDeclaration ||
+                     IsInstantiatedNamespaceDeclaration(moduleDeclaration)))
+                {
+                    Report(statement.Span, 1287, DiagnosticMessages.Format(1287));
                 }
             }
         }
@@ -3541,6 +3680,20 @@ internal sealed partial class ModuleBinder
         return false;
     }
 
+    private static bool IsInstantiatedNamespaceDeclaration(ModuleDeclarationSyntax declaration)
+    {
+        if (declaration.Keyword == SyntaxKind.GlobalKeyword)
+        {
+            return false;
+        }
+
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // checkModuleDeclaration only reports TS1287 for non-ambient namespaces with a
+        // ValueModule symbol whose isInstantiatedModule state is Instantiated.
+        return NamespaceDeclarationSyntaxHelpers.GetModuleBlock(declaration) is not { } block ||
+            HasInstantiatedNamespaceMembers(block);
+    }
+
     public void BindExports()
     {
         var statements = _module.Syntax.Statements;
@@ -3586,8 +3739,8 @@ internal sealed partial class ModuleBinder
 
                     LocalExports.Add(new LocalExportDirective(
                         specifier,
-                        specifier.LocalName.Value,
-                        specifier.ExportedName.Value,
+                        GetModuleExportName(specifier.LocalName),
+                        GetModuleExportName(specifier.ExportedName),
                         export.IsTypeOnly || specifier.IsTypeOnly,
                         specifier.LocalName.Span));
                 }
@@ -3600,7 +3753,13 @@ internal sealed partial class ModuleBinder
                 continue;
             }
 
-            ValidateTypeScriptExtensionImport(edge, export.IsTypeOnly, isEmittable: !export.IsTypeOnly);
+            ValidateTypeScriptExtensionImport(
+                edge,
+                export.IsTypeOnly,
+                isEmittable: !export.IsTypeOnly &&
+                    (!export.HasNamedExportsClause ||
+                     export.NamedExports.Count > 0 ||
+                     export.NamespaceExport is not null));
 
             var target = ResolveEdgeTarget(edge);
             if (target is null)
@@ -3624,20 +3783,39 @@ internal sealed partial class ModuleBinder
             var targetBinder = target.Binder;
             if (export.NamespaceExport is { } namespaceExport)
             {
+                if (HasExportEqualsAssignment(target.Syntax))
+                {
+                    Report(
+                        edge.SpecifierSpan,
+                        2498,
+                        DiagnosticMessages.Format(2498, Quote(target.ModuleId)));
+                    continue;
+                }
+
+                var exportName = GetModuleExportName(namespaceExport);
                 if (!export.IsTypeOnly && ShouldReportVerbatimCjsSyntax())
                 {
                     ReportVerbatimCjsSyntax(namespaceExport.Span);
                 }
 
-                var namespaceSymbol = new NamespaceValueSymbol(targetBinder, namespaceExport.Value, namespaceExport.Span, export.IsTypeOnly);
+                var namespaceSymbol = new NamespaceValueSymbol(targetBinder, exportName, namespaceExport.Span, export.IsTypeOnly);
                 namespaceSymbol.Type = namespaceSymbol.NamespaceType is { } namespaceType ? namespaceType : ErrorType.Instance;
                 namespaceSymbol.IsTypeResolved = true;
-                AddDirectExport(namespaceExport.Value, typeSymbol: null, namespaceSymbol, export.IsTypeOnly);
+                AddDirectExport(exportName, typeSymbol: null, namespaceSymbol, export.IsTypeOnly);
                 continue;
             }
 
-            if (export.NamedExports.Count == 0)
+            if (export.NamedExports.Count == 0 && !export.HasNamedExportsClause)
             {
+                if (HasExportEqualsAssignment(target.Syntax))
+                {
+                    Report(
+                        edge.SpecifierSpan,
+                        2498,
+                        DiagnosticMessages.Format(2498, Quote(target.ModuleId)));
+                    continue;
+                }
+
                 StarExports.Add(new StarExportDirective(targetBinder, edge.RawSpecifier, export.Span, export.IsTypeOnly));
                 continue;
             }
@@ -3655,8 +3833,8 @@ internal sealed partial class ModuleBinder
                 ModuleExports.Add(new ModuleExportDirective(
                     targetBinder,
                     edge.Specifier,
-                    specifier.LocalName.Value,
-                    specifier.ExportedName.Value,
+                    GetModuleExportName(specifier.LocalName),
+                    GetModuleExportName(specifier.ExportedName),
                     isTypeOnly,
                     specifier));
             }
@@ -3768,6 +3946,19 @@ internal sealed partial class ModuleBinder
             var existingType = _module.Types.GetValueOrDefault(identifier.Value);
             if (existingValue is not null || existingType is not null)
             {
+                var valueIsTypeOnlyAlias =
+                    existingValue is ImportedValueSymbol { IsTypeOnlyImport: true } or
+                    NamespaceValueSymbol { IsTypeOnlyImport: true };
+                if (Context.Options.EffectiveVerbatimModuleSyntax &&
+                    (existingValue is null || valueIsTypeOnlyAlias) &&
+                    existingType is not null)
+                {
+                    Report(
+                        identifier.Span,
+                        1284,
+                        DiagnosticMessages.Format(1284, identifier.Value));
+                }
+
                 // `export default TypeAlias;` exports the type-only binding when no value exists.
                 // Keep both faces for merged declarations (for example interface plus value).
                 AddDirectExport(
@@ -4102,6 +4293,7 @@ internal sealed partial class ModuleBinder
     public void ValidateBindings()
     {
         ValidateNamespaceAliasConflicts();
+        ValidateMergedNamespaceStaticMemberConflicts();
 
         if (_entityImportValidations is not null)
         {
@@ -4203,15 +4395,74 @@ internal sealed partial class ModuleBinder
         }
 
         ValidateIsolatedAndVerbatimSyntax();
+        foreach (var edge in _module.Edges.Values)
+        {
+            if (edge.Node is CallExpressionSyntax)
+            {
+                ValidateTypeScriptExtensionImport(edge, isTypeOnly: false, isEmittable: true);
+            }
+        }
+
         ValidateModuleCallInterop();
 
         if (_localExports is not null)
         {
+            var verbatim = Context.Options.EffectiveVerbatimModuleSyntax;
             foreach (var directive in _localExports)
             {
                 if (!DeclaresLocally(directive.LocalName))
                 {
                     Report(directive.Span, 2304, DiagnosticMessages.Format(2304, directive.LocalName));
+                    continue;
+                }
+
+                if (_module.IsAmbientContext || directive.IsTypeOnly || !Context.Options.EffectiveIsolatedModules)
+                {
+                    continue;
+                }
+
+                var typeSymbol = _module.Types.GetValueOrDefault(directive.LocalName);
+                var valueSymbol = _module.Values.GetValueOrDefault(directive.LocalName);
+                if (typeSymbol is null && valueSymbol is null)
+                {
+                    continue;
+                }
+
+                var classification = valueSymbol is null
+                    ? new AliasValueClassification(HasValueMeaning: false, HasTypeOnlyValueAlias: false)
+                    : ClassifyLocalValueSymbol(valueSymbol, new HashSet<ModuleBinder>());
+                var isType = !classification.HasValueMeaning;
+                var typeOnlyAlias = classification.HasTypeOnlyValueAlias ||
+                    valueSymbol is ImportedValueSymbol { IsTypeOnlyImport: true } or
+                        NamespaceValueSymbol { IsTypeOnlyImport: true };
+                if (!isType && !typeOnlyAlias)
+                {
+                    continue;
+                }
+
+                // Provenance: pinned typescript-go internal/checker/checker.go
+                // checkAliasSymbol ExportSpecifier branch. With isolatedModules, a same-file
+                // `import type` alias may be re-exported without `export type`; verbatim module
+                // syntax always reports, using TS1205 for a type-only declaration and TS1448
+                // when a type-only alias still has a value meaning.
+                if (!verbatim && typeOnlyAlias)
+                {
+                    continue;
+                }
+
+                var flagName = verbatim
+                    ? "verbatimModuleSyntax"
+                    : "isolatedModules";
+                if (isType)
+                {
+                    Report(directive.Span, 1205, DiagnosticMessages.Format(1205, flagName));
+                }
+                else
+                {
+                    Report(
+                        directive.Span,
+                        1448,
+                        DiagnosticMessages.Format(1448, directive.LocalName, flagName));
                 }
             }
         }
@@ -4221,7 +4472,11 @@ internal sealed partial class ModuleBinder
             foreach (var directive in _moduleExports)
             {
                 var result = directive.Target.ResolveExportCore(directive.ImportedName, new HashSet<ExportLookupKey>());
-                if (result.Status != ExportLookupStatus.Found)
+                var canUseSyntheticDefault =
+                    directive.ImportedName == "default" &&
+                    !directive.IsTypeOnly &&
+                    directive.Target.CanHaveSyntheticDefault();
+                if (result.Status != ExportLookupStatus.Found && !canUseSyntheticDefault)
                 {
                     Report(
                         directive.Specifier.LocalName.Span,
@@ -4264,6 +4519,123 @@ internal sealed partial class ModuleBinder
             }
         }
     }
+
+    private void ValidateMergedNamespaceStaticMemberConflicts()
+    {
+        foreach (var pair in _module.Values)
+        {
+            var value = pair.Value;
+            var classDeclaration = value.ClassDeclaration ??
+                (value.DeclarationTypeSymbol as ClassSymbol)?.Declaration;
+            var enumDeclarations = value.EnumDeclarations.Count > 0
+                ? value.EnumDeclarations
+                : value.DeclarationTypeSymbol is EnumSymbol enumSymbol
+                    ? enumSymbol.AllDeclarations
+                    : [];
+            if (classDeclaration is null && enumDeclarations.Count == 0)
+            {
+                continue;
+            }
+
+            var namespaceBinders = new List<ModuleBinder>();
+            if (_nestedNamespaceBindersByName is not null &&
+                _nestedNamespaceBindersByName.TryGetValue(pair.Key, out var localNamespaceBinder))
+            {
+                namespaceBinders.Add(localNamespaceBinder);
+            }
+
+            foreach (var mergedNamespace in value.MergedNamespaceValues)
+            {
+                if (mergedNamespace.Type is ModuleNamespaceType mergedNamespaceType &&
+                    !namespaceBinders.Contains(mergedNamespaceType.Target))
+                {
+                    namespaceBinders.Add(mergedNamespaceType.Target);
+                }
+            }
+
+            if (namespaceBinders.Count == 0)
+            {
+                continue;
+            }
+
+            var staticMembers = new Dictionary<string, TextSpan>(StringComparer.Ordinal);
+            if (classDeclaration is not null)
+            {
+                foreach (var member in classDeclaration.Members)
+                {
+                    switch (member)
+                    {
+                        case PropertyDeclarationSyntax property when
+                            (property.Modifiers & SyntaxModifiers.Static) != 0:
+                            staticMembers.TryAdd(ModuleGraph.Unquote(property.Name.Value), property.Name.Span);
+                            break;
+                        case MethodDeclarationSyntax method when
+                            (method.Modifiers & SyntaxModifiers.Static) != 0:
+                            staticMembers.TryAdd(ModuleGraph.Unquote(method.Name.Value), method.Name.Span);
+                            break;
+                        case GetAccessorDeclarationSyntax getter when
+                            (getter.Modifiers & SyntaxModifiers.Static) != 0:
+                            staticMembers.TryAdd(ModuleGraph.Unquote(getter.Name.Value), getter.Name.Span);
+                            break;
+                        case SetAccessorDeclarationSyntax setter when
+                            (setter.Modifiers & SyntaxModifiers.Static) != 0:
+                            staticMembers.TryAdd(ModuleGraph.Unquote(setter.Name.Value), setter.Name.Span);
+                            break;
+                    }
+                }
+            }
+
+            foreach (var declaration in enumDeclarations)
+            {
+                foreach (var member in declaration.Members)
+                {
+                    staticMembers.TryAdd(ModuleGraph.Unquote(member.Name.Value), member.Name.Span);
+                }
+            }
+
+            if (staticMembers.Count == 0)
+            {
+                continue;
+            }
+
+            foreach (var namespaceBinder in namespaceBinders)
+            {
+                if (!ReferenceEquals(namespaceBinder.Module.Source, _module.Source))
+                {
+                    continue;
+                }
+
+                foreach (var exportName in namespaceBinder.GetNamedExportNames())
+                {
+                    if (!staticMembers.TryGetValue(exportName, out var staticSpan))
+                    {
+                        continue;
+                    }
+
+                    var exportLookup = namespaceBinder.ResolveExportCore(
+                        exportName,
+                        new HashSet<ExportLookupKey>());
+                    if (exportLookup.Status != ExportLookupStatus.Found ||
+                        exportLookup.Binding is not { IsTypeOnly: false, ValueSymbol: { } exportValue })
+                    {
+                        continue;
+                    }
+
+                    var exportSpan = GetNamespaceExportNameSpan(exportValue);
+                    var message = DiagnosticMessages.Format(2300, exportName);
+                    _module.Diagnostics.ReportError(_module.Source, staticSpan, 2300, message);
+                    _module.Diagnostics.ReportError(_module.Source, exportSpan, 2300, message);
+                }
+            }
+        }
+    }
+
+    private static TextSpan GetNamespaceExportNameSpan(ValueSymbol symbol) =>
+        symbol.VariableDeclaration?.Name.Span ??
+        symbol.FunctionDeclaration?.Name.Span ??
+        symbol.ClassDeclaration?.Name?.Span ??
+        symbol.EnumDeclaration?.Name.Span ??
+        symbol.Span;
 
     private void ValidateStarExportConflicts()
     {
@@ -4336,11 +4708,102 @@ internal sealed partial class ModuleBinder
         return false;
     }
 
-    private static bool SameExportBinding(ExportBinding left, ExportBinding right) =>
-        ReferenceEquals(left.Owner, right.Owner) &&
-        ReferenceEquals(left.TypeSymbol, right.TypeSymbol) &&
-        ReferenceEquals(left.ValueSymbol, right.ValueSymbol) &&
-        left.IsTypeOnly == right.IsTypeOnly;
+    private bool SameExportBinding(ExportBinding left, ExportBinding right)
+    {
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // extendExportSymbols compares resolveSymbol results. Syntactic re-export wrappers
+        // (including type-only star wrappers and local import aliases) must not make the same
+        // declaration look like two conflicting exports.
+        var leftType = ResolveCanonicalExportTypeSymbol(left.TypeSymbol, new HashSet<TypeSymbol>(ReferenceEqualityComparer.Instance));
+        var rightType = ResolveCanonicalExportTypeSymbol(right.TypeSymbol, new HashSet<TypeSymbol>(ReferenceEqualityComparer.Instance));
+        if (!ReferenceEquals(leftType, rightType))
+        {
+            return false;
+        }
+
+        return SameCanonicalExportValueSymbol(
+            ResolveCanonicalExportValueSymbol(left.ValueSymbol, new HashSet<ValueSymbol>(ReferenceEqualityComparer.Instance)),
+            ResolveCanonicalExportValueSymbol(right.ValueSymbol, new HashSet<ValueSymbol>(ReferenceEqualityComparer.Instance)));
+    }
+
+    private static TypeSymbol? ResolveCanonicalExportTypeSymbol(
+        TypeSymbol? symbol,
+        HashSet<TypeSymbol> active)
+    {
+        while (symbol is ImportedTypeSymbol imported && active.Add(imported))
+        {
+            var result = imported.LookupTarget();
+            if (result.Status != ExportLookupStatus.Found || result.Binding is not { } binding)
+            {
+                return symbol;
+            }
+
+            if (binding.TypeSymbol is null)
+            {
+                return null;
+            }
+
+            if (ReferenceEquals(binding.TypeSymbol, symbol))
+            {
+                return symbol;
+            }
+
+            symbol = binding.TypeSymbol;
+        }
+
+        return symbol;
+    }
+
+    private ValueSymbol? ResolveCanonicalExportValueSymbol(
+        ValueSymbol? symbol,
+        HashSet<ValueSymbol> active)
+    {
+        while (symbol is ImportedValueSymbol imported && active.Add(imported))
+        {
+            if (imported.Target is null)
+            {
+                return symbol;
+            }
+
+            var result = Context.LookupExport(imported.Target, imported.ExportName);
+            if (result.Status != ExportLookupStatus.Found || result.Binding is not { } binding)
+            {
+                return symbol;
+            }
+
+            if (binding.ValueSymbol is null)
+            {
+                return null;
+            }
+
+            if (ReferenceEquals(binding.ValueSymbol, symbol))
+            {
+                return symbol;
+            }
+
+            symbol = binding.ValueSymbol;
+        }
+
+        return symbol;
+    }
+
+    private static bool SameCanonicalExportValueSymbol(ValueSymbol? left, ValueSymbol? right)
+    {
+        if (ReferenceEquals(left, right))
+        {
+            return true;
+        }
+
+        if (left is NamespaceValueSymbol leftNamespace &&
+            right is NamespaceValueSymbol rightNamespace &&
+            leftNamespace.Target is not null &&
+            rightNamespace.Target is not null)
+        {
+            return ReferenceEquals(leftNamespace.Target, rightNamespace.Target);
+        }
+
+        return false;
+    }
 
     private static void CollectBoundIdentifierNames(NameSyntax name, List<IdentifierNameSyntax> names)
     {
@@ -4415,6 +4878,22 @@ internal sealed partial class ModuleBinder
                     }
 
                     var result = moduleExport.Target.ResolveExportCore(moduleExport.ImportedName, active);
+                    if (result.Status == ExportLookupStatus.NotFound &&
+                        moduleExport.ImportedName == "default" &&
+                        !moduleExport.IsTypeOnly &&
+                        moduleExport.Target.CanHaveSyntheticDefault())
+                    {
+                        var synthetic = new ValueSymbol("default", moduleExport.Specifier.Span)
+                        {
+                            Type = new ModuleNamespaceType(
+                                moduleExport.Target,
+                                isTypeOnlyImport: false),
+                            IsTypeResolved = true,
+                        };
+                        return new ExportLookupResult(
+                            ExportLookupStatus.Found,
+                            new ExportBinding(this, typeSymbol: null, synthetic, isTypeOnly: false));
+                    }
                     if (result.Status == ExportLookupStatus.Found &&
                         result.Binding is not null &&
                         ShouldWrapNodeCjsDefaultForReExport(moduleExport))
@@ -4802,6 +5281,13 @@ internal sealed partial class ModuleBinder
             return ResolveExportCore("__esModule", new HashSet<ExportLookupKey>()).Status != ExportLookupStatus.Found;
         }
 
+        if (ModuleFormatHelpers.IsNodeModuleKind(Context.Options.Module) &&
+            _module.ImpliedNodeFormat == ModuleFormat.CommonJs &&
+            _module.Syntax.IsExternalModule)
+        {
+            return true;
+        }
+
         var statements = _module.Syntax.Statements;
         for (var i = 0; i < statements.Count; i++)
         {
@@ -5028,28 +5514,73 @@ internal sealed partial class ModuleBinder
         var scope = augmentationResolver.GetOrCreateNamespace(scopeName);
         var scopeTypes = new Dictionary<string, TypeSymbol>(StringComparer.Ordinal);
         var scopeValues = new Dictionary<string, ValueSymbol>(StringComparer.Ordinal);
+        var hasExportDeclarations = SourceModule.HasTopLevelExportDeclarations(statements);
 
         for (var statementIndex = 0; statementIndex < statements.Count; statementIndex++)
         {
             var statement = statements[statementIndex];
             switch (statement)
             {
+                case ExportDeclarationSyntax or ExportAssignmentSyntax:
+                    augmentationOrigin.Module.Diagnostics.ReportError(
+                        augmentationOrigin.Module.Source,
+                        statement.Span,
+                        2666,
+                        DiagnosticMessages.Format(2666));
+                    break;
+                case ImportDeclarationSyntax:
+                    augmentationOrigin.Module.Diagnostics.ReportError(
+                        augmentationOrigin.Module.Source,
+                        statement.Span,
+                        2667,
+                        DiagnosticMessages.Format(2667));
+                    break;
+                case ImportEqualsDeclarationSyntax externalImportEquals
+                    when externalImportEquals.ModuleReference is ExternalModuleReferenceSyntax:
+                    augmentationOrigin.Module.Diagnostics.ReportError(
+                        augmentationOrigin.Module.Source,
+                        statement.Span,
+                        2667,
+                        DiagnosticMessages.Format(2667));
+                    break;
+                case ImportEqualsDeclarationSyntax internalImportEquals
+                    when internalImportEquals.ModuleReference is NameSyntax entityName:
+                    // Provenance: pinned typescript-go internal/checker/checker.go
+                    // isInternalModuleImportEqualsDeclaration permits internal import aliases
+                    // inside module augmentations; retain them in the augmentation's private scope.
+                    BindAugmentedEntityImportEquals(
+                        internalImportEquals,
+                        entityName,
+                        augmentationOrigin,
+                        augmentationResolver,
+                        scopeName,
+                        scopeTypes,
+                        scopeValues);
+                    break;
                 case InterfaceDeclarationSyntax declaration:
                     var name = declaration.Name.Value;
-                    scopeTypes[name] = MergeAugmentedInterface(name, declaration, augmentationResolver);
-                    if (FindExportValueSymbol(name) is { } valueSymbol)
+                    var declarationIsExported = IsExported(declaration.Modifiers) || !hasExportDeclarations;
+                    var declarationSymbol = new InterfaceSymbol(declaration, augmentationResolver);
+                    scopeTypes[name] = declarationIsExported
+                        ? MergeAugmentedInterface(name, declaration, augmentationResolver)
+                        : declarationSymbol;
+                    if (declarationIsExported && FindExportValueSymbol(name) is { } valueSymbol)
                     {
                         scopeValues[name] = valueSymbol;
                     }
 
                     augmentationResolver.RegisterNamespaceMember(
                         [scopeName],
-                        new InterfaceSymbol(declaration, augmentationResolver),
+                        declarationSymbol,
                         null);
                     break;
                 case ModuleDeclarationSyntax { Keyword: not SyntaxKind.GlobalKeyword, Name: IdentifierNameSyntax namespaceName } moduleDeclaration
                     when NamespaceDeclarationSyntaxHelpers.GetModuleBlock(moduleDeclaration) is { } namespaceBlock:
-                    MergeAugmentedNamespace(namespaceName.Value, namespaceBlock, augmentationOrigin);
+                    if (IsExported(moduleDeclaration.Modifiers) || !hasExportDeclarations)
+                    {
+                        MergeAugmentedNamespace(namespaceName.Value, namespaceBlock, augmentationOrigin);
+                    }
+
                     break;
             }
         }
@@ -5063,6 +5594,87 @@ internal sealed partial class ModuleBinder
         {
             scope.Values[pair.Key] = pair.Value;
         }
+    }
+
+    private void BindAugmentedEntityImportEquals(
+        ImportEqualsDeclarationSyntax importEquals,
+        NameSyntax entityName,
+        ModuleBinder augmentationOrigin,
+        TypeResolver augmentationResolver,
+        string scopeName,
+        Dictionary<string, TypeSymbol> scopeTypes,
+        Dictionary<string, ValueSymbol> scopeValues)
+    {
+        var parts = new List<(string Name, TextSpan Span)>();
+        CollectEntityNameParts(entityName, parts);
+        if (parts.Count == 0)
+        {
+            return;
+        }
+
+        var root = parts[0];
+        ModuleBinder? currentBinder = null;
+        ValueSymbol? rootValue = null;
+        if (augmentationOrigin._module.Values.TryGetValue(root.Name, out rootValue) && rootValue is not null)
+        {
+            currentBinder = ResolveNamespaceTarget(augmentationOrigin, rootValue);
+        }
+
+        currentBinder ??= augmentationOrigin.TryResolveOuterNamespaceTargetBinder(root.Name);
+        if (currentBinder is null)
+        {
+            return;
+        }
+
+        var isTypeOnly = importEquals.IsTypeOnly ||
+            rootValue is NamespaceValueSymbol { IsTypeOnlyImport: true } or ImportedValueSymbol { IsTypeOnlyImport: true };
+        if (parts.Count == 1)
+        {
+            var namespaceSymbol = new NamespaceValueSymbol(
+                currentBinder,
+                importEquals.Name.Value,
+                importEquals.Name.Span,
+                isTypeOnly)
+            {
+                Type = new ModuleNamespaceType(currentBinder, isTypeOnly),
+                IsTypeResolved = true,
+            };
+            scopeValues[namespaceSymbol.Name] = namespaceSymbol;
+            augmentationResolver.RegisterNamespaceMember([scopeName], null, namespaceSymbol);
+            return;
+        }
+
+        for (var i = 1; i < parts.Count - 1; i++)
+        {
+            var lookup = augmentationOrigin.Context.LookupExport(currentBinder, parts[i].Name);
+            if (lookup.Status != ExportLookupStatus.Found ||
+                lookup.Binding is not { ValueSymbol: { } namespaceValue } ||
+                ResolveNamespaceTarget(lookup.Binding.Owner, namespaceValue) is not { } nestedBinder)
+            {
+                return;
+            }
+
+            currentBinder = nestedBinder;
+        }
+
+        var targetPart = parts[^1];
+        var typeAlias = new ImportedTypeSymbol(
+            augmentationOrigin,
+            currentBinder,
+            targetPart.Name,
+            importEquals.Name.Value,
+            importEquals.Name.Span,
+            isTypeOnly);
+        var valueAlias = new ImportedValueSymbol(
+            augmentationOrigin,
+            currentBinder,
+            targetPart.Name,
+            importEquals.Name.Value,
+            importEquals.Name.Span,
+            isTypeOnly);
+        scopeTypes[typeAlias.Name] = typeAlias;
+        scopeValues[valueAlias.Name] = valueAlias;
+        augmentationResolver.RegisterNamespaceMember([scopeName], typeAlias, valueAlias);
     }
 
     private TypeSymbol MergeAugmentedInterface(
@@ -5243,11 +5855,43 @@ internal sealed partial class ModuleBinder
         return binder;
     }
 
+    private (bool SuppressTypeExports, bool SuppressValueExports) GetTopLevelMixedNamespaceExportSuppression(
+        ModuleDeclarationSyntax declaration,
+        string namespaceName)
+    {
+        var currentExported = IsExported(declaration.Modifiers) || _module.IsImplicitlyExported(declaration);
+        var hasExported = false;
+        var hasLocal = false;
+        foreach (var statement in _module.Syntax.Statements)
+        {
+            if (statement is not ModuleDeclarationSyntax
+                {
+                    Keyword: not SyntaxKind.GlobalKeyword,
+                    Name: IdentifierNameSyntax otherName,
+                } other ||
+                !string.Equals(otherName.Value, namespaceName, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            var exported = IsExported(other.Modifiers) || _module.IsImplicitlyExported(other);
+            hasExported |= exported;
+            hasLocal |= !exported;
+        }
+
+        return hasExported && hasLocal
+            ? (currentExported, !currentExported)
+            : (false, false);
+    }
+
     private void RegisterNamespaceDeclarations(
         IReadOnlyList<string> namespacePath,
         ModuleBlockSyntax block,
         bool isAmbientNamespace,
-        bool localVisibilityOnly = false)
+        bool localVisibilityOnly = false,
+        NamespaceScope? enclosingBlockScope = null,
+        bool suppressSharedTypeExports = false,
+        bool suppressSharedValueExports = false)
     {
         // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
         // internal/binder/binder.go bindModuleDeclaration, setExportContextFlag,
@@ -5257,6 +5901,39 @@ internal sealed partial class ModuleBinder
         var implicitlyExports = isAmbientNamespace &&
             !SourceModule.HasTopLevelExportDeclarations(block.Statements);
         var statements = block.Statements;
+        var blockScope = _resolver.GetOrCreateNamespaceBlockScope(block, namespacePath, enclosingBlockScope);
+        void RegisterBlockMember(TypeSymbol? typeSymbol, ValueSymbol? valueSymbol, bool exported)
+        {
+            if (exported)
+            {
+                _resolver.RegisterNamespaceMember(
+                    namespacePath,
+                    typeSymbol,
+                    valueSymbol,
+                    isExported: true,
+                    suppressTypeExport: suppressSharedTypeExports,
+                    suppressValueExport: suppressSharedValueExports);
+                var shared = _resolver.FindNamespaceScope(namespacePath);
+                if (typeSymbol is not null &&
+                    shared is not null &&
+                    shared.Types.TryGetValue(typeSymbol.Name, out var mergedType))
+                {
+                    typeSymbol = mergedType;
+                }
+
+                if (valueSymbol is not null && shared is not null)
+                {
+                    if (shared.Values.TryGetValue(valueSymbol.Name, out var mergedValue) ||
+                        shared.NamespaceValueDeclarations.TryGetValue(valueSymbol.Name, out mergedValue))
+                    {
+                        valueSymbol = mergedValue;
+                    }
+                }
+            }
+
+            _resolver.RegisterNamespaceMember(blockScope, typeSymbol, valueSymbol, isExported: exported);
+        }
+
         Dictionary<string, SymbolFlags>? blockDeclarations = null;
         void RecordBlockDeclaration(string name, SymbolFlags flags)
         {
@@ -5272,16 +5949,14 @@ internal sealed partial class ModuleBinder
             {
                 case InterfaceDeclarationSyntax interfaceDeclaration:
                     RecordBlockDeclaration(interfaceDeclaration.Name.Value, SymbolFlags.Interface);
-                    _resolver.RegisterNamespaceMember(
-                        namespacePath,
+                    RegisterBlockMember(
                         new InterfaceSymbol(interfaceDeclaration, _resolver),
                         null,
                         !localVisibilityOnly && (implicitlyExports || IsExported(interfaceDeclaration.Modifiers)));
                     break;
                 case TypeAliasDeclarationSyntax typeAlias:
                     RecordBlockDeclaration(typeAlias.Name.Value, SymbolFlags.TypeAlias);
-                    _resolver.RegisterNamespaceMember(
-                        namespacePath,
+                    RegisterBlockMember(
                         new TypeAliasSymbol(typeAlias, _resolver),
                         null,
                         !localVisibilityOnly && (implicitlyExports || IsExported(typeAlias.Modifiers)));
@@ -5301,8 +5976,7 @@ internal sealed partial class ModuleBinder
                         classValue.Span,
                         classDeclaration.Modifiers,
                         isAmbientNamespace);
-                    _resolver.RegisterNamespaceMember(
-                        namespacePath,
+                    RegisterBlockMember(
                         classSymbol,
                         classValue,
                         !localVisibilityOnly && (implicitlyExports || IsExported(classDeclaration.Modifiers)));
@@ -5310,8 +5984,7 @@ internal sealed partial class ModuleBinder
                 case EnumDeclarationSyntax enumDeclaration:
                     var enumSymbol = new EnumSymbol(enumDeclaration);
                     RecordBlockDeclaration(enumDeclaration.Name.Value, SymbolFlagsAdapter.GetFlags(enumSymbol));
-                    _resolver.RegisterNamespaceMember(
-                        namespacePath,
+                    RegisterBlockMember(
                         enumSymbol,
                         new ValueSymbol(enumDeclaration.Name.Value, enumDeclaration.Name.Span)
                         {
@@ -5342,8 +6015,7 @@ internal sealed partial class ModuleBinder
                                     GetNamespaceValueKey(namespacePath, variableName.Value));
                             }
 
-                            _resolver.RegisterNamespaceMember(
-                                namespacePath,
+                            RegisterBlockMember(
                                 null,
                                 new ValueSymbol(variableName.Value, variableName.Span)
                                 {
@@ -5375,8 +6047,7 @@ internal sealed partial class ModuleBinder
                         functionValue.Span,
                         functionDeclaration.Modifiers,
                         isAmbientNamespace);
-                    _resolver.RegisterNamespaceMember(
-                        namespacePath,
+                    RegisterBlockMember(
                         null,
                         functionValue,
                         !localVisibilityOnly && (implicitlyExports || IsExported(functionDeclaration.Modifiers)));
@@ -5426,11 +6097,13 @@ internal sealed partial class ModuleBinder
                                                     !nestedExported &&
                                                     _exportedNamespacePaths?.Contains(GetNamespacePathKey(nestedPath)) == true;
                     var nestedAmbient = isAmbientNamespace || (nestedDeclaration.Modifiers & SyntaxModifiers.Declare) != 0;
-                    var nestedInstantiated = SymbolFlagsAdapter.IsInstantiatedNamespace(nestedBlock.Statements);
+                    var nestedInstantiated = SymbolFlagsAdapter.IsInstantiatedNamespace(
+                        nestedBlock.Statements,
+                        Context.Options.PreserveConstEnums == true || Context.Options.EffectiveIsolatedModules);
                     RecordBlockDeclaration(
                         nestedName.Value,
                         nestedInstantiated ? SymbolFlags.ValueModule : SymbolFlags.NamespaceModule);
-                    _resolver.RegisterNestedNamespace(nestedPath, nestedExported);
+                    _resolver.RegisterNestedNamespace(blockScope, nestedPath, nestedExported);
                     TrackNamespaceOrderingForNamespace(
                         GetNamespaceValueKey(namespacePath, nestedName.Value),
                         nestedName.Span,
@@ -5451,8 +6124,7 @@ internal sealed partial class ModuleBinder
                         var namespaceKey = GetNamespaceValueKey(namespacePath, nestedName.Value);
                         if (_namespaceValuesOverriddenByValue?.Contains(namespaceKey) != true)
                         {
-                            _resolver.RegisterNamespaceMember(
-                                namespacePath,
+                            RegisterBlockMember(
                                 null,
                                 new ValueSymbol(nestedName.Value, nestedName.Span)
                                 {
@@ -5468,7 +6140,10 @@ internal sealed partial class ModuleBinder
                         nestedPath,
                         nestedBlock,
                         nestedAmbient,
-                        nestedLocalVisibilityOnly);
+                        nestedLocalVisibilityOnly,
+                        blockScope,
+                        suppressSharedTypeExports,
+                        suppressSharedValueExports);
                     break;
             }
 
@@ -5517,7 +6192,7 @@ internal sealed partial class ModuleBinder
                         symbol.IsTypeResolved = true;
                     }
 
-                    _resolver.RegisterNamespaceMember(namespacePath, null, symbol, isExported: false);
+                    RegisterBlockMember(null, symbol, exported: false);
                 }
             }
         }
@@ -5900,20 +6575,69 @@ internal sealed partial class ModuleBinder
 
     private void ValidateTypeScriptExtensionImport(ModuleEdge edge, bool isTypeOnly, bool isEmittable)
     {
-        if (isTypeOnly ||
-            !isEmittable ||
-            _module.IsAmbientContext ||
-            Context.Options.AllowImportingTsExtensions ||
+        if (!Context.Options.HasExplicitJsx &&
+            edge.Resolution?.FilePath is { } resolvedFilePath &&
+            resolvedFilePath.EndsWith(".tsx", StringComparison.OrdinalIgnoreCase))
+        {
+            if (ReportedTsExtensionImportSpans.Add(edge.SpecifierSpan.Start))
+            {
+                Report(
+                    edge.SpecifierSpan,
+                    6142,
+                    DiagnosticMessages.Format(6142, edge.Specifier, resolvedFilePath.Replace('\\', '/')));
+            }
+
+            return;
+        }
+
+        if (isTypeOnly || !isEmittable || _module.IsAmbientContext)
+        {
+            return;
+        }
+
+        var specifier = edge.Specifier;
+        if (edge.Resolution is not null &&
+            TryGetDeclarationImportExtension(specifier, out var declarationExtension) &&
+            edge.Resolution.FilePath.EndsWith(declarationExtension, StringComparison.OrdinalIgnoreCase))
+        {
+            Report(
+                edge.SpecifierSpan,
+                2846,
+                DiagnosticMessages.Format(
+                    2846,
+                    GetSuggestedDeclarationImportSource(specifier, declarationExtension)));
+            return;
+        }
+
+        if (Context.Options.AllowImportingTsExtensions ||
             Context.Options.RewriteRelativeImportExtensions ||
             !ReportedTsExtensionImportSpans.Add(edge.SpecifierSpan.Start))
         {
             return;
         }
 
-        var specifier = edge.Specifier;
         string? extension = null;
+        if (edge.Resolution?.ResolvedUsingTsExtension == true)
+        {
+            var resolvedPath = edge.Resolution.FilePath;
+            foreach (var candidate in SupportedTypeScriptExtensions)
+            {
+                if (resolvedPath.EndsWith(candidate, StringComparison.Ordinal) &&
+                    !(candidate == ".ts" && resolvedPath.EndsWith(".d.ts", StringComparison.Ordinal)))
+                {
+                    extension = candidate;
+                    break;
+                }
+            }
+        }
+
         foreach (var candidate in SupportedTypeScriptExtensions)
         {
+            if (extension is not null)
+            {
+                break;
+            }
+
             if (!specifier.EndsWith(candidate, StringComparison.Ordinal) ||
                 candidate == ".ts" && specifier.EndsWith(".d.ts", StringComparison.Ordinal))
             {
@@ -5929,6 +6653,46 @@ internal sealed partial class ModuleBinder
             Report(edge.SpecifierSpan, 5097, DiagnosticMessages.Format(5097, extension));
         }
     }
+
+    private static bool TryGetDeclarationImportExtension(string specifier, out string extension)
+    {
+        foreach (var candidate in new[] { ".d.mts", ".d.cts", ".d.ts" })
+        {
+            if (specifier.EndsWith(candidate, StringComparison.OrdinalIgnoreCase))
+            {
+                extension = candidate;
+                return true;
+            }
+        }
+
+        extension = string.Empty;
+        return false;
+    }
+
+    private string GetSuggestedDeclarationImportSource(string specifier, string declarationExtension)
+    {
+        // Provenance: pinned typescript-go internal/checker/checker.go getSuggestedImportSource.
+        var importSourceWithoutExtension = specifier[..^declarationExtension.Length];
+        var prefersEsmExtensions = ModuleFormatHelpers.IsNodeModuleKind(Context.Options.Module)
+            ? !IsCjsEmitFormat()
+            : IsNonNodeEsmModule(Context.Options.Module);
+        if (!prefersEsmExtensions)
+        {
+            return importSourceWithoutExtension;
+        }
+
+        var preferTs = Context.Options.AllowImportingTsExtensions;
+        var extension = declarationExtension switch
+        {
+            ".d.mts" => preferTs ? ".mts" : ".mjs",
+            ".d.cts" => preferTs ? ".cts" : ".cjs",
+            _ => preferTs ? ".ts" : ".js",
+        };
+        return importSourceWithoutExtension + extension;
+    }
+
+    private static bool IsNonNodeEsmModule(string moduleKind) =>
+        moduleKind is "es6" or "es2015" or "es2020" or "es2022" or "esnext";
 
     private static bool IsExported(SyntaxModifiers modifiers) => (modifiers & SyntaxModifiers.Export) != 0;
 

@@ -22,6 +22,19 @@ public sealed partial class JavaScriptEmitter
         bool IsMethod,
         bool IsDescriptorBacked);
 
+    private sealed class AutoAccessorPlan
+    {
+        public required PropertyDeclarationSyntax Property { get; init; }
+
+        public required string StoragePrivateName { get; init; }
+
+        public string? PrivateVariableName { get; init; }
+
+        public bool IsStatic { get; init; }
+
+        public string? KeyTempName { get; set; }
+    }
+
     private sealed class ClassFieldPlan
     {
         public string? ClassName { get; init; }
@@ -57,6 +70,7 @@ public sealed partial class JavaScriptEmitter
         public bool HasDecoratedPrivateDescriptor { get; init; }
 
         public bool HasDecoratedPrivateMember { get; init; }
+        public bool HasDecoratedStaticPrivateMember { get; init; }
 
         public bool HasStaticPrivateElement { get; init; }
 
@@ -87,6 +101,28 @@ public sealed partial class JavaScriptEmitter
         public Dictionary<string, PrivateFieldPlan> PrivateFields { get; } = new(StringComparer.Ordinal);
 
         public Dictionary<string, PrivateAccessPlan> PrivateAccesses { get; } = new(StringComparer.Ordinal);
+
+        public Dictionary<PropertyDeclarationSyntax, string> ComputedPropertyKeyTemps { get; } = [];
+
+        public Dictionary<SyntaxNode, string> LegacyDecoratorKeyTemps { get; } = [];
+
+        public List<(ExpressionSyntax Expression, string? TempName)> PendingComputedKeyExpressions { get; } = [];
+
+        public Dictionary<PropertyDeclarationSyntax, AutoAccessorPlan> AutoAccessors { get; } = [];
+
+        public AutoAccessorPlan? WeakMapInjectionTarget { get; set; }
+
+        public bool WeakMapsInjectedIntoAutoAccessor { get; set; }
+
+        public Dictionary<AssignmentExpressionSyntax, string>? SuperValueTemps { get; set; }
+
+        public Dictionary<AssignmentExpressionSyntax, string>? SuperKeyTemps { get; set; }
+
+        public Dictionary<ExpressionSyntax, StaticBlockSuperUpdatePlan>? SuperUpdatePlans { get; set; }
+
+        public Dictionary<object, List<string>>? SuperArrowTempDeclarations { get; set; }
+
+        public Dictionary<AssignmentExpressionSyntax, string>? SuperNullishTemps { get; set; }
     }
 
     private Dictionary<SyntaxNode, ClassFieldPlan>? _classPlansStorage;
@@ -98,10 +134,12 @@ public sealed partial class JavaScriptEmitter
     private ClassFieldPlan? _currentClassPlan;
     private string? _replaceThisWith;
     private bool _suppressClassAliasSubstitution;
+    private bool _suppressPrivateDestructuringAssignmentParens;
     private bool _forceCompactFunctionBodies;
     private int _classStaticBlockAwaitDepth;
     private int _deferClassScopeTemps;
     private int _nextTempIndex;
+    private int _nextGeneratedPrivateStorageIndex;
     private (IReadOnlyList<ClassElementSyntax> Members, ClassFieldPlan Plan, IdentifierNameSyntax? Name)? _deferredClassPostStatements;
 
     private void PrepareClassFeatures(SourceFileSyntax sourceFile, PreAnalyzeFeatures features, bool resetState)
@@ -111,9 +149,11 @@ public sealed partial class JavaScriptEmitter
             _classPlansStorage?.Clear();
             _hoistedTempDeclarationsStorage?.Clear();
             _reservedIdentifiersStorage?.Clear();
+            ResetPrivateOperationFeatures();
         }
 
         _nextTempIndex = 0;
+        _nextGeneratedPrivateStorageIndex = 0;
         _deferredClassPostStatements = null;
         _needsAwaiterHelper = false;
         _asyncArgumentsIndex = 1;
@@ -143,14 +183,15 @@ public sealed partial class JavaScriptEmitter
 
     private void EmitHoistedTempDeclarations()
     {
+        // Optional-chain/nullish/logical transforms hoist their file-level temporaries
+        // before class-field storage/name temporaries in the pinned emitter.
+        EmitLogicalTempDeclarations();
         if (_hoistedTempDeclarationsStorage is { Count: > 0 } declarations)
         {
             _writer.Write("var ");
             _writer.Write(string.Join(", ", declarations));
             _writer.WriteLine(";");
         }
-
-        EmitLogicalTempDeclarations();
     }
 
     private void CollectReservedIdentifiers(SourceFileSyntax sourceFile)
@@ -504,7 +545,18 @@ public sealed partial class JavaScriptEmitter
         var privateFields = members.OfType<PropertyDeclarationSyntax>().Where(static property => IsPrivateProperty(property)).ToArray();
         var publicFields = members.OfType<PropertyDeclarationSyntax>().Where(static property => !IsPrivateProperty(property)).ToArray();
         var staticBlocks = members.OfType<ClassStaticBlockDeclarationSyntax>().ToArray();
-        var transformPrivate = !targetAtLeast2022 && (privateFields.Length > 0 || staticBlocks.Length > 0);
+        var autoAccessorProperties = members.OfType<PropertyDeclarationSyntax>()
+            .Where(static property => (property.Modifiers & SyntaxModifiers.Accessor) != 0)
+            .ToArray();
+        var shouldTransformAutoAccessors = !_isTargetEsNext;
+        var eligibleAutoAccessors = autoAccessorProperties
+            .Where(static property =>
+                (property.Modifiers & (SyntaxModifiers.Declare | SyntaxModifiers.Abstract)) == 0)
+            .ToArray();
+        var transformPrivate = !targetAtLeast2022 &&
+            (privateFields.Length > 0 ||
+             staticBlocks.Length > 0 ||
+             (shouldTransformAutoAccessors && eligibleAutoAccessors.Length > 0));
         var hasDecorators = node.HasDecorators || members.Any(static member =>
             member is not ClassStaticBlockDeclarationSyntax &&
             (member.HasDecorators || ContainsParameterDecoratorsOnMember(member)));
@@ -522,7 +574,7 @@ public sealed partial class JavaScriptEmitter
             SetAccessorDeclarationSyntax setter => IsPrivateName(setter.Name),
             _ => false,
         });
-        var hasAutoAccessor = members.OfType<PropertyDeclarationSyntax>().Any(static property => (property.Modifiers & SyntaxModifiers.Accessor) != 0);
+        var hasAutoAccessor = autoAccessorProperties.Length > 0;
         var hasDecoratedMethodOrAccessor = members.Any(static member =>
             member.HasDecorators && member is MethodDeclarationSyntax or GetAccessorDeclarationSyntax or SetAccessorDeclarationSyntax);
         var hasDecoratedPrivateDescriptor = members.Any(static member =>
@@ -659,6 +711,16 @@ public sealed partial class JavaScriptEmitter
             HasDecoratedMethodOrAccessor = hasDecoratedMethodOrAccessor,
             HasDecoratedPrivateDescriptor = hasDecoratedPrivateDescriptor,
             HasDecoratedPrivateMember = hasDecoratedPrivateMember,
+            HasDecoratedStaticPrivateMember = members.Any(static member =>
+                member.HasDecorators &&
+                member switch
+                {
+                    PropertyDeclarationSyntax property => IsStaticProperty(property) && IsPrivateProperty(property),
+                    MethodDeclarationSyntax method => (method.Modifiers & SyntaxModifiers.Static) != 0 && IsPrivateName(method.Name),
+                    GetAccessorDeclarationSyntax getter => (getter.Modifiers & SyntaxModifiers.Static) != 0 && IsPrivateName(getter.Name),
+                    SetAccessorDeclarationSyntax setter => (setter.Modifiers & SyntaxModifiers.Static) != 0 && IsPrivateName(setter.Name),
+                    _ => false,
+                }),
             HasStaticPrivateElement = hasStaticPrivateElement,
             HasStaticAutoAccessor = hasStaticAutoAccessor,
             HasPublicAutoAccessor = hasPublicAutoAccessor,
@@ -684,9 +746,27 @@ public sealed partial class JavaScriptEmitter
             publicFields.Any(property => IsStaticProperty(property) &&
                 (property.Modifiers & (SyntaxModifiers.Declare | SyntaxModifiers.Abstract)) == 0 &&
                 (property.Initializer is not null || useDefine));
-        var classExpressionNeedsWrapper = isClassExpression &&
+        var hasComputedFieldKeyWork = false;
+        foreach (var member in members)
+        {
+            if (member is PropertyDeclarationSyntax property &&
+                TryGetComputedFieldKeySpec(property, plan, out _))
+            {
+                hasComputedFieldKeyWork = true;
+                break;
+            }
+        }
+
+        var classExpressionNeedsEarlyWrapper = isClassExpression &&
             (hasStaticPublicFieldWork ||
-             (transformPrivate && (privateFields.Length > 0 || staticBlocks.Length > 0)));
+             (transformPrivate &&
+              (privateFields.Length > 0 ||
+               staticBlocks.Length > 0 ||
+               (shouldTransformAutoAccessors && eligibleAutoAccessors.Length > 0))));
+        var classExpressionNeedsPendingWrapper = isClassExpression &&
+            !targetAtLeast2022 &&
+            hasComputedFieldKeyWork;
+        var classExpressionNeedsWrapper = classExpressionNeedsEarlyWrapper || classExpressionNeedsPendingWrapper;
         var deferClassScopeTemps = _deferClassScopeTemps > 0;
         var needsSuperClassTemp = !targetAtLeast2022 && members.Any(member => member switch
         {
@@ -698,7 +778,8 @@ public sealed partial class JavaScriptEmitter
         var needsConstructorTemp = false;
         if (transformPrivate)
         {
-            needsConstructorTemp = privateFields.Any(static property => IsStaticProperty(property));
+            needsConstructorTemp = privateFields.Any(static property => IsStaticProperty(property)) ||
+                (shouldTransformAutoAccessors && eligibleAutoAccessors.Any(static property => IsStaticProperty(property)));
             if (!needsConstructorTemp)
             {
                 foreach (var staticBlock in staticBlocks)
@@ -724,7 +805,21 @@ public sealed partial class JavaScriptEmitter
             }
         }
 
-        if (classExpressionNeedsWrapper)
+        if (!needsConstructorTemp && transformPublicStaticFields)
+        {
+            foreach (var field in publicFields)
+            {
+                if (IsStaticProperty(field) &&
+                    field.Initializer is not null &&
+                    ContainsThisOrClassReference(field.Initializer, className))
+                {
+                    needsConstructorTemp = true;
+                    break;
+                }
+            }
+        }
+
+        if (classExpressionNeedsEarlyWrapper)
         {
             needsConstructorTemp = true;
         }
@@ -756,7 +851,7 @@ public sealed partial class JavaScriptEmitter
             {
                 plan.SubstituteClassReferences = ClassContainsIdentifierReference(members, className);
             }
-            else
+            else if (classExpressionNeedsEarlyWrapper)
             {
                 var assignedName = GetStandardClassExpressionAssignedName(node);
                 if (!string.IsNullOrEmpty(assignedName))
@@ -773,8 +868,9 @@ public sealed partial class JavaScriptEmitter
             {
                 var privateName = field.Name.Value;
                 var memberText = privateName.StartsWith('#') ? privateName[1..] : privateName;
-                var baseName = className is not null
-                    ? "_" + SanitizeIdentifier(className) + "_" + SanitizeIdentifier(memberText)
+                var storageOwnerName = className ?? plan.ClassExpressionAssignedName;
+                var baseName = storageOwnerName is not null
+                    ? "_" + SanitizeIdentifier(storageOwnerName) + "_" + SanitizeIdentifier(memberText)
                     : "_" + SanitizeIdentifier(memberText);
                 var variableName = AllocateUniqueName(baseName);
                 _hoistedTempDeclarations.Add(variableName);
@@ -789,6 +885,150 @@ public sealed partial class JavaScriptEmitter
             ScanClassPrivateAccessHelpers(members, plan);
         }
 
+        if (_options.ExperimentalDecorators)
+        {
+            foreach (var member in members)
+            {
+                if (!member.HasDecorators ||
+                    member is not (MethodDeclarationSyntax or GetAccessorDeclarationSyntax or SetAccessorDeclarationSyntax))
+                {
+                    continue;
+                }
+
+                NameSyntax? memberName = member switch
+                {
+                    MethodDeclarationSyntax method => method.Name,
+                    GetAccessorDeclarationSyntax getter => getter.Name,
+                    SetAccessorDeclarationSyntax setter => setter.Name,
+                    _ => null,
+                };
+                if (memberName is not ComputedPropertyNameSyntax computed ||
+                    IsSimpleComputedFieldKey(computed.Expression))
+                {
+                    continue;
+                }
+
+                var tempName = AllocateTempName();
+                _hoistedTempDeclarations.Add(tempName);
+                plan.LegacyDecoratorKeyTemps[member] = tempName;
+            }
+        }
+
+        List<AutoAccessorPlan> autoAccessorPlans = [];
+        if (shouldTransformAutoAccessors && eligibleAutoAccessors.Length > 0)
+        {
+            var storageOwnerName = className ?? plan.ClassExpressionAssignedName;
+            foreach (var property in eligibleAutoAccessors)
+            {
+                var storageBase = property.Name is IdentifierNameSyntax identifier
+                    ? SanitizeIdentifier(identifier.Value)
+                    : AllocateGeneratedPrivateStorageBase();
+                var storagePrivateName = "#" + storageBase + "_accessor_storage";
+                string? privateVariableName = null;
+                if (!targetAtLeast2022)
+                {
+                    var storageMemberText = storageBase + "_accessor_storage";
+                    var baseName = storageOwnerName is not null
+                        ? "_" + SanitizeIdentifier(storageOwnerName) + "_" + SanitizeIdentifier(storageMemberText)
+                        : "_" + SanitizeIdentifier(storageMemberText);
+                    privateVariableName = AllocateUniqueName(baseName);
+                    _hoistedTempDeclarations.Add(privateVariableName);
+                    plan.PrivateFields[storagePrivateName] = new PrivateFieldPlan(
+                        storagePrivateName,
+                        IsStaticProperty(property),
+                        privateVariableName);
+                }
+
+                var autoAccessorPlan = new AutoAccessorPlan
+                {
+                    Property = property,
+                    StoragePrivateName = storagePrivateName,
+                    PrivateVariableName = privateVariableName,
+                    IsStatic = IsStaticProperty(property),
+                };
+                plan.AutoAccessors[property] = autoAccessorPlan;
+                autoAccessorPlans.Add(autoAccessorPlan);
+            }
+
+            foreach (var autoAccessorPlan in autoAccessorPlans)
+            {
+                if (autoAccessorPlan.Property.Name is ComputedPropertyNameSyntax computed &&
+                    !IsSimpleComputedFieldKey(computed.Expression))
+                {
+                    var keyTempName = AllocateTempName();
+                    _hoistedTempDeclarations.Add(keyTempName);
+                    autoAccessorPlan.KeyTempName = keyTempName;
+                }
+            }
+
+            if (!targetAtLeast2022)
+            {
+                RequestHelper(EmitHelperKind.ClassPrivateFieldGet);
+                RequestHelper(EmitHelperKind.ClassPrivateFieldSet);
+                if (plan.PrivateFields.Values.Any(static field => !field.IsStatic))
+                {
+                    var injectionTarget = autoAccessorPlans.FirstOrDefault(
+                        static autoAccessor => autoAccessor.Property.Name is ComputedPropertyNameSyntax);
+                    if (injectionTarget is not null)
+                    {
+                        plan.WeakMapInjectionTarget = injectionTarget;
+                        plan.WeakMapsInjectedIntoAutoAccessor = true;
+                    }
+                }
+            }
+        }
+
+        foreach (var member in members)
+        {
+            if (member is not PropertyDeclarationSyntax property ||
+                !TryGetComputedFieldKeySpec(property, plan, out var needsCache))
+            {
+                continue;
+            }
+
+            var computed = (ComputedPropertyNameSyntax)property.Name;
+            if (needsCache)
+            {
+                var tempName = AllocateTempName();
+                _hoistedTempDeclarations.Add(tempName);
+                plan.ComputedPropertyKeyTemps[property] = tempName;
+                plan.PendingComputedKeyExpressions.Add((computed.Expression, tempName));
+            }
+            else
+            {
+                plan.PendingComputedKeyExpressions.Add((computed.Expression, null));
+            }
+        }
+
+        if (transformPublicStaticFields &&
+            plan.SuperClassTempName is not null &&
+            plan.ConstructorTempName is not null)
+        {
+            foreach (var field in members.OfType<PropertyDeclarationSyntax>())
+            {
+                if (IsStaticProperty(field) &&
+                    (field.Modifiers & (SyntaxModifiers.Declare | SyntaxModifiers.Abstract)) == 0 &&
+                    field.Initializer is not null &&
+                    ContainsLexicalSuperReference(field.Initializer))
+                {
+                    PlanStaticFieldSuperRewrite(field.Initializer, plan, plan.ConstructorTempName);
+                }
+            }
+        }
+
+        PreparePrivateOperationTempsForClassStaticInitializers(plan, members);
+
+        if (classExpressionNeedsPendingWrapper && plan.ConstructorTempName is null && !deferClassScopeTemps)
+        {
+            plan.ConstructorTempName = AllocateTempName();
+            _hoistedTempDeclarations.Add(plan.ConstructorTempName);
+        }
+
+        if (className is not null && plan.ConstructorTempName is not null)
+        {
+            plan.SubstituteClassReferences = ClassContainsIdentifierReference(members, className);
+        }
+
         _classPlans[node] = plan;
     }
 
@@ -799,12 +1039,243 @@ public sealed partial class JavaScriptEmitter
             return;
         }
 
+        // The class-fields transform visits constructors/methods/accessors during the
+        // member pass, while property initializers and static blocks are lowered later
+        // as constructor/post-class statements. Preserve that request order so helper
+        // declarations match the pinned printer.
+        void ScanMembers(bool deferred)
+        {
+            foreach (var member in members)
+            {
+                var isDeferred = member is PropertyDeclarationSyntax or ClassStaticBlockDeclarationSyntax;
+                if (isDeferred != deferred)
+                {
+                    continue;
+                }
+
+                ScanMemberParameterHelpers(member, plan);
+                switch (member)
+                {
+                    case PropertyDeclarationSyntax { Initializer: { } initializer }:
+                        ScanExpressionForPrivateHelpers(initializer, plan);
+                        break;
+                    case MethodDeclarationSyntax { Body: { } body }:
+                        foreach (var statement in body.Statements)
+                        {
+                            ScanStatementExpressionsForPrivateHelpers(statement, plan);
+                        }
+
+                        break;
+                    case GetAccessorDeclarationSyntax { Body: { } body }:
+                        foreach (var statement in body.Statements)
+                        {
+                            ScanStatementExpressionsForPrivateHelpers(statement, plan);
+                        }
+
+                        break;
+                    case SetAccessorDeclarationSyntax { Body: { } body }:
+                        foreach (var statement in body.Statements)
+                        {
+                            ScanStatementExpressionsForPrivateHelpers(statement, plan);
+                        }
+
+                        break;
+                    case ConstructorDeclarationSyntax { Body: { } body }:
+                        foreach (var statement in body.Statements)
+                        {
+                            ScanStatementExpressionsForPrivateHelpers(statement, plan);
+                        }
+
+                        break;
+                    case ClassStaticBlockDeclarationSyntax staticBlock:
+                        foreach (var statement in staticBlock.Body.Statements)
+                        {
+                            ScanStatementExpressionsForPrivateHelpers(statement, plan);
+                        }
+
+                        break;
+                }
+            }
+        }
+
+        ScanMembers(deferred: false);
+        ScanMembers(deferred: true);
+    }
+
+    private void ScanMemberParameterHelpers(ClassElementSyntax member, ClassFieldPlan plan)
+    {
+        IReadOnlyList<ParameterSyntax>? parameters = member switch
+        {
+            MethodDeclarationSyntax method => method.Parameters,
+            GetAccessorDeclarationSyntax getter => getter.Parameters,
+            SetAccessorDeclarationSyntax setter => setter.Parameters,
+            ConstructorDeclarationSyntax constructor => constructor.Parameters,
+            _ => null,
+        };
+        if (parameters is null)
+        {
+            return;
+        }
+
+        ScanParametersForPrivateHelpers(parameters, plan);
+    }
+
+    private void ScanParametersForPrivateHelpers(IReadOnlyList<ParameterSyntax> parameters, ClassFieldPlan plan)
+    {
+        foreach (var parameter in parameters)
+        {
+            if (parameter.Initializer is not null)
+            {
+                ScanExpressionForPrivateHelpers(parameter.Initializer, plan);
+            }
+
+            ScanBindingNameForPrivateHelpers(parameter.Name, plan);
+        }
+    }
+
+    private void ScanBindingNameForPrivateHelpers(NameSyntax name, ClassFieldPlan plan)
+    {
+        switch (name)
+        {
+            case ObjectBindingPatternSyntax objectPattern:
+                foreach (var element in objectPattern.Elements)
+                {
+                    ScanBindingNameForPrivateHelpers(element.Name, plan);
+                    if (element.Initializer is not null)
+                    {
+                        ScanExpressionForPrivateHelpers(element.Initializer, plan);
+                    }
+                }
+
+                break;
+            case ArrayBindingPatternSyntax arrayPattern:
+                foreach (var element in arrayPattern.Elements)
+                {
+                    ScanBindingNameForPrivateHelpers(element.Name, plan);
+                    if (element.Initializer is not null)
+                    {
+                        ScanExpressionForPrivateHelpers(element.Initializer, plan);
+                    }
+                }
+
+                break;
+        }
+    }
+
+    private void PreparePrivateOperationParameterHoists(IReadOnlyList<ClassElementSyntax> members)
+    {
+        if (_currentClassPlan?.TransformPrivate != true)
+        {
+            return;
+        }
+
+        void PrepareScope(object scopeKey, IReadOnlyList<ParameterSyntax> parameters) =>
+            PreparePrivateOperationParameterHoistsForScope(scopeKey, parameters);
+
+        var hasHoistedInstanceInitializers = members.Any(static member =>
+            member is PropertyDeclarationSyntax property &&
+            (property.Modifiers & (SyntaxModifiers.Static | SyntaxModifiers.Declare | SyntaxModifiers.Abstract)) == 0 &&
+            (IsPrivateProperty(property) ||
+             property.Initializer is not null ||
+             (property.Modifiers & SyntaxModifiers.Accessor) != 0));
+
+        void VisitNestedParameters(SyntaxNode node)
+        {
+            Walk(node, current =>
+            {
+                switch (current)
+                {
+                    case ClassDeclarationSyntax or ClassExpressionSyntax:
+                        return false;
+                    case ArrowFunctionSyntax arrow:
+                        PrepareScope(arrow.Body is BlockSyntax arrowBlock ? arrowBlock : arrow, arrow.Parameters);
+                        break;
+                    case FunctionExpressionSyntax { Declaration.Body: { } body } function:
+                        PrepareScope(body, function.Declaration.Parameters);
+                        break;
+                    case FunctionDeclarationSyntax { Body: { } body } function:
+                        PrepareScope(body, function.Parameters);
+                        break;
+                    case MethodDeclarationSyntax { Body: { } body } method:
+                        PrepareScope(body, method.Parameters);
+                        break;
+                    case GetAccessorDeclarationSyntax { Body: { } body } getter:
+                        PrepareScope(body, getter.Parameters);
+                        break;
+                    case SetAccessorDeclarationSyntax { Body: { } body } setter:
+                        PrepareScope(body, setter.Parameters);
+                        break;
+                }
+
+                return true;
+            });
+        }
+
         foreach (var member in members)
         {
-            foreach (var expression in EnumerateMemberExpressions(member))
+            switch (member)
             {
-                ScanExpressionForPrivateHelpers(expression, plan);
+                case ConstructorDeclarationSyntax { Body: { } body } constructor:
+                    if (hasHoistedInstanceInitializers)
+                    {
+                        PreparePrivateOperationConstructorParametersInline(body, constructor.Parameters);
+                    }
+                    else
+                    {
+                        PrepareScope(body, constructor.Parameters);
+                    }
+
+                    VisitNestedParameters(body);
+                    break;
+                case MethodDeclarationSyntax { Body: { } body } method:
+                    PrepareScope(body, method.Parameters);
+                    VisitNestedParameters(body);
+                    break;
+                case GetAccessorDeclarationSyntax { Body: { } body } getter:
+                    PrepareScope(body, getter.Parameters);
+                    VisitNestedParameters(body);
+                    break;
+                case SetAccessorDeclarationSyntax { Body: { } body } setter:
+                    PrepareScope(body, setter.Parameters);
+                    VisitNestedParameters(body);
+                    break;
+                case PropertyDeclarationSyntax { Initializer: { } initializer }:
+                    VisitNestedParameters(initializer);
+                    break;
+                case ClassStaticBlockDeclarationSyntax staticBlock:
+                    VisitNestedParameters(staticBlock.Body);
+                    break;
             }
+        }
+    }
+
+    private void PrepareAllPrivateOperationParameterHoists()
+    {
+        if (_classPlansStorage is not { Count: > 0 } plans)
+        {
+            return;
+        }
+
+        var previousPlan = _currentClassPlan;
+        try
+        {
+            foreach (var (node, plan) in plans)
+            {
+                _currentClassPlan = plan;
+                switch (node)
+                {
+                    case ClassDeclarationSyntax declaration:
+                        PreparePrivateOperationParameterHoists(declaration.Members);
+                        break;
+                    case ClassExpressionSyntax expression:
+                        PreparePrivateOperationParameterHoists(expression.Members);
+                        break;
+                }
+            }
+        }
+        finally
+        {
+            _currentClassPlan = previousPlan;
         }
     }
 
@@ -813,23 +1284,64 @@ public sealed partial class JavaScriptEmitter
         switch (expression)
         {
             case AssignmentExpressionSyntax assignment:
-                if (assignment.Left is PropertyAccessExpressionSyntax privateAccess &&
-                    plan.PrivateFields.ContainsKey(privateAccess.Name.Value))
                 {
-                    if (assignment.OperatorToken == SyntaxKind.EqualsToken)
+                    var left = UnwrapPrivateAssignmentTarget(assignment.Left);
+                    if (assignment.OperatorToken == SyntaxKind.EqualsToken &&
+                        left is ArrayLiteralExpressionSyntax or ObjectLiteralExpressionSyntax &&
+                        plan.TransformPrivate)
                     {
-                        RequestHelper(EmitHelperKind.ClassPrivateFieldSet);
-                    }
-                    else
-                    {
-                        RequestHelper(EmitHelperKind.ClassPrivateFieldGet);
-                        RequestHelper(EmitHelperKind.ClassPrivateFieldSet);
-                    }
-                }
+                        var destructuringTargets = new List<PropertyAccessExpressionSyntax>();
+                        var destructuringExpressions = new List<ExpressionSyntax>();
+                        CollectPrivateDestructuringReferences(
+                            left,
+                            plan,
+                            destructuringTargets,
+                            destructuringExpressions);
+                        if (destructuringTargets.Count > 0)
+                        {
+                            RequestHelper(EmitHelperKind.ClassPrivateFieldSet);
+                            foreach (var target in destructuringTargets)
+                            {
+                                ScanExpressionForPrivateHelpers(target.Expression, plan);
+                            }
 
-                ScanExpressionForPrivateHelpers(assignment.Left, plan);
-                ScanExpressionForPrivateHelpers(assignment.Right, plan);
-                break;
+                            foreach (var destructuringExpression in destructuringExpressions)
+                            {
+                                ScanExpressionForPrivateHelpers(destructuringExpression, plan);
+                            }
+
+                            ScanExpressionForPrivateHelpers(assignment.Right, plan);
+                            break;
+                        }
+                    }
+
+                    if (left is PropertyAccessExpressionSyntax privateAccess)
+                    {
+                        var isField = plan.PrivateFields.ContainsKey(privateAccess.Name.Value);
+                        var isAccessor = plan.PrivateAccesses.TryGetValue(privateAccess.Name.Value, out var accessInfo) &&
+                            accessInfo.SetterName is not null;
+                        if (isField || isAccessor)
+                        {
+                            if (assignment.OperatorToken == SyntaxKind.EqualsToken)
+                            {
+                                RequestHelper(EmitHelperKind.ClassPrivateFieldSet);
+                            }
+                            else
+                            {
+                                RequestHelper(EmitHelperKind.ClassPrivateFieldGet);
+                                RequestHelper(EmitHelperKind.ClassPrivateFieldSet);
+                            }
+
+                            ScanExpressionForPrivateHelpers(privateAccess.Expression, plan);
+                            ScanExpressionForPrivateHelpers(assignment.Right, plan);
+                            break;
+                        }
+                    }
+
+                    ScanExpressionForPrivateHelpers(assignment.Left, plan);
+                    ScanExpressionForPrivateHelpers(assignment.Right, plan);
+                    break;
+                }
             case PropertyAccessExpressionSyntax access:
                 if (plan.PrivateFields.ContainsKey(access.Name.Value))
                 {
@@ -847,6 +1359,15 @@ public sealed partial class JavaScriptEmitter
                 foreach (var argument in newExpression.Arguments) ScanExpressionForPrivateHelpers(argument, plan);
                 break;
             case BinaryExpressionSyntax binary:
+                if (binary.OperatorToken == SyntaxKind.InKeyword &&
+                    binary.Left is IdentifierExpressionSyntax { Kind: SyntaxKind.PrivateIdentifier } privateIdentifier &&
+                    plan.PrivateFields.ContainsKey(privateIdentifier.Value))
+                {
+                    RequestHelper(EmitHelperKind.ClassPrivateFieldIn);
+                    ScanExpressionForPrivateHelpers(binary.Right, plan);
+                    break;
+                }
+
                 ScanExpressionForPrivateHelpers(binary.Left, plan);
                 ScanExpressionForPrivateHelpers(binary.Right, plan);
                 break;
@@ -859,10 +1380,34 @@ public sealed partial class JavaScriptEmitter
                 ScanExpressionForPrivateHelpers(parenthesized.Expression, plan);
                 break;
             case PrefixUnaryExpressionSyntax prefix:
-                ScanExpressionForPrivateHelpers(prefix.Operand, plan);
+                if (prefix.OperatorToken is SyntaxKind.PlusPlusToken or SyntaxKind.MinusMinusToken &&
+                    UnwrapPrivateAssignmentTarget(prefix.Operand) is PropertyAccessExpressionSyntax prefixPrivate &&
+                    IsPrivateOperationTarget(plan, prefixPrivate))
+                {
+                    RequestHelper(EmitHelperKind.ClassPrivateFieldGet);
+                    RequestHelper(EmitHelperKind.ClassPrivateFieldSet);
+                    ScanExpressionForPrivateHelpers(prefixPrivate.Expression, plan);
+                }
+                else
+                {
+                    ScanExpressionForPrivateHelpers(prefix.Operand, plan);
+                }
+
                 break;
             case PostfixUnaryExpressionSyntax postfix:
-                ScanExpressionForPrivateHelpers(postfix.Operand, plan);
+                if (postfix.OperatorToken is SyntaxKind.PlusPlusToken or SyntaxKind.MinusMinusToken &&
+                    UnwrapPrivateAssignmentTarget(postfix.Operand) is PropertyAccessExpressionSyntax postfixPrivate &&
+                    IsPrivateOperationTarget(plan, postfixPrivate))
+                {
+                    RequestHelper(EmitHelperKind.ClassPrivateFieldGet);
+                    RequestHelper(EmitHelperKind.ClassPrivateFieldSet);
+                    ScanExpressionForPrivateHelpers(postfixPrivate.Expression, plan);
+                }
+                else
+                {
+                    ScanExpressionForPrivateHelpers(postfix.Operand, plan);
+                }
+
                 break;
             case ElementAccessExpressionSyntax element:
                 ScanExpressionForPrivateHelpers(element.Expression, plan);
@@ -902,6 +1447,7 @@ public sealed partial class JavaScriptEmitter
                 ScanExpressionForPrivateHelpers(nonNull.Expression, plan);
                 break;
             case ArrowFunctionSyntax arrow:
+                ScanParametersForPrivateHelpers(arrow.Parameters, plan);
                 if (arrow.Body is ExpressionSyntax arrowExpression) ScanExpressionForPrivateHelpers(arrowExpression, plan);
                 else if (arrow.Body is BlockSyntax arrowBlock)
                 {
@@ -910,6 +1456,7 @@ public sealed partial class JavaScriptEmitter
 
                 break;
             case FunctionExpressionSyntax { Declaration.Body: not null } function:
+                ScanParametersForPrivateHelpers(function.Declaration.Parameters, plan);
                 foreach (var statement in function.Declaration.Body.Statements) ScanStatementExpressionsForPrivateHelpers(statement, plan);
                 break;
             case TemplateExpressionSyntax template:
@@ -1041,6 +1588,51 @@ public sealed partial class JavaScriptEmitter
 
     private static bool IsPrivateProperty(PropertyDeclarationSyntax property) => IsPrivateName(property.Name);
 
+    private static bool TryGetComputedFieldKeySpec(
+        PropertyDeclarationSyntax property,
+        ClassFieldPlan plan,
+        out bool needsCache)
+    {
+        needsCache = false;
+        if ((property.Modifiers & (SyntaxModifiers.Declare | SyntaxModifiers.Abstract)) != 0 ||
+            (property.Modifiers & SyntaxModifiers.Accessor) != 0 ||
+            IsPrivateProperty(property) ||
+            property.Name is not ComputedPropertyNameSyntax computed ||
+            IsSimpleComputedFieldKey(computed.Expression))
+        {
+            return false;
+        }
+
+        if (IsStaticProperty(property))
+        {
+            if (!plan.TransformPublicStaticFields && !plan.TransformStaticFieldsToBlocks)
+            {
+                return false;
+            }
+
+            needsCache = property.Initializer is not null || plan.UseDefine;
+            return true;
+        }
+
+        if (!plan.MovePublicInstanceFields)
+        {
+            return false;
+        }
+
+        needsCache = property.Initializer is not null || plan.IncludeUninitializedPublicInstanceFields;
+        return true;
+    }
+
+    private static bool IsSimpleComputedFieldKey(ExpressionSyntax expression) =>
+        expression is LiteralExpressionSyntax literal &&
+        literal.Kind is SyntaxKind.StringLiteralExpression
+            or SyntaxKind.NumericLiteralExpression
+            or SyntaxKind.BigIntLiteralExpression
+            or SyntaxKind.NoSubstitutionTemplateLiteral
+            or SyntaxKind.TrueLiteralExpression
+            or SyntaxKind.FalseLiteralExpression
+            or SyntaxKind.NullLiteralExpression;
+
     private static bool IsPrivateName(NameSyntax name) => name.Value.StartsWith('#');
 
     private static bool IsStaticProperty(PropertyDeclarationSyntax property) => (property.Modifiers & SyntaxModifiers.Static) != 0;
@@ -1071,6 +1663,20 @@ public sealed partial class JavaScriptEmitter
             {
                 return name;
             }
+        }
+    }
+
+    private string AllocateGeneratedPrivateStorageBase()
+    {
+        while (true)
+        {
+            var index = _nextGeneratedPrivateStorageIndex++;
+            if (IsReservedTempSlot(index))
+            {
+                continue;
+            }
+
+            return FormatTempVariableName(index);
         }
     }
 
@@ -1228,8 +1834,27 @@ public sealed partial class JavaScriptEmitter
                     case ObjectLiteralExpressionSyntax objectLiteral:
                         foreach (var property in objectLiteral.Properties)
                         {
-                            if (property is PropertyAssignmentSyntax assignment) Walk(assignment.Initializer, visitor);
-                            else if (property is SpreadAssignmentSyntax spread) Walk(spread.Expression, visitor);
+                            switch (property)
+                            {
+                                case PropertyAssignmentSyntax assignment:
+                                    Walk(assignment.Initializer, visitor);
+                                    break;
+                                case ShorthandPropertyAssignmentSyntax { Initializer: not null } shorthand:
+                                    Walk(shorthand.Initializer, visitor);
+                                    break;
+                                case SpreadAssignmentSyntax spread:
+                                    Walk(spread.Expression, visitor);
+                                    break;
+                                case MethodDeclarationSyntax method:
+                                    Walk(method, visitor);
+                                    break;
+                                case GetAccessorDeclarationSyntax getter:
+                                    Walk(getter, visitor);
+                                    break;
+                                case SetAccessorDeclarationSyntax setter:
+                                    Walk(setter, visitor);
+                                    break;
+                            }
                         }
 
                         break;
@@ -1282,6 +1907,9 @@ public sealed partial class JavaScriptEmitter
                 break;
             case ConstructorDeclarationSyntax { Body: not null } constructor:
                 foreach (var statement in constructor.Body.Statements) Walk(statement, visitor);
+                break;
+            case FunctionDeclarationSyntax { Body: not null } function:
+                foreach (var statement in function.Body.Statements) Walk(statement, visitor);
                 break;
             case ClassStaticBlockDeclarationSyntax staticBlock:
                 foreach (var statement in staticBlock.Body.Statements) Walk(statement, visitor);
@@ -1493,16 +2121,6 @@ public sealed partial class JavaScriptEmitter
             {
                 _writer.Write(',');
                 _writer.WriteLine();
-                if (plan!.ClassExpressionAssignedName is not null)
-                {
-                    WriteHelperReference(EmitHelperKind.SetFunctionName);
-                    _writer.Write("(");
-                    _writer.Write(plan.ConstructorTempName!);
-                    _writer.Write(", ");
-                    _writer.Write(QuoteJavaScriptString(plan.ClassExpressionAssignedName));
-                    _writer.WriteLine("),");
-                }
-
                 WriteClassExpressionPostExpressions(members, plan!, plan!.ConstructorTempName!);
                 _writer.Write(plan!.ConstructorTempName!);
                 _writer.Write(')');
@@ -1522,13 +2140,32 @@ public sealed partial class JavaScriptEmitter
                     _writer.WriteLine();
                 }
 
+                var earlyLegacyMemberExport = legacyDecorated &&
+                    _cjsPlan?.IsActive == true &&
+                    classDeclaration is not null &&
+                    !classDeclaration.HasDecorators &&
+                    !classDeclaration.Members
+                        .OfType<ConstructorDeclarationSyntax>()
+                        .Any(static constructor => constructor.Parameters.Any(static parameter => parameter.HasDecorators))
+                    ? GetDirectCjsClassExport(classDeclaration, legacyLocalName!)
+                    : null;
+                var emittedEarlyLegacyMemberExport = false;
                 if (plan is not null)
                 {
+                    if (earlyLegacyMemberExport is not null)
+                    {
+                        _writer.Write(GetCjsExportAccess(earlyLegacyMemberExport));
+                        _writer.Write(" = ");
+                        _writer.Write(legacyLocalName!);
+                        _writer.WriteLine(";");
+                        _cjsPlan!.EmittedLegacyClassExports.Add(classDeclaration!);
+                        emittedEarlyLegacyMemberExport = true;
+                    }
+
                     if (_cjsPlan?.IsActive == true &&
                         !isExpression &&
                         classDeclaration is not null &&
                         !legacyDecorated &&
-                        (classDeclaration.Modifiers & SyntaxModifiers.Export) != 0 &&
                         _cjsPlan.AttachedExports.ContainsKey(classDeclaration))
                     {
                         _deferredClassPostStatements = (members, plan, name);
@@ -1544,7 +2181,9 @@ public sealed partial class JavaScriptEmitter
                 var cjsClassExport = _cjsPlan?.IsActive == true && classDeclaration is not null
                     ? GetDirectCjsClassExport(classDeclaration, legacyLocalName!)
                     : null;
-                if (cjsClassExport is not null && classDeclaration is not null)
+                if (cjsClassExport is not null &&
+                    classDeclaration is not null &&
+                    !emittedEarlyLegacyMemberExport)
                 {
                     _writer.Write(GetCjsExportAccess(cjsClassExport));
                     _writer.Write(" = ");
@@ -1601,6 +2240,12 @@ public sealed partial class JavaScriptEmitter
             WriteSyntheticConstructorWithPlan(instanceInitializers, isDerived, plan, classNode);
         }
 
+        if (IsTargetAtLeast(2022) &&
+            plan is { PendingComputedKeyExpressions.Count: > 0 })
+        {
+            WritePendingComputedKeyStaticBlock(plan);
+        }
+
         if (plan?.EmitStandardPublicFields == true && constructor is not null)
         {
             foreach (var parameter in constructor.Parameters)
@@ -1636,7 +2281,11 @@ public sealed partial class JavaScriptEmitter
             switch (member)
             {
                 case PropertyDeclarationSyntax property:
-                    if (ShouldEmitPropertyInClassBody(property, plan))
+                    if (plan?.AutoAccessors.TryGetValue(property, out var autoAccessorPlan) == true)
+                    {
+                        WriteLoweredAutoAccessor(autoAccessorPlan, plan);
+                    }
+                    else if (ShouldEmitPropertyInClassBody(property, plan))
                     {
                         WriteNativeField(property);
                     }
@@ -1646,13 +2295,20 @@ public sealed partial class JavaScriptEmitter
                         if (property.Name is ComputedPropertyNameSyntax computed)
                         {
                             _writer.Write('[');
-                            WriteExpression(computed.Expression);
+                            if (plan.ComputedPropertyKeyTemps.TryGetValue(property, out var computedKeyTemp))
+                            {
+                                _writer.Write(computedKeyTemp);
+                            }
+                            else
+                            {
+                                WriteExpression(computed.Expression);
+                            }
+
                             _writer.Write(']');
                         }
                         else
                         {
-                            _writer.Write('.');
-                            WriteIdentifier(property.Name);
+                            WriteMemberAccessName(property.Name);
                         }
 
                         _writer.Write(" = ");
@@ -1725,6 +2381,11 @@ public sealed partial class JavaScriptEmitter
 
     private bool ShouldEmitPropertyInClassBody(PropertyDeclarationSyntax property, ClassFieldPlan? plan)
     {
+        if (plan?.AutoAccessors.ContainsKey(property) == true)
+        {
+            return true;
+        }
+
         var isPrivate = IsPrivateProperty(property);
         var isStatic = IsStaticProperty(property);
         if (isPrivate)
@@ -1773,7 +2434,7 @@ public sealed partial class JavaScriptEmitter
             WriteMappedModifier(field, searchStart, field.Name.Span.Start, "accessor");
         }
 
-        WritePropertyName(field.Name);
+        WritePropertyName(field.Name, GetLegacyDecoratorKeyTemp(field));
 
         if (field.Initializer is not null)
         {
@@ -1787,6 +2448,215 @@ public sealed partial class JavaScriptEmitter
         WriteTrailingLineComment(field, skipSemicolon: true);
     }
 
+    private string? GetLegacyDecoratorKeyTemp(SyntaxNode member) =>
+        _currentClassPlan is { } plan &&
+        plan.LegacyDecoratorKeyTemps.TryGetValue(member, out var tempName)
+            ? tempName
+            : null;
+
+    private void WriteLoweredAutoAccessor(AutoAccessorPlan autoAccessorPlan, ClassFieldPlan classPlan)
+    {
+        var property = autoAccessorPlan.Property;
+        if (IsTargetAtLeast(2022))
+        {
+            if (autoAccessorPlan.IsStatic)
+            {
+                _writer.Write("static ");
+            }
+
+            _writer.Write(autoAccessorPlan.StoragePrivateName);
+            if (property.Initializer is not null)
+            {
+                _writer.Write(" = ");
+                WriteExpression(property.Initializer);
+            }
+
+            _writer.WriteLine(";");
+        }
+
+        WriteLoweredAutoAccessorGetter(autoAccessorPlan, classPlan);
+        WriteLoweredAutoAccessorSetter(autoAccessorPlan, classPlan);
+    }
+
+    private void WriteLoweredAutoAccessorGetter(AutoAccessorPlan autoAccessorPlan, ClassFieldPlan classPlan)
+    {
+        if (autoAccessorPlan.IsStatic)
+        {
+            _writer.Write("static ");
+        }
+
+        _writer.Write("get ");
+        if (autoAccessorPlan.Property.Name is ComputedPropertyNameSyntax computed)
+        {
+            _writer.Write('[');
+            var injectWeakMaps = classPlan.WeakMapsInjectedIntoAutoAccessor &&
+                                 ReferenceEquals(classPlan.WeakMapInjectionTarget, autoAccessorPlan);
+            if (injectWeakMaps)
+            {
+                _writer.Write('(');
+                var wroteWeakMap = false;
+                foreach (var privateField in classPlan.PrivateFields.Values)
+                {
+                    if (privateField.IsStatic)
+                    {
+                        continue;
+                    }
+
+                    if (wroteWeakMap)
+                    {
+                        _writer.Write(", ");
+                    }
+
+                    _writer.Write(privateField.VariableName);
+                    _writer.Write(" = new WeakMap()");
+                    wroteWeakMap = true;
+                }
+
+                if (wroteWeakMap)
+                {
+                    _writer.Write(", ");
+                }
+            }
+
+            if (autoAccessorPlan.KeyTempName is not null)
+            {
+                _writer.Write(autoAccessorPlan.KeyTempName);
+                _writer.Write(" = ");
+                WriteAssignmentExpression(computed.Expression);
+            }
+            else
+            {
+                WriteExpression(computed.Expression);
+            }
+
+            if (injectWeakMaps)
+            {
+                _writer.Write(')');
+            }
+
+            _writer.Write(']');
+        }
+        else
+        {
+            WritePropertyName(autoAccessorPlan.Property.Name);
+        }
+
+        _writer.Write("() { return ");
+        WriteLoweredAutoAccessorStorageGet(autoAccessorPlan, classPlan);
+        _writer.WriteLine("; }");
+    }
+
+    private void WriteLoweredAutoAccessorSetter(AutoAccessorPlan autoAccessorPlan, ClassFieldPlan classPlan)
+    {
+        if (autoAccessorPlan.IsStatic)
+        {
+            _writer.Write("static ");
+        }
+
+        _writer.Write("set ");
+        if (autoAccessorPlan.Property.Name is ComputedPropertyNameSyntax &&
+            autoAccessorPlan.KeyTempName is not null)
+        {
+            _writer.Write('[');
+            _writer.Write(autoAccessorPlan.KeyTempName);
+            _writer.Write(']');
+        }
+        else
+        {
+            WritePropertyName(autoAccessorPlan.Property.Name);
+        }
+
+        _writer.Write("(value) { ");
+        if (IsTargetAtLeast(2022))
+        {
+            WriteLoweredAutoAccessorNativeReceiver(autoAccessorPlan, classPlan);
+            _writer.Write('.');
+            _writer.Write(autoAccessorPlan.StoragePrivateName);
+            _writer.Write(" = value; }");
+        }
+        else
+        {
+            WriteHelperReference(EmitHelperKind.ClassPrivateFieldSet);
+            _writer.Write('(');
+            if (autoAccessorPlan.IsStatic)
+            {
+                var temp = classPlan.ConstructorTempName ?? classPlan.ClassName ?? "this";
+                _writer.Write(temp);
+                _writer.Write(", ");
+                _writer.Write(temp);
+            }
+            else
+            {
+                _writer.Write("this");
+                _writer.Write(", ");
+                _writer.Write(autoAccessorPlan.PrivateVariableName!);
+            }
+
+            _writer.Write(", value, \"f\"");
+            if (autoAccessorPlan.IsStatic)
+            {
+                _writer.Write(", ");
+                _writer.Write(autoAccessorPlan.PrivateVariableName!);
+            }
+
+            _writer.Write("); }");
+        }
+
+        _writer.WriteLine();
+    }
+
+    private void WriteLoweredAutoAccessorStorageGet(
+        AutoAccessorPlan autoAccessorPlan,
+        ClassFieldPlan classPlan)
+    {
+        if (IsTargetAtLeast(2022))
+        {
+            WriteLoweredAutoAccessorNativeReceiver(autoAccessorPlan, classPlan);
+            _writer.Write('.');
+            _writer.Write(autoAccessorPlan.StoragePrivateName);
+            return;
+        }
+
+        WriteHelperReference(EmitHelperKind.ClassPrivateFieldGet);
+        _writer.Write('(');
+        if (autoAccessorPlan.IsStatic)
+        {
+            var temp = classPlan.ConstructorTempName ?? classPlan.ClassName ?? "this";
+            _writer.Write(temp);
+            _writer.Write(", ");
+            _writer.Write(temp);
+        }
+        else
+        {
+            _writer.Write("this");
+            _writer.Write(", ");
+            _writer.Write(autoAccessorPlan.PrivateVariableName!);
+        }
+
+        _writer.Write(", \"f\"");
+        if (autoAccessorPlan.IsStatic)
+        {
+            _writer.Write(", ");
+            _writer.Write(autoAccessorPlan.PrivateVariableName!);
+        }
+
+        _writer.Write(')');
+    }
+
+    private void WriteLoweredAutoAccessorNativeReceiver(
+        AutoAccessorPlan autoAccessorPlan,
+        ClassFieldPlan classPlan)
+    {
+        if (!autoAccessorPlan.IsStatic)
+        {
+            _writer.Write("this");
+        }
+        else
+        {
+            _writer.Write(classPlan.ClassName ?? "this");
+        }
+    }
+
     private List<(PropertyDeclarationSyntax Field, bool IsPrivate)> CollectInstanceFieldInitializers(
         IReadOnlyList<ClassElementSyntax> members,
         ClassFieldPlan? plan)
@@ -1796,6 +2666,16 @@ public sealed partial class JavaScriptEmitter
         {
             if (IsStaticProperty(property) || (property.Modifiers & (SyntaxModifiers.Declare | SyntaxModifiers.Abstract)) != 0)
             {
+                continue;
+            }
+
+            if (plan?.AutoAccessors.ContainsKey(property) == true)
+            {
+                if (!IsTargetAtLeast(2022))
+                {
+                    initializers.Add((property, false));
+                }
+
                 continue;
             }
 
@@ -1927,6 +2807,7 @@ public sealed partial class JavaScriptEmitter
         _writer.WriteLine(") {");
         _writer.Indent();
         EmitDetachedLeadingClassComments(classNode);
+        PreparePrivateOperationTempsForSyntheticConstructor(classNode, initializers);
         EmitScopeTempDeclarations(classNode);
         EmitHoistedParameterPrologues(classNode);
         if (isDerived)
@@ -1958,6 +2839,20 @@ public sealed partial class JavaScriptEmitter
         }
     }
 
+    private void WriteConstructorParameterList(ConstructorDeclarationSyntax constructor)
+    {
+        var previousSuppressAliasSubstitution = _suppressClassAliasSubstitution;
+        _suppressClassAliasSubstitution = true;
+        try
+        {
+            WriteParameterListPreservingDecorators(constructor.Parameters, constructor);
+        }
+        finally
+        {
+            _suppressClassAliasSubstitution = previousSuppressAliasSubstitution;
+        }
+    }
+
     private void WriteConstructorWithPlan(
         ConstructorDeclarationSyntax constructor,
         IReadOnlyList<(PropertyDeclarationSyntax Field, bool IsPrivate)> instanceInitializers,
@@ -1971,9 +2866,9 @@ public sealed partial class JavaScriptEmitter
         if (body.Statements.Count == 0 && instanceInitializers.Count == 0 && !hasParameterProperties && !HasBlockComments(body))
         {
             _writer.Write("constructor");
-            WriteParameterListPreservingDecorators(constructor.Parameters, constructor);
+            WriteConstructorParameterList(constructor);
             _writer.Write(' ');
-            EmitFunctionBody(body);
+            EmitFunctionBody(body, parameters: constructor.Parameters);
             _writer.WriteLine();
             return;
         }
@@ -1992,10 +2887,10 @@ public sealed partial class JavaScriptEmitter
             (!isDerived || firstIsSuperCall))
         {
             _writer.Write("constructor");
-            WriteParameterListPreservingDecorators(constructor.Parameters, constructor);
+            WriteConstructorParameterList(constructor);
             _writer.Write(' ');
             PushCjsShadowScope(constructor.Parameters);
-            EmitFunctionBody(body);
+            EmitFunctionBody(body, parameters: constructor.Parameters);
             PopCjsShadowScope();
             ExitNode(constructor);
             _writer.WriteLine();
@@ -2003,10 +2898,11 @@ public sealed partial class JavaScriptEmitter
         }
 
         _writer.Write("constructor");
-        WriteParameterListPreservingDecorators(constructor.Parameters, constructor);
+        WriteConstructorParameterList(constructor);
         _writer.WriteLine(" {");
         _writer.Indent();
         var objectRestScope = PushObjectRestScopeForBlock(body);
+        PreparePrivateOperationTempsForConstructor(body, instanceInitializers);
         EmitScopeTempDeclarations(body);
         if (_objectRestTransformActive)
         {
@@ -2125,6 +3021,26 @@ public sealed partial class JavaScriptEmitter
 
     private void EmitInstanceFieldInitializer(PropertyDeclarationSyntax field, bool isPrivate, ClassFieldPlan? plan)
     {
+        string? computedKeyTemp = null;
+        if (plan is not null)
+        {
+            plan.ComputedPropertyKeyTemps.TryGetValue(field, out computedKeyTemp);
+        }
+
+        if (plan?.AutoAccessors.TryGetValue(field, out var autoAccessorPlan) == true)
+        {
+            if (autoAccessorPlan.PrivateVariableName is not null)
+            {
+                _writer.Write(autoAccessorPlan.PrivateVariableName);
+                _writer.Write(".set(this, ");
+                if (field.Initializer is not null) WriteExpression(field.Initializer);
+                else _writer.Write("void 0");
+                _writer.WriteLine(");");
+            }
+
+            return;
+        }
+
         WriteLeadingLineComments(field);
         MapSourcePosition(SourceMapRanges.GetStart(field.Name));
         if (isPrivate && plan is not null && plan.PrivateFields.TryGetValue(field.Name.Value, out var privateInfo))
@@ -2141,7 +3057,12 @@ public sealed partial class JavaScriptEmitter
 
         if (plan?.UseDefine == true && !IsTargetAtLeast(2022))
         {
-            EmitDefineProperty("this", field.Name, field.Initializer, isStatic: false);
+            EmitDefineProperty(
+                "this",
+                field.Name,
+                field.Initializer,
+                isStatic: false,
+                computedKeyTemp: computedKeyTemp);
             return;
         }
 
@@ -2149,14 +3070,21 @@ public sealed partial class JavaScriptEmitter
         if (field.Name is ComputedPropertyNameSyntax computed)
         {
             _writer.Write('[');
-            WriteExpression(computed.Expression);
+            if (computedKeyTemp is not null)
+            {
+                _writer.Write(computedKeyTemp);
+            }
+            else
+            {
+                WriteExpression(computed.Expression);
+            }
+
             _writer.Write(']');
             MapSourcePosition(SourceMapRanges.GetEnd(field.Name));
         }
         else
         {
-            _writer.Write('.');
-            _writer.WriteUtf8(field.Name.Source.Slice(field.Name.Span));
+            WriteMemberAccessName(field.Name);
             MapSourcePosition(SourceMapRanges.GetEnd(field.Name));
         }
 
@@ -2169,14 +3097,27 @@ public sealed partial class JavaScriptEmitter
         WriteTrailingLineComment(field, skipSemicolon: true);
     }
 
-    private void EmitDefineProperty(string receiver, NameSyntax name, ExpressionSyntax? initializer, bool isStatic, bool commaTerminated = false)
+    private void EmitDefineProperty(
+        string receiver,
+        NameSyntax name,
+        ExpressionSyntax? initializer,
+        bool isStatic,
+        bool commaTerminated = false,
+        string? computedKeyTemp = null)
     {
         _writer.Write("Object.defineProperty(");
         _writer.Write(receiver);
         _writer.Write(", ");
         if (name is ComputedPropertyNameSyntax computed)
         {
-            WriteExpression(computed.Expression);
+            if (computedKeyTemp is not null)
+            {
+                _writer.Write(computedKeyTemp);
+            }
+            else
+            {
+                WriteExpression(computed.Expression);
+            }
         }
         else if (name is IdentifierNameSyntax identifier)
         {
@@ -2200,6 +3141,65 @@ public sealed partial class JavaScriptEmitter
         _writer.WriteLine(commaTerminated ? "})," : "});");
     }
 
+    private void WritePendingComputedKeyStaticBlock(ClassFieldPlan plan)
+    {
+        _writer.Write("static { ");
+        for (var i = 0; i < plan.PendingComputedKeyExpressions.Count; i++)
+        {
+            if (i > 0)
+            {
+                _writer.Write(", ");
+            }
+
+            var pending = plan.PendingComputedKeyExpressions[i];
+            if (pending.TempName is not null)
+            {
+                _writer.Write(pending.TempName);
+                _writer.Write(" = ");
+                WriteAssignmentExpression(pending.Expression);
+            }
+            else
+            {
+                WriteExpression(pending.Expression);
+            }
+        }
+
+        _writer.WriteLine("; }");
+    }
+
+    private void EmitWithStaticInitializerContext(
+        ClassFieldPlan plan,
+        string? classTempName,
+        string replaceThis,
+        Action writeInitializer)
+    {
+        var previousSuperTempName = _staticBlockSuperTempName;
+        var previousClassTempName = _staticBlockClassTempName;
+        var previousValueTemps = _staticBlockSuperValueTemps;
+        var previousKeyTemps = _staticBlockSuperKeyTemps;
+        var previousUpdatePlans = _staticBlockSuperUpdatePlans;
+        var previousReplaceThis = _replaceThisWith;
+        _staticBlockSuperTempName = plan.SuperClassTempName;
+        _staticBlockClassTempName = classTempName;
+        _staticBlockSuperValueTemps = plan.SuperValueTemps;
+        _staticBlockSuperKeyTemps = plan.SuperKeyTemps;
+        _staticBlockSuperUpdatePlans = plan.SuperUpdatePlans;
+        _replaceThisWith = replaceThis;
+        try
+        {
+            writeInitializer();
+        }
+        finally
+        {
+            _staticBlockSuperKeyTemps = previousKeyTemps;
+            _staticBlockSuperValueTemps = previousValueTemps;
+            _staticBlockSuperUpdatePlans = previousUpdatePlans;
+            _staticBlockClassTempName = previousClassTempName;
+            _staticBlockSuperTempName = previousSuperTempName;
+            _replaceThisWith = previousReplaceThis;
+        }
+    }
+
     private void EmitPostClassStatements(IReadOnlyList<ClassElementSyntax> members, ClassFieldPlan plan, IdentifierNameSyntax? className)
     {
         if (!plan.TransformPrivate && plan.TransformStaticFieldsToBlocks)
@@ -2213,22 +3213,58 @@ public sealed partial class JavaScriptEmitter
             return;
         }
 
-        if (plan.TransformPrivate && plan.ConstructorTempName is not null && className is not null)
+        var wrotePendingExpression = false;
+        if (plan.ConstructorTempName is not null && className is not null)
         {
             _writer.Write(plan.ConstructorTempName);
             _writer.Write(" = ");
             WriteIdentifier(className);
-            _writer.WriteLine(";");
+            wrotePendingExpression = true;
         }
 
-        if (plan.TransformPrivate)
+        if (plan.TransformPrivate && !plan.WeakMapsInjectedIntoAutoAccessor)
         {
             foreach (var privateField in plan.PrivateFields.Values)
             {
                 if (privateField.IsStatic) continue;
+                if (wrotePendingExpression)
+                {
+                    _writer.Write(", ");
+                }
+
                 _writer.Write(privateField.VariableName);
-                _writer.WriteLine(" = new WeakMap();");
+                _writer.Write(" = new WeakMap()");
+                wrotePendingExpression = true;
             }
+        }
+
+        if (!IsTargetAtLeast(2022))
+        {
+            foreach (var pending in plan.PendingComputedKeyExpressions)
+            {
+                if (wrotePendingExpression)
+                {
+                    _writer.Write(", ");
+                }
+
+                if (pending.TempName is not null)
+                {
+                    _writer.Write(pending.TempName);
+                    _writer.Write(" = ");
+                    WriteAssignmentExpression(pending.Expression);
+                }
+                else
+                {
+                    WriteExpression(pending.Expression);
+                }
+
+                wrotePendingExpression = true;
+            }
+        }
+
+        if (wrotePendingExpression)
+        {
+            _writer.WriteLine(";");
         }
 
         var mapAssignmentEndToName = plan.RequiresConstructorTemp ||
@@ -2262,59 +3298,135 @@ public sealed partial class JavaScriptEmitter
                     continue;
                 }
 
-                WriteLeadingLineComments(property);
-                _writer.Write(privateInfo.VariableName);
-                _writer.Write(" = { value: ");
-                if (property.Initializer is not null) WriteExpression(property.Initializer);
-                else _writer.Write("void 0");
-                _writer.WriteLine(" };");
+                EmitWithStaticInitializerContext(
+                    plan,
+                    plan.ConstructorTempName,
+                    plan.ConstructorTempName ?? plan.ClassName ?? receiver,
+                    () =>
+                    {
+                        WriteLeadingLineComments(property);
+                        _writer.Write(privateInfo.VariableName);
+                        _writer.Write(" = { value: ");
+                        if (property.Initializer is not null) WriteExpression(property.Initializer);
+                        else _writer.Write("void 0");
+                        _writer.WriteLine(" };");
+                    });
+            }
+            else if (plan.AutoAccessors.TryGetValue(property, out var autoAccessorPlan) &&
+                     autoAccessorPlan.IsStatic &&
+                     autoAccessorPlan.PrivateVariableName is not null)
+            {
+                EmitWithStaticInitializerContext(
+                    plan,
+                    plan.ConstructorTempName,
+                    plan.ConstructorTempName ?? plan.ClassName ?? receiver,
+                    () =>
+                    {
+                        _writer.Write(autoAccessorPlan.PrivateVariableName);
+                        _writer.Write(" = { value: ");
+                        if (property.Initializer is not null) WriteExpression(property.Initializer);
+                        else _writer.Write("void 0");
+                        _writer.WriteLine(" };");
+                    });
             }
             else if (plan.TransformPublicStaticFields || plan.TransformStaticFieldsToBlocks)
             {
                 if (!plan.TransformPublicStaticFields) continue;
                 if (property.Initializer is null && !plan.UseDefine) continue;
-                WriteLeadingLineComments(property);
-                if (plan.UseDefine)
+                var previousSuperTempName = _staticBlockSuperTempName;
+                var previousClassTempName = _staticBlockClassTempName;
+                var previousValueTemps = _staticBlockSuperValueTemps;
+                var previousKeyTemps = _staticBlockSuperKeyTemps;
+                var previousUpdatePlans = _staticBlockSuperUpdatePlans;
+                var previousReplaceThis = _replaceThisWith;
+                _staticBlockSuperTempName = plan.SuperClassTempName;
+                _staticBlockClassTempName = plan.ConstructorTempName;
+                _staticBlockSuperValueTemps = plan.SuperValueTemps;
+                _staticBlockSuperKeyTemps = plan.SuperKeyTemps;
+                _staticBlockSuperUpdatePlans = plan.SuperUpdatePlans;
+                _replaceThisWith = plan.ConstructorTempName ?? plan.ClassName;
+                try
                 {
-                    EmitDefineProperty(receiver, property.Name, property.Initializer, isStatic: true);
-                }
-                else
-                {
-                    MapSourcePosition(SourceMapRanges.GetStart(property.Name));
-                    _writer.Write(receiver);
-                    if (property.Name is ComputedPropertyNameSyntax computed)
+                    plan.ComputedPropertyKeyTemps.TryGetValue(property, out var computedKeyTemp);
+                    WriteLeadingLineComments(property);
+                    if (plan.UseDefine)
                     {
-                        _writer.Write('[');
-                        WriteExpression(computed.Expression);
-                        _writer.Write(']');
-                        MapSourcePosition(SourceMapRanges.GetEnd(property.Name));
+                        EmitDefineProperty(
+                            receiver,
+                            property.Name,
+                            property.Initializer,
+                            isStatic: true,
+                            computedKeyTemp: computedKeyTemp);
                     }
                     else
                     {
-                        _writer.Write('.');
-                        _writer.WriteUtf8(property.Name.Source.Slice(property.Name.Span));
-                        MapSourcePosition(SourceMapRanges.GetEnd(property.Name));
-                    }
+                        MapSourcePosition(SourceMapRanges.GetStart(property.Name));
+                        _writer.Write(receiver);
+                        if (property.Name is ComputedPropertyNameSyntax computed)
+                        {
+                            _writer.Write('[');
+                            if (computedKeyTemp is not null)
+                            {
+                                _writer.Write(computedKeyTemp);
+                            }
+                            else
+                            {
+                                WriteExpression(computed.Expression);
+                            }
 
-                    _writer.Write(" = ");
-                    WriteExpression(property.Initializer!);
-                    if (mapAssignmentEndToName)
-                    {
-                        MapSourcePosition(SourceMapRanges.GetEnd(property.Name));
-                    }
+                            _writer.Write(']');
+                            MapSourcePosition(SourceMapRanges.GetEnd(property.Name));
+                        }
+                        else
+                        {
+                            WriteMemberAccessName(property.Name);
+                            MapSourcePosition(SourceMapRanges.GetEnd(property.Name));
+                        }
 
-                    _writer.Write(';');
-                    MapSourcePosition(SourceMapRanges.GetEnd(property));
-                    _writer.WriteLine();
-                    WriteTrailingLineComment(property, skipSemicolon: true);
+                        _writer.Write(" = ");
+                        WriteExpression(property.Initializer!);
+                        if (mapAssignmentEndToName)
+                        {
+                            MapSourcePosition(SourceMapRanges.GetEnd(property.Name));
+                        }
+
+                        _writer.Write(';');
+                        MapSourcePosition(SourceMapRanges.GetEnd(property));
+                        _writer.WriteLine();
+                        WriteTrailingLineComment(property, skipSemicolon: true);
+                    }
+                }
+                finally
+                {
+                    _staticBlockSuperKeyTemps = previousKeyTemps;
+                    _staticBlockSuperValueTemps = previousValueTemps;
+                    _staticBlockSuperUpdatePlans = previousUpdatePlans;
+                    _staticBlockClassTempName = previousClassTempName;
+                    _staticBlockSuperTempName = previousSuperTempName;
+                    _replaceThisWith = previousReplaceThis;
                 }
             }
         }
     }
 
+    private void WriteMemberAccessName(NameSyntax name)
+    {
+        if (name is IdentifierNameSyntax ||
+            name is LiteralNameSyntax { Kind: SyntaxKind.PrivateIdentifier })
+        {
+            _writer.Write('.');
+            _writer.WriteUtf8(name.Source.Slice(name.Span));
+            return;
+        }
+
+        _writer.Write('[');
+        _writer.WriteUtf8(name.Source.Slice(name.Span));
+        _writer.Write(']');
+    }
+
     private void WriteClassExpressionPostExpressions(IReadOnlyList<ClassElementSyntax> members, ClassFieldPlan plan, string receiver)
     {
-        if (plan.TransformPrivate)
+        if (plan.TransformPrivate && !plan.WeakMapsInjectedIntoAutoAccessor)
         {
             foreach (var privateField in plan.PrivateFields.Values)
             {
@@ -2322,6 +3434,35 @@ public sealed partial class JavaScriptEmitter
                 _writer.Write(privateField.VariableName);
                 _writer.WriteLine(" = new WeakMap(),");
             }
+        }
+
+        if (!IsTargetAtLeast(2022))
+        {
+            foreach (var pending in plan.PendingComputedKeyExpressions)
+            {
+                if (pending.TempName is not null)
+                {
+                    _writer.Write(pending.TempName);
+                    _writer.Write(" = ");
+                    WriteAssignmentExpression(pending.Expression);
+                }
+                else
+                {
+                    WriteExpression(pending.Expression);
+                }
+
+                _writer.WriteLine(",");
+            }
+        }
+
+        if (plan.ClassExpressionAssignedName is not null)
+        {
+            WriteHelperReference(EmitHelperKind.SetFunctionName);
+            _writer.Write('(');
+            _writer.Write(receiver);
+            _writer.Write(", ");
+            _writer.Write(QuoteJavaScriptString(plan.ClassExpressionAssignedName));
+            _writer.WriteLine("),");
         }
 
         foreach (var member in members)
@@ -2347,37 +3488,92 @@ public sealed partial class JavaScriptEmitter
                     continue;
                 }
 
-                _writer.Write(privateInfo.VariableName);
-                _writer.Write(" = { value: ");
-                if (property.Initializer is not null) WriteExpression(property.Initializer);
-                else _writer.Write("void 0");
-                _writer.WriteLine(" },");
+                EmitWithStaticInitializerContext(plan, receiver, receiver, () =>
+                {
+                    _writer.Write(privateInfo.VariableName);
+                    _writer.Write(" = { value: ");
+                    if (property.Initializer is not null) WriteExpression(property.Initializer);
+                    else _writer.Write("void 0");
+                    _writer.WriteLine(" },");
+                });
+            }
+            else if (plan.AutoAccessors.TryGetValue(property, out var autoAccessorPlan) &&
+                     autoAccessorPlan.IsStatic &&
+                     autoAccessorPlan.PrivateVariableName is not null)
+            {
+                EmitWithStaticInitializerContext(plan, receiver, receiver, () =>
+                {
+                    _writer.Write(autoAccessorPlan.PrivateVariableName);
+                    _writer.Write(" = { value: ");
+                    if (property.Initializer is not null) WriteExpression(property.Initializer);
+                    else _writer.Write("void 0");
+                    _writer.WriteLine(" },");
+                });
             }
             else if (plan.TransformPublicStaticFields)
             {
                 if (property.Initializer is null && !plan.UseDefine) continue;
-                if (plan.UseDefine)
+                var previousSuperTempName = _staticBlockSuperTempName;
+                var previousClassTempName = _staticBlockClassTempName;
+                var previousValueTemps = _staticBlockSuperValueTemps;
+                var previousKeyTemps = _staticBlockSuperKeyTemps;
+                var previousUpdatePlans = _staticBlockSuperUpdatePlans;
+                var previousReplaceThis = _replaceThisWith;
+                _staticBlockSuperTempName = plan.SuperClassTempName;
+                _staticBlockClassTempName = receiver;
+                _staticBlockSuperValueTemps = plan.SuperValueTemps;
+                _staticBlockSuperKeyTemps = plan.SuperKeyTemps;
+                _staticBlockSuperUpdatePlans = plan.SuperUpdatePlans;
+                _replaceThisWith = receiver;
+                try
                 {
-                    EmitDefineProperty(receiver, property.Name, property.Initializer, isStatic: true, commaTerminated: true);
-                }
-                else
-                {
-                    _writer.Write(receiver);
-                    if (property.Name is ComputedPropertyNameSyntax computed)
+                    plan.ComputedPropertyKeyTemps.TryGetValue(property, out var computedKeyTemp);
+                    if (plan.UseDefine)
                     {
-                        _writer.Write('[');
-                        WriteExpression(computed.Expression);
-                        _writer.Write(']');
+                        EmitDefineProperty(
+                            receiver,
+                            property.Name,
+                            property.Initializer,
+                            isStatic: true,
+                            commaTerminated: true,
+                            computedKeyTemp: computedKeyTemp);
                     }
                     else
                     {
-                        _writer.Write('.');
-                        WriteIdentifier(property.Name);
-                    }
+                        _writer.Write(receiver);
+                        if (property.Name is ComputedPropertyNameSyntax computed)
+                        {
+                            _writer.Write('[');
+                            if (computedKeyTemp is not null)
+                            {
+                                _writer.Write(computedKeyTemp);
+                            }
+                            else
+                            {
+                                WriteExpression(computed.Expression);
+                            }
 
-                    _writer.Write(" = ");
-                    WriteExpression(property.Initializer!);
-                    _writer.WriteLine(",");
+                            _writer.Write(']');
+                        }
+                        else
+                        {
+                            _writer.Write('.');
+                            WriteIdentifier(property.Name);
+                        }
+
+                        _writer.Write(" = ");
+                        WriteExpression(property.Initializer!);
+                        _writer.WriteLine(",");
+                    }
+                }
+                finally
+                {
+                    _staticBlockSuperKeyTemps = previousKeyTemps;
+                    _staticBlockSuperValueTemps = previousValueTemps;
+                    _staticBlockSuperUpdatePlans = previousUpdatePlans;
+                    _staticBlockClassTempName = previousClassTempName;
+                    _staticBlockSuperTempName = previousSuperTempName;
+                    _replaceThisWith = previousReplaceThis;
                 }
             }
         }
@@ -2388,9 +3584,31 @@ public sealed partial class JavaScriptEmitter
         WriteLeadingLineComments(staticBlock);
         var previousReplaceThis = _replaceThisWith;
         _replaceThisWith = plan.ConstructorTempName ?? plan.ClassName;
+        var previousSuperTempName = _staticBlockSuperTempName;
+        var previousClassTempName = _staticBlockClassTempName;
+        var previousValueTemps = _staticBlockSuperValueTemps;
+        var previousKeyTemps = _staticBlockSuperKeyTemps;
+        var previousUpdatePlans = _staticBlockSuperUpdatePlans;
+        var staticBlockTemps = PrepareStaticBlockSuperRewrite(
+            staticBlock.Body,
+            plan,
+            plan.ConstructorTempName ?? plan.ClassName);
+        PreparePrivateOperationTempsForScope(staticBlock.Body, null, staticBlock.Body.Statements);
+        if (GetPrivateOperationTempDeclarationsForScope(staticBlock.Body) is { Count: > 0 } privateTemps)
+        {
+            staticBlockTemps.AddRange(privateTemps);
+        }
+
         _writer.WriteLine("(() => {");
         _writer.Indent();
-        EmitScopeTempDeclarations(staticBlock.Body);
+        if (staticBlockTemps.Count > 0)
+        {
+            _writer.Write("var ");
+            _writer.Write(string.Join(", ", staticBlockTemps));
+            _writer.WriteLine(";");
+        }
+
+        EmitScopeTempDeclarations(staticBlock.Body, includePrivate: false);
         _classStaticBlockAwaitDepth++;
         try
         {
@@ -2410,6 +3628,11 @@ public sealed partial class JavaScriptEmitter
 
         _writer.Unindent();
         _writer.WriteLine(commaTerminated ? "})()," : "})();");
+        _staticBlockSuperKeyTemps = previousKeyTemps;
+        _staticBlockSuperValueTemps = previousValueTemps;
+        _staticBlockSuperUpdatePlans = previousUpdatePlans;
+        _staticBlockClassTempName = previousClassTempName;
+        _staticBlockSuperTempName = previousSuperTempName;
         _replaceThisWith = previousReplaceThis;
     }
 
@@ -2514,15 +3737,46 @@ public sealed partial class JavaScriptEmitter
         return true;
     }
 
-    private bool TryWritePrivateFieldAssignment(AssignmentExpressionSyntax assignment)
+    private bool TryWritePrivateFieldIn(BinaryExpressionSyntax binary)
     {
-        if (assignment.OperatorToken != SyntaxKind.EqualsToken ||
-            assignment.Left is not PropertyAccessExpressionSyntax access ||
-            _currentClassPlan?.TransformPrivate != true ||
-            !IsPrivateName(access.Name))
+        if (_currentClassPlan?.TransformPrivate != true ||
+            binary.OperatorToken != SyntaxKind.InKeyword ||
+            binary.Left is not IdentifierExpressionSyntax { Kind: SyntaxKind.PrivateIdentifier } privateIdentifier ||
+            !_currentClassPlan.PrivateFields.TryGetValue(privateIdentifier.Value, out var info))
         {
             return false;
         }
+
+        WriteHelperReference(EmitHelperKind.ClassPrivateFieldIn);
+        _writer.Write("(");
+        _writer.Write(info.VariableName);
+        _writer.Write(", ");
+        WriteExpression(binary.Right);
+        _writer.Write(')');
+        return true;
+    }
+
+    private bool TryWritePrivateFieldAssignment(AssignmentExpressionSyntax assignment)
+    {
+        if (_currentClassPlan?.TransformPrivate != true)
+        {
+            return false;
+        }
+
+        var assignmentAccess = UnwrapPrivateAssignmentTarget(assignment.Left) as PropertyAccessExpressionSyntax;
+        if (assignment.OperatorToken != SyntaxKind.EqualsToken)
+        {
+            return assignmentAccess is not null &&
+                   IsPrivateName(assignmentAccess.Name) &&
+                   TryWritePrivateOperationCompoundAssignment(assignment);
+        }
+
+        if (assignmentAccess is null || !IsPrivateName(assignmentAccess.Name))
+        {
+            return false;
+        }
+
+        var access = assignmentAccess;
 
         if (!_currentClassPlan.PrivateFields.TryGetValue(access.Name.Value, out var info))
         {
@@ -2540,7 +3794,7 @@ public sealed partial class JavaScriptEmitter
             _writer.Write(", ");
             WriteExpression(assignment.Right);
             _writer.Write(", \"a\", ");
-            _writer.Write(accessInfo.SetterName);
+            _writer.Write(accessInfo.SetterName!);
             _writer.Write(')');
             return true;
         }
@@ -2567,6 +3821,183 @@ public sealed partial class JavaScriptEmitter
 
         _writer.Write(')');
         return true;
+    }
+
+    private bool TryWritePrivateDestructuringAssignment(AssignmentExpressionSyntax assignment, bool needsValue)
+    {
+        if (assignment.OperatorToken != SyntaxKind.EqualsToken ||
+            _currentClassPlan?.TransformPrivate != true ||
+            _privateDestructuringPlansStorage is null ||
+            !_privateDestructuringPlansStorage.TryGetValue(assignment, out var destructuringPlan) ||
+            destructuringPlan.Targets.Count == 0)
+        {
+            return false;
+        }
+
+        var left = SkipParentheses(assignment.Left);
+        var wrapInParentheses = needsValue && !_suppressPrivateDestructuringAssignmentParens;
+        if (wrapInParentheses) _writer.Write('(');
+
+        var firstReceiver = true;
+        foreach (var targetPlan in destructuringPlan.Targets)
+        {
+            if (!firstReceiver) _writer.Write(", ");
+            firstReceiver = false;
+            _writer.Write(targetPlan.ReceiverTempName);
+            _writer.Write(" = ");
+            WriteExpression(targetPlan.Target.Expression);
+        }
+
+        if (!firstReceiver) _writer.Write(", ");
+        WritePrivateDestructuringTarget(left, destructuringPlan);
+        _writer.Write(" = ");
+        WriteExpression(assignment.Right);
+        if (wrapInParentheses) _writer.Write(')');
+        return true;
+    }
+
+    private void WritePrivateDestructuringTarget(
+        ExpressionSyntax target,
+        PrivateDestructuringPlan destructuringPlan)
+    {
+        if (target is ParenthesizedExpressionSyntax parenthesized)
+        {
+            _writer.Write('(');
+            WritePrivateDestructuringTarget(parenthesized.Expression, destructuringPlan);
+            _writer.Write(')');
+            return;
+        }
+
+        foreach (var targetPlan in destructuringPlan.Targets)
+        {
+            if (ReferenceEquals(targetPlan.Target, target))
+            {
+                WritePrivateDestructuringSetterWrapper(targetPlan);
+                return;
+            }
+        }
+
+        if (target is AssignmentExpressionSyntax { OperatorToken: SyntaxKind.EqualsToken } defaultAssignment)
+        {
+            WritePrivateDestructuringTarget(defaultAssignment.Left, destructuringPlan);
+            _writer.Write(" = ");
+            WriteExpression(defaultAssignment.Right);
+            return;
+        }
+
+        if (target is BinaryExpressionSyntax { OperatorToken: SyntaxKind.EqualsToken } defaultBinary)
+        {
+            WritePrivateDestructuringTarget(defaultBinary.Left, destructuringPlan);
+            _writer.Write(" = ");
+            WriteExpression(defaultBinary.Right);
+            return;
+        }
+
+        switch (target)
+        {
+            case ArrayLiteralExpressionSyntax array:
+                _writer.Write('[');
+                for (var i = 0; i < array.Elements.Count; i++)
+                {
+                    if (i > 0) _writer.Write(", ");
+                    var element = array.Elements[i];
+                    if (element is OmittedExpressionSyntax)
+                    {
+                        continue;
+                    }
+
+                    if (element is SpreadElementSyntax spread)
+                    {
+                        _writer.Write("...");
+                        WritePrivateDestructuringTarget(spread.Expression, destructuringPlan);
+                    }
+                    else
+                    {
+                        WritePrivateDestructuringTarget(element, destructuringPlan);
+                    }
+                }
+
+                _writer.Write(']');
+                return;
+            case ObjectLiteralExpressionSyntax objectLiteral:
+                _writer.Write("{ ");
+                var wroteProperty = false;
+                foreach (var property in objectLiteral.Properties)
+                {
+                    if (wroteProperty) _writer.Write(", ");
+                    switch (property)
+                    {
+                        case PropertyAssignmentSyntax assignment:
+                            WritePropertyName(assignment.Name);
+                            _writer.Write(": ");
+                            WritePrivateDestructuringTarget(assignment.Initializer, destructuringPlan);
+                            wroteProperty = true;
+                            break;
+                        case ShorthandPropertyAssignmentSyntax shorthand:
+                            WriteIdentifier(shorthand.Name);
+                            if (shorthand.Initializer is not null)
+                            {
+                                _writer.Write(" = ");
+                                WriteExpression(shorthand.Initializer);
+                            }
+
+                            wroteProperty = true;
+                            break;
+                        case SpreadAssignmentSyntax spread:
+                            _writer.Write("...");
+                            WritePrivateDestructuringTarget(spread.Expression, destructuringPlan);
+                            wroteProperty = true;
+                            break;
+                    }
+                }
+
+                _writer.Write(" }");
+                return;
+            default:
+                WriteExpression(target);
+                return;
+        }
+    }
+
+    private void WritePrivateDestructuringSetterWrapper(PrivateDestructuringTargetPlan targetPlan)
+    {
+        var plan = _currentClassPlan!;
+        var access = targetPlan.Target;
+        _writer.Write("({ set value(");
+        _writer.Write(targetPlan.ValueParamName);
+        _writer.Write(") { ");
+        WriteHelperReference(EmitHelperKind.ClassPrivateFieldSet);
+        _writer.Write("(");
+        _writer.Write(targetPlan.ReceiverTempName);
+        _writer.Write(", ");
+        if (plan.PrivateFields.TryGetValue(access.Name.Value, out var info))
+        {
+            if (info.IsStatic)
+            {
+                _writer.Write(plan.ConstructorTempName ?? plan.ClassName ?? "void 0");
+                _writer.Write(", ");
+                _writer.Write(targetPlan.ValueParamName);
+                _writer.Write(", \"f\", ");
+                _writer.Write(info.VariableName);
+            }
+            else
+            {
+                _writer.Write(info.VariableName);
+                _writer.Write(", ");
+                _writer.Write(targetPlan.ValueParamName);
+                _writer.Write(", \"f\"");
+            }
+        }
+        else if (plan.PrivateAccesses.TryGetValue(access.Name.Value, out var accessInfo))
+        {
+            WritePrivateAccessState(accessInfo);
+            _writer.Write(", ");
+            _writer.Write(targetPlan.ValueParamName);
+            _writer.Write(", \"a\", ");
+            _writer.Write(accessInfo.SetterName!);
+        }
+
+        _writer.Write("); } }).value");
     }
 
     private void WritePrivateAccessState(PrivateAccessPlan info)
