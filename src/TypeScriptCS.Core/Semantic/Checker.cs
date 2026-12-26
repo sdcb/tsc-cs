@@ -28960,6 +28960,11 @@ public sealed partial class Checker
         // checks a default initializer against the parameter type after optional
         // undefined removal, reporting TS2322 on the parameter name.
         var widened = WidenForAssignment(initializerType, expectedType);
+        if (IsNamespaceLikeDefaultInitializerValue(widened))
+        {
+            return;
+        }
+
         if (IsSameInstantiationOrAssignable(widened, expectedType))
         {
             return;
@@ -28970,6 +28975,19 @@ public sealed partial class Checker
             expectedType,
             initializer);
         ReportRelationFailure(displayedInitializerType, expectedType, diagnosticSpan, 2322);
+    }
+
+    private static bool IsNamespaceLikeDefaultInitializerValue(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        return type is ModuleNamespaceType ||
+            type is ObjectType
+            {
+                IsClassConstructorValue: false,
+                ConstructSignatures.Count: 0,
+                Name: { } name,
+            } &&
+            name.StartsWith("typeof ", StringComparison.Ordinal);
     }
 
     private void BindParameterPattern(
