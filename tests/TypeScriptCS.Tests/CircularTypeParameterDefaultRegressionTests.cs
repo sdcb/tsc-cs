@@ -258,4 +258,16 @@ public sealed class CircularTypeParameterDefaultRegressionTests
 
         Assert.Empty(TestCompiler.CompileDiagnostics(source));
     }
+
+    [Fact]
+    public void ReportsSecondParameterDefaultReenteringSameInterface()
+    {
+        const string source = "interface Box<T = string, U = Box<T>> { value: U }";
+
+        var diagnostics = TestCompiler.CompileDiagnosticsWithPositions(source);
+
+        Assert.Equal(
+            [(1, 31, 2716, "Type parameter 'U' has a circular default.")],
+            diagnostics);
+    }
 }

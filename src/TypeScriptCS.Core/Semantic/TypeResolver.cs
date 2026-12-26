@@ -2910,6 +2910,9 @@ public sealed class TypeResolver
     [ThreadStatic]
     private static List<(TypeResolver Owner, TypeParameterSyntax Parameter)>? t_suppressedResolvingTypeParameterDefaults;
 
+    [ThreadStatic]
+    private static List<(TypeResolver Owner, TypeParameterSyntax Parameter)>? t_instantiatingTypeParameterDefaults;
+
     private enum TypeParameterDefaultState
     {
         Resolving,
@@ -16722,7 +16725,47 @@ public sealed class TypeResolver
             environment[name] = completed ?? new TypeParameterType(name, identity: parameters[i]);
         }
 
-        return ResolveType(parameter.Default, environment);
+        var previousState = entry.State;
+        var previousDefaultType = entry.DefaultType;
+        var activeDefaults = t_instantiatingTypeParameterDefaults ??= [];
+        for (var i = 0; i < activeDefaults.Count; i++)
+        {
+            if (ReferenceEquals(activeDefaults[i].Parameter, parameter))
+            {
+                ReportCircularTypeParameterDefault(parameter);
+                return ErrorType.Instance;
+            }
+        }
+
+        activeDefaults.Add((this, parameter));
+        entry.State = TypeParameterDefaultState.Resolving;
+        try
+        {
+            var resolved = ResolveType(parameter.Default, environment);
+            if (entry.State == TypeParameterDefaultState.Circular)
+            {
+                ReportCircularTypeParameterDefault(parameter);
+                return ErrorType.Instance;
+            }
+
+            entry.State = previousState;
+            entry.DefaultType = previousDefaultType;
+            return resolved;
+        }
+        catch
+        {
+            entry.State = previousState;
+            entry.DefaultType = previousDefaultType;
+            throw;
+        }
+        finally
+        {
+            activeDefaults.RemoveAt(activeDefaults.Count - 1);
+            if (activeDefaults.Count == 0)
+            {
+                t_instantiatingTypeParameterDefaults = null;
+            }
+        }
     }
 
     private static bool DefaultSyntaxMayReferenceParameters(
