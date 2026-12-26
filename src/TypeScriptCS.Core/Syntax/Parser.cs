@@ -1805,7 +1805,12 @@ public sealed class Parser
                 Expect(SyntaxKind.OpenBraceToken, 1005, "'{' expected.");
             }
 
-            return null;
+            // Provenance: pinned typescript-go internal/parser/parser.go parseBlock.
+            // When a required body brace is missing and no semicolon/ASI terminates the
+            // declaration, parseBlock still returns an empty missing Block node. Keeping
+            // the node lets the emitter and checker see the recovered declaration (for
+            // example, a constructor with a missing body prints as `constructor() { }`).
+            return new BlockSyntax(_source, new TextSpan(_current.Start, 0), []);
         }
 
         var previous = _inGenerator;
@@ -1853,7 +1858,18 @@ public sealed class Parser
     {
         var result = new SyntaxListBuilder<ParameterSyntax>();
         TextSpan? trailingCommaSpan = null;
-        Expect(SyntaxKind.OpenParenToken, 1005, "'(' expected.");
+        if (!At(SyntaxKind.OpenParenToken))
+        {
+            // Provenance: pinned typescript-go internal/parser/parser.go parseParameters.
+            // When the opening parenthesis is missing, return a missing parameter list
+            // without entering list recovery or expecting the matching ')'. This keeps
+            // one TS1005 diagnostic at the recovery token and lets the enclosing construct
+            // resume from the same token.
+            Expect(SyntaxKind.OpenParenToken, 1005, "'(' expected.");
+            return result.ToList();
+        }
+
+        NextToken();
         var previousGenerator = _inGenerator;
         var previousAwait = _awaitContext;
         var previousParsingContexts = PushParsingContext(ParsingContext.Parameters);
@@ -2411,6 +2427,7 @@ public sealed class Parser
         {
             NextToken();
             var typeParameters = ParseTypeParameters(TypeParameterOwnerKind.ConstOnly);
+            var hasParameterList = At(SyntaxKind.OpenParenToken);
             var parameters = ParseParameters(allowLegacyParameterDecorators: _experimentalDecorators);
             TypeSyntax? returnType = null;
             if (Take(SyntaxKind.ColonToken))
@@ -2420,13 +2437,21 @@ public sealed class Parser
 
             var body = ParseClassFunctionBody(isGenerator: false, reportBraceOrSemicolon: true);
             var constructor = new ConstructorDeclarationSyntax(_source, SpanFrom(start), modifiers, typeParameters, parameters, returnType, body);
-            ValidateMemberModifiers(
-                SyntaxKind.Constructor,
-                parsedModifiers,
-                in modifierNodes,
-                ModifierParentKind.ClassLike,
-                isPrivateIdentifierMember: false,
-                _currentClassIsAbstract);
+            if (hasParameterList)
+            {
+                // Provenance: pinned typescript-go checkSignatureDeclaration /
+                // checkGrammarModifiers. A missing '(' produces blocking TS1005 before
+                // checker grammar checks, so recovered constructor-form fields must not
+                // leak parser-side modifier diagnostics or disturb same-position recovery.
+                ValidateMemberModifiers(
+                    SyntaxKind.Constructor,
+                    parsedModifiers,
+                    in modifierNodes,
+                    ModifierParentKind.ClassLike,
+                    isPrivateIdentifierMember: false,
+                    _currentClassIsAbstract);
+            }
+
             return WithDecorators(constructor, decorators);
         }
 
@@ -2900,7 +2925,11 @@ public sealed class Parser
     {
         if (At(SyntaxKind.ConstructorKeyword))
         {
-            return PeekKind(1) is SyntaxKind.OpenParenToken or SyntaxKind.LessThanToken;
+            // Provenance: pinned typescript-go internal/parser/parser.go
+            // tryParseConstructorDeclaration commits the constructor branch for any
+            // ConstructorKeyword; constructor parsing reports a missing '(' at the
+            // following token and lets the enclosing class-member list recover.
+            return true;
         }
 
         if (!At(SyntaxKind.StringLiteral) || PeekKind(1) != SyntaxKind.OpenParenToken)
@@ -7075,15 +7104,11 @@ public sealed class Parser
 
     private bool CanStartEnclosingStatement()
     {
-        if (LooksLikeDeclarationStart())
-        {
-            return true;
-        }
-
-        return _current.Kind is SyntaxKind.OpenBraceToken or SyntaxKind.ReturnKeyword or SyntaxKind.IfKeyword or
-            SyntaxKind.WhileKeyword or SyntaxKind.ForKeyword or SyntaxKind.DoKeyword or SyntaxKind.ThrowKeyword or
-            SyntaxKind.WithKeyword or SyntaxKind.SwitchKeyword or SyntaxKind.TryKeyword or SyntaxKind.CatchKeyword or
-            SyntaxKind.FinallyKeyword or SyntaxKind.DebuggerKeyword or SyntaxKind.BreakKeyword or SyntaxKind.ContinueKeyword;
+        // Provenance: pinned typescript-go internal/parser/parser.go
+        // isInSomeParsingContext -> isListElement(PCSourceElements, inErrorRecovery: true).
+        // An enclosing source or statement list can resume on any statement start (including
+        // an expression statement); semicolons are left to the current list's own recovery.
+        return !At(SyntaxKind.SemicolonToken) && IsStartOfStatement();
     }
 
     private IdentifierNameSyntax ParseIdentifierName(string expected)
