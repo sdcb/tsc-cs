@@ -7524,6 +7524,53 @@ public sealed class TypeResolver
                         TypeSpan: property.Type?.Span,
                         Declaration: property));
                     break;
+                case MethodDeclarationSyntax method
+                    when (method.Modifiers & SyntaxModifiers.Static) != 0:
+                    var methodEnvironment = CreateMethodEnvironment(environment, method.TypeParameters);
+                    var parameters = ResolveRuntimeParameters(
+                        method.Parameters,
+                        methodEnvironment,
+                        reportUnusedRenames: method.Body is null,
+                        out var methodValueBindings);
+                    TypePredicateInfo? methodPredicate = null;
+                    TsType returnType;
+                    if (method.ReturnType is TypePredicateSyntax methodTypePredicate)
+                    {
+                        methodPredicate = TypePredicateInfo.FromSyntax(
+                            methodTypePredicate,
+                            methodTypePredicate.Type is null
+                                ? null
+                                : ResolveTypeWithTypeQueryBindings(
+                                    methodTypePredicate.Type,
+                                    methodEnvironment,
+                                    methodValueBindings));
+                        returnType = methodTypePredicate.IsAsserts ? PrimitiveType.Void : PrimitiveType.Boolean;
+                    }
+                    else
+                    {
+                        returnType = method.ReturnType is null
+                            ? InferSimpleMethodReturnType(method, parameters, methodEnvironment)
+                            : ResolveTypeWithTypeQueryBindings(
+                                method.ReturnType,
+                                methodEnvironment,
+                                methodValueBindings);
+                    }
+
+                    properties.Add(new TsProperty(
+                        ResolvePropertyName(method.Name),
+                        new FunctionType(
+                            parameters,
+                            returnType,
+                            typeParameters: GetTypeParameters(methodEnvironment, method.TypeParameters),
+                            typePredicate: methodPredicate,
+                            bivariantParameters: true),
+                        method.IsOptional,
+                        false,
+                        CheckFlags: GetAccessibilityCheckFlags(method.Modifiers),
+                        NameSpan: method.Name.Span,
+                        TypeSpan: method.ReturnType?.Span,
+                        Declaration: method));
+                    break;
                 case GetAccessorDeclarationSyntax getter
                     when (getter.Modifiers & SyntaxModifiers.Static) != 0 &&
                          getter.ReturnType is { } getterType:
