@@ -16,6 +16,9 @@ public sealed class HeldoutV7LegacyDecoratorGlobalTypesTests
         interface IArguments { }
         """;
 
+    private const string LegacyDecorators =
+        "declare function dec(target: any, key: any, descriptor?: any): void;\n";
+
     [Fact]
     public void RequiresTypedPropertyDescriptorForLegacyMethodDecoratorsWithoutLib()
     {
@@ -168,6 +171,148 @@ public sealed class HeldoutV7LegacyDecoratorGlobalTypesTests
             var result = Compiler.CompileProject(ProjectLoader.Load(directory), emit: false);
 
             Assert.Empty(result.Diagnostics);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData("export {};\ninterface TypedPropertyDescriptor<T> {}\nclass C { @dec method() {} }\n")]
+    [InlineData("export {};\ntype TypedPropertyDescriptor<T> = {};\nclass C { @dec method() {} }\n")]
+    [InlineData("export {};\nclass TypedPropertyDescriptor<T> {}\nclass C { @dec method() {} }\n")]
+    [InlineData("function f() { type TypedPropertyDescriptor<T> = {}; class C { @dec method() {} } }\n")]
+    [InlineData("{ interface TypedPropertyDescriptor<T> {} class C { @dec method() {} } }\n")]
+    [InlineData("const f = () => { type TypedPropertyDescriptor<T> = {}; class C { @dec method() {} } };\n")]
+    [InlineData("function f<TypedPropertyDescriptor>() { class C { @dec method() {} } }\n")]
+    [InlineData("namespace N { interface TypedPropertyDescriptor<T> {} export class C { @dec method() {} } }\n")]
+    public void LocalTypedPropertyDescriptorDeclarationsDoNotSatisfyGlobalLookup(string source)
+    {
+        var main = LegacyDecorators + source;
+        var directory = CreateProject(
+            """{"compilerOptions":{"target":"es2015","strict":false,"experimentalDecorators":true,"noLib":true,"noEmit":true},"files":["globals.ts","main.ts"]}""",
+            ("globals.ts", BaseGlobals),
+            ("main.ts", main));
+        try
+        {
+            var result = Compiler.CompileProject(ProjectLoader.Load(directory), emit: false);
+
+            var diagnostic = Assert.Single(result.Diagnostics);
+            Assert.Equal(2318, diagnostic.Code);
+            Assert.Equal("Cannot find global type 'TypedPropertyDescriptor'.", diagnostic.Message);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void ImportedTypedPropertyDescriptorAliasDoesNotSatisfyGlobalLookup()
+    {
+        var directory = CreateProject(
+            """{"compilerOptions":{"target":"es2015","strict":false,"experimentalDecorators":true,"noLib":true,"noEmit":true},"files":["globals.ts","other.ts","main.ts"]}""",
+            ("globals.ts", BaseGlobals),
+            ("other.ts", "export interface TypedPropertyDescriptor<T> {}\n"),
+            ("main.ts", "export {};\nimport type { TypedPropertyDescriptor } from './other';\n" +
+                LegacyDecorators + "class C { @dec method() {} }\n"));
+        try
+        {
+            var result = Compiler.CompileProject(ProjectLoader.Load(directory), emit: false);
+
+            var diagnostic = Assert.Single(result.Diagnostics);
+            Assert.Equal(2318, diagnostic.Code);
+            Assert.Equal("Cannot find global type 'TypedPropertyDescriptor'.", diagnostic.Message);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData("interface TypedPropertyDescriptor<T> {}\n")]
+    [InlineData("export {};\ndeclare global { interface TypedPropertyDescriptor<T> {} }\n")]
+    public void GlobalTypedPropertyDescriptorDeclarationsSatisfyLegacyDecoratorLookup(string source)
+    {
+        var main = source + LegacyDecorators + "class C { @dec method() {} }\n";
+        var directory = CreateProject(
+            """{"compilerOptions":{"target":"es2015","strict":false,"experimentalDecorators":true,"noLib":true,"noEmit":true},"files":["globals.ts","main.ts"]}""",
+            ("globals.ts", BaseGlobals),
+            ("main.ts", main));
+        try
+        {
+            var result = Compiler.CompileProject(ProjectLoader.Load(directory), emit: false);
+
+            Assert.Empty(result.Diagnostics);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData("const X = class { static { class C { @dec get p() { return 1; } } } };\n")]
+    [InlineData("const X = class { f = (() => { class C { @dec set p(v: number) {} } return C; })(); };\n")]
+    [InlineData("const X = class { static m() { class C { @dec m() {} } } };\n")]
+    public void RequiresTypedPropertyDescriptorForClassExpressionMemberBodies(string source)
+    {
+        var directory = CreateProject(
+            """{"compilerOptions":{"target":"es2015","strict":false,"experimentalDecorators":true,"noLib":true,"noEmit":true},"files":["globals.ts","main.ts"]}""",
+            ("globals.ts", BaseGlobals),
+            ("main.ts", LegacyDecorators + source));
+        try
+        {
+            var result = Compiler.CompileProject(ProjectLoader.Load(directory), emit: false);
+
+            var diagnostic = Assert.Single(result.Diagnostics);
+            Assert.Equal(2318, diagnostic.Code);
+            Assert.Equal("Cannot find global type 'TypedPropertyDescriptor'.", diagnostic.Message);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData("const X = class { static { class C { @dec p = 1; } } };\n")]
+    [InlineData("const X = class { f = (() => { class C { @dec p = 1; } return C; })(); };\n")]
+    public void ClassExpressionFieldOnlyMemberBodiesDoNotRequireTypedPropertyDescriptor(string source)
+    {
+        var directory = CreateProject(
+            """{"compilerOptions":{"target":"es2015","strict":false,"experimentalDecorators":true,"noLib":true,"noEmit":true},"files":["globals.ts","main.ts"]}""",
+            ("globals.ts", BaseGlobals),
+            ("main.ts", LegacyDecorators + source));
+        try
+        {
+            var result = Compiler.CompileProject(ProjectLoader.Load(directory), emit: false);
+
+            Assert.Empty(result.Diagnostics);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void RequiresTypedPropertyDescriptorForNamespaceControlFlowDecorators()
+    {
+        var directory = CreateProject(
+            """{"compilerOptions":{"target":"es2015","strict":false,"experimentalDecorators":true,"noLib":true,"noEmit":true},"files":["globals.ts","main.ts"]}""",
+            ("globals.ts", BaseGlobals),
+            ("main.ts", LegacyDecorators +
+                "namespace N { if (1) { for (;;) { try { switch (1) { case 1: class C { @dec set p(v: number) {} } } } finally {} } } }\n"));
+        try
+        {
+            var result = Compiler.CompileProject(ProjectLoader.Load(directory), emit: false);
+
+            var diagnostic = Assert.Single(result.Diagnostics);
+            Assert.Equal(2318, diagnostic.Code);
+            Assert.Equal("Cannot find global type 'TypedPropertyDescriptor'.", diagnostic.Message);
         }
         finally
         {

@@ -2325,7 +2325,7 @@ public sealed partial class Checker
 
     private TsType? TryInstantiateGlobalDecoratorType(string name, IReadOnlyList<TsType> arguments)
     {
-        if (!TryLookupTypeIncludingGlobals(name, out var symbol))
+        if (!TryLookupGlobalType(name, out var symbol))
         {
             if (string.Equals(name, "TypedPropertyDescriptor", StringComparison.Ordinal))
             {

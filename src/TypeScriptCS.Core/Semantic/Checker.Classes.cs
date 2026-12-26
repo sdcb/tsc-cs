@@ -4558,7 +4558,8 @@ public sealed partial class Checker
     // the later real pass performs the body checks and records diagnostics.
     private void CheckClassExpressionMethodBodies(
         ClassExpressionSyntax expression,
-        ConstructorType constructor)
+        ConstructorType constructor,
+        TsType classValueType)
     {
         if (_diagnosticSuppressionDepth > 0 ||
             _module?.IsDeclarationFile == true ||
@@ -4581,11 +4582,25 @@ public sealed partial class Checker
         _enclosingClassBodies.Add(expression);
         try
         {
+            foreach (var property in expression.Members.OfType<PropertyDeclarationSyntax>())
+            {
+                if ((property.Modifiers & (SyntaxModifiers.Declare | SyntaxModifiers.Abstract)) != 0 ||
+                    property.Initializer is null)
+                {
+                    continue;
+                }
+
+                var isStatic = (property.Modifiers & SyntaxModifiers.Static) != 0;
+                CheckClassPropertyInitializer(
+                    property,
+                    typeEnvironment,
+                    isStatic ? classValueType : constructor.InstanceType);
+            }
+
             foreach (var method in expression.Members.OfType<MethodDeclarationSyntax>())
             {
                 if (method.Body is null ||
-                    (method.Modifiers & (SyntaxModifiers.Declare | SyntaxModifiers.Abstract)) != 0 ||
-                    (method.Modifiers & SyntaxModifiers.Static) != 0)
+                    (method.Modifiers & (SyntaxModifiers.Declare | SyntaxModifiers.Abstract)) != 0)
                 {
                     continue;
                 }
@@ -4603,13 +4618,14 @@ public sealed partial class Checker
                     TypeResolver.GetRuntimeParameters(method.Parameters),
                     method.ReturnType,
                     method.Body);
+                var isStatic = (method.Modifiers & SyntaxModifiers.Static) != 0;
                 CheckFunctionDeclaration(
                     function,
                     typeEnvironment,
-                    thisType: constructor.InstanceType,
+                    thisType: isStatic ? classValueType : constructor.InstanceType,
                     isMethod: true,
-                    allowThisType: true,
-                    allowThisTypeInBody: true);
+                    allowThisType: !isStatic,
+                    allowThisTypeInBody: !isStatic);
             }
 
             foreach (var getter in expression.Members.OfType<GetAccessorDeclarationSyntax>())
@@ -4700,6 +4716,33 @@ public sealed partial class Checker
                     thisType: constructor.InstanceType,
                     isConstructor: true,
                     allowThisTypeInBody: true);
+            }
+
+            foreach (var staticBlock in expression.Members.OfType<ClassStaticBlockDeclarationSyntax>())
+            {
+                _flow = _flow.Clone();
+                var previousThis = _currentThisType;
+                var previousStaticBlockClass = _currentStaticBlockClass;
+                var previousStaticBlockControlContext = _inStaticBlockControlContext;
+                var previousEnumMemberInitializerContext = _inEnumMemberInitializerContext;
+                _currentThisType = classValueType;
+                _currentStaticBlockClass = null;
+                _inStaticBlockControlContext = true;
+                _inEnumMemberInitializerContext = false;
+                _jumpContexts.Push(new JumpContext(JumpContextKind.FunctionBoundary));
+                try
+                {
+                    var staticBlockResult = CheckStatement(staticBlock.Body);
+                    _flow = MergeStates(staticBlockResult.Normals) ?? _flow;
+                }
+                finally
+                {
+                    _jumpContexts.Pop();
+                    _currentThisType = previousThis;
+                    _currentStaticBlockClass = previousStaticBlockClass;
+                    _inStaticBlockControlContext = previousStaticBlockControlContext;
+                    _inEnumMemberInitializerContext = previousEnumMemberInitializerContext;
+                }
             }
         }
         finally

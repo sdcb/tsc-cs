@@ -3315,6 +3315,18 @@ public sealed partial class Checker
                     case BlockSyntax nestedBlock:
                         _ = CheckStatement(nestedBlock);
                         break;
+                    case IfStatementSyntax:
+                    case ForStatementSyntax:
+                    case ForInStatementSyntax:
+                    case ForOfStatementSyntax:
+                    case WhileStatementSyntax:
+                    case DoStatementSyntax:
+                    case TryStatementSyntax:
+                    case SwitchStatementSyntax:
+                    case LabeledStatementSyntax:
+                    case WithStatementSyntax:
+                        _ = CheckStatement(statement);
+                        break;
                     case ExportAssignmentSyntax exportAssignment:
                         CheckIllegalStatementDecorators(exportAssignment);
                         _ = CheckExpression(exportAssignment.Expression);
@@ -29050,7 +29062,7 @@ public sealed partial class Checker
         if (valueType is ObjectType { ConstructSignatures.Count: > 0 } classValueType)
         {
             var constructor = classValueType.ConstructSignatures[0];
-            CheckClassExpressionMethodBodies(expression, constructor);
+            CheckClassExpressionMethodBodies(expression, constructor, valueType);
             if ((expression.Modifiers & SyntaxModifiers.Abstract) != 0)
             {
                 ClassConstructSignatureMetadataStore.MarkAbstract(constructor);
@@ -29866,6 +29878,49 @@ public sealed partial class Checker
         if (_linkContext is not null && GetProgramGlobalScope().Types.TryGetValue(name, out symbol!))
         {
             return true;
+        }
+
+        symbol = null!;
+        return false;
+    }
+
+    private bool TryLookupGlobalType(string name, out TypeSymbol symbol)
+    {
+        // Provenance: pinned typescript-go internal/checker/checker.go getGlobalSymbol ->
+        // resolveName(nil, name, ..., excludeGlobals: false). Global lookups resolve library
+        // and program-global symbols, plus top-level declarations from script files; they
+        // must not be shadowed by module-local or block-local declarations.
+        if (_libraries is not null && _libraries.TryGetType(name, out symbol!))
+        {
+            return true;
+        }
+
+        if (_linkContext is not null && GetProgramGlobalScope().Types.TryGetValue(name, out symbol!))
+        {
+            return true;
+        }
+
+        if (_sourceFile.IsExternalModule)
+        {
+            symbol = null!;
+            return false;
+        }
+
+        if (_types.TryGetValue(name, out symbol!))
+        {
+            return true;
+        }
+
+        if (_linkContext is not null)
+        {
+            foreach (var module in _linkContext.Modules)
+            {
+                if (!module.Syntax.IsExternalModule &&
+                    module.Types.TryGetValue(name, out symbol!))
+                {
+                    return true;
+                }
+            }
         }
 
         symbol = null!;
