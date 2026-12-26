@@ -15,6 +15,8 @@ public static partial class ProjectLoader
         public static ConfigLookupResult Resolved(string path) => new(path, true);
     }
 
+    private readonly record struct ExtendsEntry(string Spec, TextSpan Span);
+
     private sealed class EffectiveConfig
     {
         public required string Directory { get; init; }
@@ -182,18 +184,32 @@ public static partial class ProjectLoader
             var hasReferences = false;
 
             var nextStack = new List<string>(resolutionStack) { canonical };
-            foreach (var extendsSpec in ReadExtends(root))
+            foreach (var extendsEntry in ReadExtendsEntries(sourceBytes))
             {
+                var extendsSpec = extendsEntry.Spec;
                 var extendedPath = ResolveExtendsPath(extendsSpec, directory);
                 if (extendedPath is null)
                 {
-                    var missingPath = ResolveMissingExtendsPath(extendsSpec, directory);
-                    diagnostics.Add(new Diagnostic(
-                        string.Empty,
-                        default,
-                        DiagnosticSeverity.Error,
-                        5083,
-                        DiagnosticMessages.Format(5083, missingPath.Replace('\\', '/'))));
+                    if (ShouldReportExtendsNotFoundAtSpec(extendsSpec))
+                    {
+                        diagnostics.Add(new Diagnostic(
+                            fullPath,
+                            extendsEntry.Span,
+                            DiagnosticSeverity.Error,
+                            6053,
+                            DiagnosticMessages.Format(6053, extendsSpec.Replace('\\', '/'))));
+                    }
+                    else
+                    {
+                        var missingPath = ResolveMissingExtendsPath(extendsSpec, directory);
+                        diagnostics.Add(new Diagnostic(
+                            string.Empty,
+                            default,
+                            DiagnosticSeverity.Error,
+                            5083,
+                            DiagnosticMessages.Format(5083, missingPath.Replace('\\', '/'))));
+                    }
+
                     continue;
                 }
 
@@ -308,9 +324,7 @@ public static partial class ProjectLoader
     private static string ResolveMissingExtendsPath(string spec, string configDirectory)
     {
         var normalized = spec.Replace('/', Path.DirectorySeparatorChar).Replace('\\', Path.DirectorySeparatorChar);
-        if (Path.IsPathRooted(normalized) ||
-            normalized.StartsWith("." + Path.DirectorySeparatorChar, StringComparison.Ordinal) ||
-            normalized.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+        if (IsPathLikeExtendsSpec(normalized))
         {
             try
             {
@@ -326,6 +340,18 @@ public static partial class ProjectLoader
         return spec;
     }
 
+    private static bool ShouldReportExtendsNotFoundAtSpec(string spec)
+    {
+        var normalized = spec.Replace('/', Path.DirectorySeparatorChar).Replace('\\', Path.DirectorySeparatorChar);
+        return !IsPathLikeExtendsSpec(normalized) ||
+               !normalized.EndsWith(".json", StringComparison.Ordinal);
+    }
+
+    private static bool IsPathLikeExtendsSpec(string normalized) =>
+        Path.IsPathRooted(normalized) ||
+        normalized.StartsWith("." + Path.DirectorySeparatorChar, StringComparison.Ordinal) ||
+        normalized.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal);
+
     internal static string CombinePathText(string baseDirectory, string path)
     {
         var normalizedPath = path.Replace('\\', '/');
@@ -338,30 +364,80 @@ public static partial class ProjectLoader
         return NormalizeAbsolutePattern(baseDirectory.Replace('\\', '/') + "/" + normalizedPath);
     }
 
-    private static IReadOnlyList<string> ReadExtends(JsonElement root)
+    private static IReadOnlyList<ExtendsEntry> ReadExtendsEntries(ReadOnlySpan<byte> sourceBytes)
     {
-        if (!root.TryGetProperty("extends", out var extendsElement))
+        var entries = new List<ExtendsEntry>();
+        var hasExtends = false;
+        var reader = new Utf8JsonReader(sourceBytes, new JsonReaderOptions
         {
-            return [];
+            AllowTrailingCommas = true,
+            CommentHandling = JsonCommentHandling.Skip,
+            MaxDepth = 1024,
+        });
+        var rootDepth = -1;
+
+        while (reader.Read())
+        {
+            if (rootDepth < 0)
+            {
+                if (reader.TokenType == JsonTokenType.StartObject)
+                {
+                    rootDepth = reader.CurrentDepth;
+                }
+
+                continue;
+            }
+
+            if (reader.CurrentDepth != rootDepth + 1 ||
+                reader.TokenType != JsonTokenType.PropertyName ||
+                reader.GetString() != "extends")
+            {
+                continue;
+            }
+
+            hasExtends = true;
+            entries.Clear();
+            if (!reader.Read())
+            {
+                break;
+            }
+
+            if (reader.TokenType == JsonTokenType.String)
+            {
+                AddExtendsEntry(entries, reader);
+            }
+            else if (reader.TokenType == JsonTokenType.StartArray)
+            {
+                var arrayDepth = reader.CurrentDepth;
+                while (reader.Read())
+                {
+                    if (reader.TokenType == JsonTokenType.EndArray && reader.CurrentDepth == arrayDepth)
+                    {
+                        break;
+                    }
+
+                    if (reader.CurrentDepth == arrayDepth + 1 && reader.TokenType == JsonTokenType.String)
+                    {
+                        AddExtendsEntry(entries, reader);
+                    }
+                }
+            }
         }
 
-        if (extendsElement.ValueKind == JsonValueKind.String)
+        return hasExtends ? entries : [];
+    }
+
+    private static void AddExtendsEntry(List<ExtendsEntry> entries, Utf8JsonReader reader)
+    {
+        var spec = reader.GetString();
+        if (string.IsNullOrEmpty(spec))
         {
-            var value = extendsElement.GetString();
-            return string.IsNullOrEmpty(value) ? [] : [value];
+            return;
         }
 
-        if (extendsElement.ValueKind == JsonValueKind.Array)
-        {
-            return extendsElement.EnumerateArray()
-                .Where(static item => item.ValueKind == JsonValueKind.String)
-                .Select(static item => item.GetString())
-                .Where(static item => !string.IsNullOrEmpty(item))
-                .Select(static item => item!)
-                .ToArray();
-        }
-
-        return [];
+        var start = (int)reader.TokenStartIndex;
+        var length = (int)(reader.BytesConsumed - reader.TokenStartIndex);
+        entries.Add(new ExtendsEntry(spec, new TextSpan(start, Math.Max(0, length))));
     }
 
     private static IReadOnlyList<string>? ReadNullableStringArray(JsonElement root, string property)
@@ -403,9 +479,7 @@ public static partial class ProjectLoader
     private static string? ResolveExtendsPath(string spec, string configDirectory)
     {
         var normalized = spec.Replace('/', Path.DirectorySeparatorChar).Replace('\\', Path.DirectorySeparatorChar);
-        if (Path.IsPathRooted(normalized) ||
-            normalized.StartsWith("." + Path.DirectorySeparatorChar, StringComparison.Ordinal) ||
-            normalized.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+        if (IsPathLikeExtendsSpec(normalized))
         {
             try
             {

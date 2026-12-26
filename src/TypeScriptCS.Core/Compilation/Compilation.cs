@@ -126,7 +126,8 @@ public sealed partial class Compiler
         var projectDiagnostics = CompilerOptionValidator.Validate(project);
         var hasConfigFileProgramErrors = project.ConfigDiagnostics.Any(static diagnostic =>
             diagnostic.Severity == DiagnosticSeverity.Error &&
-            diagnostic.Code is 2688 or 6053 or 6054 or 6231 or 6504);
+            (diagnostic.Code is 2688 or 6054 or 6231 or 6504 ||
+             diagnostic.Code == 6053 && string.IsNullOrEmpty(diagnostic.FilePath)));
         var hasBlockingProgramErrors =
             projectDiagnostics.Any(static diagnostic => diagnostic.Severity == DiagnosticSeverity.Error) ||
             hasConfigFileProgramErrors;
