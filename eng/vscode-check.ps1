@@ -732,10 +732,17 @@ try {
     $dotnetVersion = ((& dotnet --version) | Out-String).Trim()
     $gitVersion = ((& git --version) | Out-String).Trim()
     $candidateIdentity = Get-ToolIdentity $Candidate
+    $candidateIsManaged = (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $Candidate) 'tscs.dll') -PathType Leaf)
     if ((Split-Path -Leaf $Candidate) -ieq 'tscs.exe' -and
-        (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $Candidate) 'tscs.dll')) -and
+        $candidateIsManaged -and
         -not ($candidateIdentity.payload | Where-Object { $_.name -ieq 'TypeScriptCS.Core.dll' })) {
         throw 'Framework-dependent candidate payload is missing TypeScriptCS.Core.dll.'
+    }
+    $candidatePublish = if ($candidateIsManaged) {
+        'Release net11.0 CoreCLR framework-dependent'
+    }
+    else {
+        'Self-contained single-file executable (no managed payload DLLs; Native AOT when published by eng/verify.ps1)'
     }
 
     $manifest = [ordered]@{
@@ -768,7 +775,7 @@ try {
                 git = $gitVersion
             }
             candidateTargetFramework = 'net11.0'
-            candidatePublish = 'Release net11.0 CoreCLR framework-dependent'
+            candidatePublish = $candidatePublish
         }
         binaries = [ordered]@{
             oracle = [ordered]@{
