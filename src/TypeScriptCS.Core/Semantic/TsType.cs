@@ -371,13 +371,23 @@ public sealed class UnionType : TsType
             flattened = ReduceStructuralSubtypes(flattened);
         }
 
+        var preserveDistinctAnonymousDisplay = !reduceSubtypes &&
+            FreshLiteralElements is null &&
+            !flattenAliasedUnions &&
+            flattened.Length > 1;
+        TsType[]? distinctAnonymousDisplay = preserveDistinctAnonymousDisplay
+            ? (TsType[])flattened.Clone()
+            : null;
+
         // Mirrors formatUnionTypes / CompareTypes in the pinned checker: intrinsic and object
         // constituents follow TypeFlags order (for example `object | U`), named objects sort by
         // name ahead of anonymous object literals, and null/undefined print last.
         Types = SortAndDeduplicate(flattened);
         if (!flattenAliasedUnions)
         {
-            _displayTypes = Types;
+            _displayTypes = distinctAnonymousDisplay is not null
+                ? SortAndDeduplicate(distinctAnonymousDisplay, preserveAnonymousObjectIdentity: true)
+                : Types;
             return;
         }
 
@@ -718,7 +728,9 @@ public sealed class UnionType : TsType
         TypeRelations.AreIdentical(source, target) ||
         TypeRelations.IsAssignableTo(source, target);
 
-    private static IReadOnlyList<TsType> SortAndDeduplicate(TsType[] types)
+    private static IReadOnlyList<TsType> SortAndDeduplicate(
+        TsType[] types,
+        bool preserveAnonymousObjectIdentity = false)
     {
         if (types.Length == 0)
         {
@@ -730,7 +742,7 @@ public sealed class UnionType : TsType
             return ImmutableCollectionsMarshal.AsImmutableArray(types);
         }
 
-        var count = DeduplicateInPlace(types);
+        var count = DeduplicateInPlace(types, preserveAnonymousObjectIdentity);
         if (count == 1)
         {
             var single = new[] { types[0] };
@@ -753,7 +765,7 @@ public sealed class UnionType : TsType
         return ImmutableCollectionsMarshal.AsImmutableArray(result);
     }
 
-    private static int DeduplicateInPlace(TsType[] types)
+    private static int DeduplicateInPlace(TsType[] types, bool preserveAnonymousObjectIdentity = false)
     {
         var uniqueCount = 0;
         object? key0 = null;
@@ -766,7 +778,13 @@ public sealed class UnionType : TsType
         for (var i = 0; i < types.Length; i++)
         {
             var type = types[i];
-            var key = DistinctKey(type);
+            // Two explicit anonymous type literals are distinct constituents in the pinned
+            // checker even when their structure prints identically. Keep that distinction for
+            // diagnostic display without changing the semantic deduplicated Types list.
+            var key = preserveAnonymousObjectIdentity &&
+                type is ObjectType { Name: null, GenericSymbol: null, InstantiationIdentity: null }
+                    ? type
+                    : DistinctKey(type);
             if (seen is not null)
             {
                 if (!seen.Add(key))
@@ -1589,12 +1607,9 @@ public sealed class ObjectType : TsType
             return resolved;
         }
 
-        foreach (var signature in IndexSignatures)
+        if (TypeRelations.FindApplicableIndexSignature(IndexSignatures, keyType) is { } applicable)
         {
-            if (MatchesIndexKey(keyType, signature.KeyType))
-            {
-                return signature.ValueType;
-            }
+            return applicable.ValueType;
         }
 
         return MappedIntersectionSource is null ? IndexValueType : null;
@@ -1647,36 +1662,7 @@ public sealed class ObjectType : TsType
     internal IntersectionType? MappedIntersectionSource { get; init; }
 
     private static bool MatchesIndexKey(TsType keyType, TsType indexKeyType)
-    {
-        var key = TypeRelations.Materialize(keyType) switch
-        {
-            LiteralType { BaseType.DisplayName: "string" } => "string",
-            LiteralType { BaseType.DisplayName: "number" } => "number",
-            LiteralType { BaseType.DisplayName: "boolean" } => "boolean",
-            LiteralType { BaseType.DisplayName: "symbol" } => "symbol",
-            PrimitiveType primitive => primitive.DisplayName,
-            _ => null,
-        };
-
-        var materializedIndexKeyType = TypeRelations.Materialize(indexKeyType);
-        if (materializedIndexKeyType is UnionType union)
-        {
-            return union.Types.Any(member => MatchesIndexKey(keyType, member));
-        }
-
-        var index = materializedIndexKeyType switch
-        {
-            PrimitiveType primitive => primitive.DisplayName,
-            _ => null,
-        };
-
-        if (key is null || index is null)
-        {
-            return false;
-        }
-
-        return key == index || key == "number" && index == "string";
-    }
+        => TypeRelations.IsApplicableIndexType(keyType, indexKeyType);
 
     public override bool IsObjectLike => true;
 
@@ -5374,6 +5360,226 @@ public static class TypeRelations
         var targetName = Materialize(targetKey).DisplayName;
         return targetName == "string" ||
             targetName == "number" && TryGetNumericPropertyIndex(propertyName, out _);
+    }
+
+    // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+    // internal/checker/checker.go findApplicableIndexInfo / isApplicableIndexType.
+    internal static IndexSignatureType? FindApplicableIndexSignature(
+        IReadOnlyList<IndexSignatureType> indexSignatures,
+        TsType keyType)
+    {
+        var materializedKeyType = Materialize(keyType);
+        if (materializedKeyType is UnionType union)
+        {
+            return FindApplicableIndexSignatureForUnionKey(indexSignatures, union);
+        }
+
+        IndexSignatureType? stringIndexSignature = null;
+        IndexSignatureType? singleApplicable = null;
+        List<IndexSignatureType>? applicable = null;
+        for (var i = 0; i < indexSignatures.Count; i++)
+        {
+            var signature = indexSignatures[i];
+            var signatureKeyType = Materialize(signature.KeyType);
+            if (signatureKeyType is PrimitiveType { DisplayName: "string" })
+            {
+                stringIndexSignature = signature;
+                continue;
+            }
+
+            if (!IsApplicableIndexType(materializedKeyType, signatureKeyType))
+            {
+                continue;
+            }
+
+            if (singleApplicable is null)
+            {
+                singleApplicable = signature;
+            }
+            else
+            {
+                applicable ??= [singleApplicable];
+                applicable.Add(signature);
+            }
+        }
+
+        if (singleApplicable is null)
+        {
+            return stringIndexSignature is not null &&
+                IsApplicableIndexType(materializedKeyType, PrimitiveType.String)
+                    ? stringIndexSignature
+                    : null;
+        }
+
+        if (applicable is null)
+        {
+            return singleApplicable;
+        }
+
+        var valueTypes = new TsType[applicable.Count];
+        var isReadonly = true;
+        for (var i = 0; i < applicable.Count; i++)
+        {
+            valueTypes[i] = applicable[i].ValueType;
+            isReadonly &= applicable[i].IsReadonly;
+        }
+
+        return new IndexSignatureType(
+            PrimitiveType.Unknown,
+            IntersectionType.CreateNormalized(valueTypes),
+            isReadonly);
+    }
+
+    private static IndexSignatureType? FindApplicableIndexSignatureForUnionKey(
+        IReadOnlyList<IndexSignatureType> indexSignatures,
+        UnionType union)
+    {
+        if (union.Types.Count == 0)
+        {
+            return null;
+        }
+
+        List<IndexSignatureType>? selected = null;
+        foreach (var member in union.Types)
+        {
+            var memberSelection = FindApplicableIndexSignature(indexSignatures, member);
+            if (memberSelection is null)
+            {
+                return null;
+            }
+
+            selected ??= new List<IndexSignatureType>(union.Types.Count);
+            selected.Add(memberSelection);
+        }
+
+        if (selected is null || selected.Count == 0)
+        {
+            return null;
+        }
+
+        if (selected.Count == 1)
+        {
+            return selected[0];
+        }
+
+        var first = selected[0];
+        var allSameValue = true;
+        var isReadonly = first.IsReadonly;
+        for (var i = 1; i < selected.Count; i++)
+        {
+            allSameValue &= ReferenceEquals(first.ValueType, selected[i].ValueType);
+            isReadonly |= selected[i].IsReadonly;
+        }
+
+        TsType valueType;
+        if (allSameValue)
+        {
+            valueType = first.ValueType;
+        }
+        else
+        {
+            var valueTypes = new TsType[selected.Count];
+            for (var i = 0; i < selected.Count; i++)
+            {
+                valueTypes[i] = selected[i].ValueType;
+            }
+
+            valueType = UnionType.CreateFromResolvedTypes(valueTypes);
+        }
+
+        return new IndexSignatureType(PrimitiveType.Unknown, valueType, isReadonly, first.ParameterName);
+    }
+
+    internal static bool IsApplicableIndexType(TsType rawKeyType, TsType rawIndexKeyType)
+    {
+        var keyType = Materialize(rawKeyType);
+        if (keyType is UnionType union)
+        {
+            return union.Types.Count > 0 &&
+                union.Types.All(member => IsApplicableIndexType(member, rawIndexKeyType));
+        }
+
+        if (keyType.IsAny || keyType.IsNever)
+        {
+            return true;
+        }
+
+        var indexKeyType = Materialize(rawIndexKeyType);
+        switch (indexKeyType)
+        {
+            case PrimitiveType { DisplayName: "string" }:
+                if (keyType is PrimitiveType { DisplayName: "string" or "number" } or
+                    LiteralType { BaseType.DisplayName: "string" or "number" } or
+                    EnumType { IsNumeric: true } or
+                    TemplateLiteralType)
+                {
+                    return true;
+                }
+
+                return IsAssignableTo(keyType, PrimitiveType.String) ||
+                    IsAssignableTo(keyType, PrimitiveType.Number);
+            case PrimitiveType { DisplayName: "number" }:
+                if (keyType is PrimitiveType { DisplayName: "number" } or
+                    LiteralType { BaseType.DisplayName: "number" } or
+                    EnumType { IsNumeric: true })
+                {
+                    return true;
+                }
+
+                if (keyType is LiteralType { BaseType.DisplayName: "string" } stringLiteral &&
+                    TypeOperations.TryGetLiteralKey(stringLiteral, out var literalName) &&
+                    IsCanonicalNumericLiteralName(literalName))
+                {
+                    return true;
+                }
+
+                if (keyType is TemplateLiteralType templateLiteral &&
+                    IsNumericStringTemplateLiteral(templateLiteral))
+                {
+                    return true;
+                }
+
+                return IsAssignableTo(keyType, PrimitiveType.Number);
+            case PrimitiveType { DisplayName: "symbol" }:
+                if (keyType is PrimitiveType { DisplayName: "symbol" } or
+                    LiteralType { BaseType.DisplayName: "symbol" })
+                {
+                    return true;
+                }
+
+                return IsAssignableTo(keyType, PrimitiveType.Symbol);
+            default:
+                return IsAssignableTo(keyType, indexKeyType);
+        }
+    }
+
+    private static bool IsNumericStringTemplateLiteral(TemplateLiteralType templateLiteral) =>
+        templateLiteral.Texts.Count == 2 &&
+        templateLiteral.Types.Count == 1 &&
+        templateLiteral.Texts[0].Length == 0 &&
+        templateLiteral.Texts[1].Length == 0 &&
+        Materialize(templateLiteral.Types[0]) is PrimitiveType { DisplayName: "number" };
+
+    internal static bool IsCanonicalNumericLiteralName(string name)
+    {
+        if (name.Length == 0)
+        {
+            return false;
+        }
+
+        if (name is "Infinity" or "-Infinity" or "NaN")
+        {
+            return true;
+        }
+
+        return double.TryParse(
+                name,
+                System.Globalization.NumberStyles.Float,
+                System.Globalization.CultureInfo.InvariantCulture,
+                out var number) &&
+            !double.IsNaN(number) &&
+            !double.IsInfinity(number) &&
+            string.Equals(name, TemplateLiteralFormatting.FormatJsNumber(number), StringComparison.Ordinal);
     }
 
     internal static TsType Materialize(TsType type)

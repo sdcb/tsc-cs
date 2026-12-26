@@ -24495,32 +24495,14 @@ public sealed partial class Checker
         string propertyName)
     {
         var type = GetApparentTypeForUnionOrIntersection(apparentType);
+        var keyType = TypeOperations.StringLiteral(propertyName);
         switch (type)
         {
             case ObjectType objectType:
-                if (IsNumericLiteralPropertyName(propertyName))
-                {
-                    var numberIndex = objectType.IndexSignatures.FirstOrDefault(signature =>
-                        TypeRelations.Materialize(signature.KeyType).DisplayName == "number");
-                    if (numberIndex is not null)
-                    {
-                        return numberIndex;
-                    }
-                }
-
-                var stringIndex = objectType.IndexSignatures.FirstOrDefault(signature =>
-                    TypeRelations.Materialize(signature.KeyType).DisplayName == "string");
-                if (stringIndex is not null)
-                {
-                    return stringIndex;
-                }
-
-                return objectType.GetIndexValueType(PrimitiveType.String) is { } indexValueType
-                    ? new IndexSignatureType(PrimitiveType.String, indexValueType)
-                    : null;
-            case ArrayType arrayType when IsNumericLiteralPropertyName(propertyName):
+                return TypeRelations.FindApplicableIndexSignature(objectType.IndexSignatures, keyType);
+            case ArrayType arrayType when TypeRelations.IsApplicableIndexType(keyType, PrimitiveType.Number):
                 return new IndexSignatureType(PrimitiveType.Number, arrayType.ElementType, arrayType.IsReadonly);
-            case TupleType tupleType when IsNumericLiteralPropertyName(propertyName):
+            case TupleType tupleType when TypeRelations.IsApplicableIndexType(keyType, PrimitiveType.Number):
                 TsType restElementType = PrimitiveType.Undefined;
                 if (tupleType.ElementTypes.Count > 0)
                 {
@@ -24534,6 +24516,14 @@ public sealed partial class Checker
                 }
 
                 return new IndexSignatureType(PrimitiveType.Number, restElementType, tupleType.IsReadonly);
+            case UnionType union:
+                return TypeRelations.FindApplicableIndexSignature(
+                    GetIndexSignaturesForReadonlyCheck(union),
+                    keyType);
+            case IntersectionType intersection:
+                return TypeRelations.FindApplicableIndexSignature(
+                    GetIndexSignaturesForReadonlyCheck(intersection),
+                    keyType);
             default:
                 return null;
         }
@@ -26780,29 +26770,10 @@ public sealed partial class Checker
         TsType indexType,
         out TsType valueType)
     {
-        var keyKind = GetIndexKeyKind(indexType);
-        if (keyKind is not null)
+        if (TypeRelations.FindApplicableIndexSignature(objectType.IndexSignatures, indexType) is { } signature)
         {
-            foreach (var signature in objectType.IndexSignatures)
-            {
-                if (TypeRelations.Materialize(signature.KeyType).DisplayName == keyKind)
-                {
-                    valueType = signature.ValueType;
-                    return true;
-                }
-            }
-
-            if (keyKind == "number")
-            {
-                foreach (var signature in objectType.IndexSignatures)
-                {
-                    if (TypeRelations.Materialize(signature.KeyType).DisplayName == "string")
-                    {
-                        valueType = signature.ValueType;
-                        return true;
-                    }
-                }
-            }
+            valueType = signature.ValueType;
+            return true;
         }
 
         valueType = PrimitiveType.Any;

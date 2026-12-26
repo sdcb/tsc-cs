@@ -2895,22 +2895,23 @@ public sealed partial class Checker
         out string ownerDisplayName)
     {
         ownerDisplayName = string.Empty;
-        var type = TypeRelations.Materialize(rawBaseType);
-        if (type is not ObjectType objectType)
+        var type = GetReadonlyIndexApparentType(rawBaseType);
+        if (type is ObjectType objectType)
         {
-            return false;
+            if (objectType.Properties.Any(property => property.Name == propertyName) ||
+                propertyName == "prototype" && objectType.ConstructSignatures.Count > 0 ||
+                (objectType.CallSignatures.Count > 0 || objectType.ConstructSignatures.Count > 0) &&
+                    TryGetFunctionLikePropertyType(propertyName, out _) ||
+                TryGetObjectPrototypePropertyType(propertyName, out _))
+            {
+                return false;
+            }
         }
 
-        if (objectType.Properties.Any(property => property.Name == propertyName) ||
-            propertyName == "prototype" && objectType.ConstructSignatures.Count > 0 ||
-            (objectType.CallSignatures.Count > 0 || objectType.ConstructSignatures.Count > 0) &&
-                TryGetFunctionLikePropertyType(propertyName, out _) ||
-            TryGetObjectPrototypePropertyType(propertyName, out _))
-        {
-            return false;
-        }
-
-        var signature = LookupApplicableIndexForUnionOrIntersection(objectType, propertyName);
+        var signatures = GetIndexSignaturesForReadonlyCheck(type);
+        var signature = TypeRelations.FindApplicableIndexSignature(
+            signatures,
+            TypeOperations.StringLiteral(propertyName));
         if (signature?.IsReadonly != true)
         {
             return false;
@@ -2926,7 +2927,7 @@ public sealed partial class Checker
         out string ownerDisplayName)
     {
         ownerDisplayName = string.Empty;
-        var type = TypeRelations.Materialize(rawBaseType);
+        var type = GetReadonlyIndexApparentType(rawBaseType);
         switch (type)
         {
             case ObjectType objectType:
@@ -2938,7 +2939,9 @@ public sealed partial class Checker
                     return false;
                 }
 
-                var signature = FindApplicableIndexSignature(objectType, indexType);
+                var signature = TypeRelations.FindApplicableIndexSignature(
+                    objectType.IndexSignatures,
+                    indexType);
                 if (signature?.IsReadonly != true)
                 {
                     return false;
@@ -2953,21 +2956,30 @@ public sealed partial class Checker
                 return true;
             case UnionType union:
             {
-                var displayName = type.DisplayName;
-                foreach (var member in union.Types)
+                var unionSignatures = GetIndexSignaturesForReadonlyCheck(union);
+                var signature = TypeRelations.FindApplicableIndexSignature(
+                    unionSignatures,
+                    TypeRelations.Materialize(rawIndexType));
+                if (signature?.IsReadonly != true)
                 {
-                    if (member is PrimitiveType { DisplayName: "null" or "undefined" } or ErrorType)
-                    {
-                        continue;
-                    }
-
-                    if (!TryGetReadonlyIndexSignatureForElementAccess(member, rawIndexType, out _))
-                    {
-                        return false;
-                    }
+                    return false;
                 }
 
-                ownerDisplayName = displayName;
+                ownerDisplayName = type.DisplayName;
+                return true;
+            }
+            case IntersectionType intersection:
+            {
+                var intersectionSignatures = GetIndexSignaturesForReadonlyCheck(intersection);
+                var signature = TypeRelations.FindApplicableIndexSignature(
+                    intersectionSignatures,
+                    TypeRelations.Materialize(rawIndexType));
+                if (signature?.IsReadonly != true)
+                {
+                    return false;
+                }
+
+                ownerDisplayName = type.DisplayName;
                 return true;
             }
             default:
@@ -2975,44 +2987,197 @@ public sealed partial class Checker
         }
     }
 
-    private static IndexSignatureType? FindApplicableIndexSignature(ObjectType objectType, TsType indexType)
+    private static IReadOnlyList<IndexSignatureType> GetIndexSignaturesForReadonlyCheck(
+        TsType rawType,
+        int depth = 0)
     {
-        var keyKind = GetIndexKeyKind(indexType);
-        if (keyKind is null)
+        if (depth > 16)
         {
-            return null;
+            return Array.Empty<IndexSignatureType>();
         }
 
-        // Prefer an exact numeric key over the string fallback for B[2].
-        foreach (var signature in objectType.IndexSignatures)
+        var type = TypeRelations.Materialize(rawType);
+        switch (type)
         {
-            if (TypeRelations.Materialize(signature.KeyType).DisplayName == keyKind)
-            {
-                return signature;
-            }
+            case ObjectType objectType:
+                return objectType.IndexSignatures;
+            case ArrayType arrayType:
+                return [new IndexSignatureType(PrimitiveType.Number, arrayType.ElementType, arrayType.IsReadonly)];
+            case TupleType tupleType:
+                return [new IndexSignatureType(PrimitiveType.Number, GetTupleIndexValueType(tupleType), tupleType.IsReadonly)];
+            case UnionType union:
+                return GetUnionIndexSignaturesForReadonlyCheck(union, depth);
+            case IntersectionType intersection:
+                return GetIntersectionIndexSignaturesForReadonlyCheck(intersection, depth);
+            case TypeParameterType { Constraint: { } constraint }:
+                return GetIndexSignaturesForReadonlyCheck(constraint, depth + 1);
+            default:
+                return Array.Empty<IndexSignatureType>();
         }
-
-        if (keyKind == "number")
-        {
-            foreach (var signature in objectType.IndexSignatures)
-            {
-                if (TypeRelations.Materialize(signature.KeyType).DisplayName == "string")
-                {
-                    return signature;
-                }
-            }
-        }
-
-        return null;
     }
 
-    private static string? GetIndexKeyKind(TsType indexType) => indexType switch
+    private static TsType GetTupleIndexValueType(TupleType tuple)
     {
-        LiteralType { BaseType.DisplayName: "string" } => "string",
-        LiteralType { BaseType.DisplayName: "number" } => "number",
-        PrimitiveType { DisplayName: "string" or "number" or "symbol" } primitive => primitive.DisplayName,
-        _ => null,
-    };
+        if (tuple.ElementTypes.Count > 0)
+        {
+            var lastIndex = tuple.ElementTypes.Count - 1;
+            var lastElement = tuple.ElementTypes[lastIndex];
+            if (tuple.IsRestElement(lastIndex) &&
+                TryGetIterableElementType(lastElement, out var projectedRestElement))
+            {
+                return projectedRestElement;
+            }
+        }
+
+        return PrimitiveType.Undefined;
+    }
+
+    private static IReadOnlyList<IndexSignatureType> GetUnionIndexSignaturesForReadonlyCheck(
+        UnionType union,
+        int depth)
+    {
+        var memberSignatures = new List<IReadOnlyList<IndexSignatureType>>(union.Types.Count);
+        foreach (var rawMember in union.Types)
+        {
+            var member = TypeRelations.Materialize(rawMember);
+            if (member is PrimitiveType { DisplayName: "null" or "undefined" } or ErrorType ||
+                member.IsNever)
+            {
+                continue;
+            }
+
+            memberSignatures.Add(GetIndexSignaturesForReadonlyCheck(member, depth + 1));
+        }
+
+        if (memberSignatures.Count == 0 || memberSignatures[0].Count == 0)
+        {
+            return Array.Empty<IndexSignatureType>();
+        }
+
+        List<IndexSignatureType>? result = null;
+        foreach (var sourceSignature in memberSignatures[0])
+        {
+            var matched = new IndexSignatureType?[memberSignatures.Count];
+            matched[0] = sourceSignature;
+            var presentInAll = true;
+            for (var i = 1; i < memberSignatures.Count; i++)
+            {
+                var candidateIndex = FindEquivalentIndexSignatureIndex(
+                    memberSignatures[i],
+                    sourceSignature.KeyType);
+                if (candidateIndex < 0)
+                {
+                    presentInAll = false;
+                    break;
+                }
+
+                matched[i] = memberSignatures[i][candidateIndex];
+            }
+
+            if (!presentInAll)
+            {
+                continue;
+            }
+
+            var first = matched[0]!;
+            var allSameValueType = true;
+            var isReadonly = first.IsReadonly;
+            for (var i = 1; i < matched.Length; i++)
+            {
+                var current = matched[i]!;
+                allSameValueType &= ReferenceEquals(first.ValueType, current.ValueType);
+                isReadonly |= current.IsReadonly;
+            }
+
+            TsType valueType;
+            if (allSameValueType)
+            {
+                valueType = first.ValueType;
+            }
+            else
+            {
+                var valueTypes = new TsType[matched.Length];
+                for (var i = 0; i < matched.Length; i++)
+                {
+                    valueTypes[i] = matched[i]!.ValueType;
+                }
+
+                valueType = UnionType.CreateFromResolvedTypes(valueTypes);
+            }
+
+            result ??= new List<IndexSignatureType>(memberSignatures[0].Count);
+            result.Add(new IndexSignatureType(
+                sourceSignature.KeyType,
+                valueType,
+                isReadonly,
+                sourceSignature.ParameterName));
+        }
+
+        return result is not null ? result : Array.Empty<IndexSignatureType>();
+    }
+
+    private static IReadOnlyList<IndexSignatureType> GetIntersectionIndexSignaturesForReadonlyCheck(
+        IntersectionType intersection,
+        int depth)
+    {
+        var result = new List<IndexSignatureType>();
+        foreach (var rawMember in intersection.Types)
+        {
+            var member = TypeRelations.Materialize(rawMember);
+            if (member is ErrorType || member.IsNever)
+            {
+                continue;
+            }
+
+            foreach (var signature in GetIndexSignaturesForReadonlyCheck(member, depth + 1))
+            {
+                var existingIndex = FindEquivalentIndexSignatureIndex(result, signature.KeyType);
+                if (existingIndex < 0)
+                {
+                    result.Add(signature);
+                    continue;
+                }
+
+                var existing = result[existingIndex];
+                var valueType = ReferenceEquals(existing.ValueType, signature.ValueType)
+                    ? existing.ValueType
+                    : IntersectionType.CreateNormalized([existing.ValueType, signature.ValueType]);
+                result[existingIndex] = new IndexSignatureType(
+                    existing.KeyType,
+                    valueType,
+                    existing.IsReadonly && signature.IsReadonly,
+                    existing.ParameterName);
+            }
+        }
+
+        return result;
+    }
+
+    private static TsType GetReadonlyIndexApparentType(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        for (var i = 0; i < 16 && type is TypeParameterType { Constraint: { } constraint }; i++)
+        {
+            type = TypeRelations.Materialize(constraint);
+        }
+
+        return type;
+    }
+
+    private static int FindEquivalentIndexSignatureIndex(
+        IReadOnlyList<IndexSignatureType> signatures,
+        TsType keyType)
+    {
+        for (var i = 0; i < signatures.Count; i++)
+        {
+            if (TypeRelations.AreIdentical(signatures[i].KeyType, keyType))
+            {
+                return i;
+            }
+        }
+
+        return -1;
+    }
 
     // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
     // internal/checker/checker.go class static index signatures are exposed on the
