@@ -9462,6 +9462,7 @@ public sealed partial class Checker
             hasBody: declaration.Body is not null,
             functionEnvironment,
             namespacePath);
+        ReportUseStrictParameterListGrammar(declaration.Parameters, declaration.Body);
         if (declaration.ReturnType is not null)
         {
             CheckTypeGrammar(declaration.ReturnType, functionEnvironment, namespacePath);
@@ -9605,6 +9606,66 @@ public sealed partial class Checker
                 CheckExpressionGrammar(parameter.Initializer, environment, namespacePath);
             }
         }
+    }
+
+    private void ReportUseStrictParameterListGrammar(
+        IReadOnlyList<ParameterSyntax> parameters,
+        BlockSyntax? body)
+    {
+        var target = (Options?.Target ?? "es2025").Trim().ToLowerInvariant();
+        if (target is "es3" or "es5" or "es6" or "es2015" || body is null)
+        {
+            return;
+        }
+
+        ExpressionStatementSyntax? useStrictDirective = null;
+        foreach (var statement in body.Statements)
+        {
+            if (statement is not ExpressionStatementSyntax
+                {
+                    Expression: LiteralExpressionSyntax { Kind: SyntaxKind.StringLiteralExpression } literal,
+                } expressionStatement)
+            {
+                break;
+            }
+
+            // Provenance: pinned binder.go isUseStrictPrologueDirective and checker
+            // grammarchecks.go checkGrammarForUseStrictSimpleParameterList.
+            var text = literal.Source.Slice(literal.Span);
+            if (text.SequenceEqual("\"use strict\""u8) || text.SequenceEqual("'use strict'"u8))
+            {
+                useStrictDirective = expressionStatement;
+                break;
+            }
+        }
+
+        if (useStrictDirective is null)
+        {
+            return;
+        }
+
+        List<ParameterSyntax>? nonSimple = null;
+        foreach (var parameter in parameters)
+        {
+            if (parameter.Initializer is not null ||
+                parameter.Name is ObjectBindingPatternSyntax or ArrayBindingPatternSyntax ||
+                parameter.IsRest)
+            {
+                (nonSimple ??= []).Add(parameter);
+            }
+        }
+
+        if (nonSimple is null)
+        {
+            return;
+        }
+
+        foreach (var parameter in nonSimple)
+        {
+            Report(parameter.Span, 1346, DiagnosticMessages.Format(1346));
+        }
+
+        Report(useStrictDirective.Span, 1347, DiagnosticMessages.Format(1347));
     }
 
     private static TextSpan GetRestParameterDotDotDotSpan(ParameterSyntax parameter)
@@ -9771,6 +9832,7 @@ public sealed partial class Checker
                     namespacePath,
                     isConstructor: true,
                     allowLegacyParameterDecorators: allowLegacyParameterDecorators && constructorDeclaration.Body is not null);
+                ReportUseStrictParameterListGrammar(constructorDeclaration.Parameters, constructorDeclaration.Body);
                 if (constructorDeclaration.ReturnType is not null)
                 {
                     CheckTypeGrammar(constructorDeclaration.ReturnType, constructorEnvironment, namespacePath);
@@ -9831,6 +9893,7 @@ public sealed partial class Checker
                     methodEnvironment,
                     namespacePath,
                     allowLegacyParameterDecorators: allowLegacyParameterDecorators && methodDeclaration.Body is not null);
+                ReportUseStrictParameterListGrammar(methodDeclaration.Parameters, methodDeclaration.Body);
                 if (methodDeclaration.ReturnType is not null)
                 {
                     CheckTypeGrammar(methodDeclaration.ReturnType, methodEnvironment, namespacePath);
@@ -9856,6 +9919,7 @@ public sealed partial class Checker
                     environment,
                     namespacePath,
                     isAccessor: true);
+                ReportUseStrictParameterListGrammar(getterDeclaration.Parameters, getterDeclaration.Body);
                 if (getterDeclaration.ReturnType is not null)
                 {
                     CheckTypeGrammar(getterDeclaration.ReturnType, environment, namespacePath);
@@ -9887,6 +9951,7 @@ public sealed partial class Checker
                     namespacePath,
                     isAccessor: true,
                     allowLegacyParameterDecorators: allowLegacyParameterDecorators && setterDeclaration.Body is not null);
+                ReportUseStrictParameterListGrammar(setterDeclaration.Parameters, setterDeclaration.Body);
                 if (setterDeclaration.ReturnType is not null)
                 {
                     CheckTypeGrammar(setterDeclaration.ReturnType, environment, namespacePath);
@@ -10447,6 +10512,9 @@ public sealed partial class Checker
                         arrowEnvironment,
                         namespacePath,
                         isArrow: true);
+                    ReportUseStrictParameterListGrammar(
+                        arrowFunction.Parameters,
+                        arrowFunction.Body as BlockSyntax);
                     if (arrowFunction.ReturnType is not null)
                     {
                         CheckTypeGrammar(arrowFunction.ReturnType, arrowEnvironment, namespacePath);

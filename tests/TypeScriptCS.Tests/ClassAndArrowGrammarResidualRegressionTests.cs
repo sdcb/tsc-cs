@@ -156,6 +156,38 @@ public sealed class ClassAndArrowGrammarResidualRegressionTests
             """));
     }
 
+    [Fact]
+    public void UseStrictPrologueWithNonSimpleParametersReportsTs1346AndTs1347()
+    {
+        Assert.Equal(
+            [(1, 12, 1346), (1, 21, 1347)],
+            Compile("function f(a = 1) { \"use strict\"; }"));
+
+        foreach (var source in new[]
+        {
+            "function f({ a }: { a: number }) { \"use strict\"; }",
+            "function f(...xs: number[]) { \"use strict\"; }",
+            "const f = (a = 1) => { \"use strict\"; };",
+            "const f = function (a = 1) { \"use strict\"; };",
+            "class C { m(a = 1) { \"use strict\"; } }",
+            "class C { constructor(public a = 1) { \"use strict\"; } }",
+        })
+        {
+            Assert.Equal([1346, 1347], Compile(source).Select(static item => item.Code).ToArray());
+        }
+
+        Assert.Empty(Compile("function f(a: number) { \"use strict\"; }"));
+        Assert.Equal(
+            [1346, 1347],
+            Compile("function f(a = 1) { \"other\"; \"use strict\"; }")
+                .Select(static item => item.Code)
+                .ToArray());
+        Assert.Empty(Compile("declare function useStrict(): void; function f(a = 1) { useStrict(); \"use strict\"; }"));
+        Assert.Empty(Compile("function f(a = 1) { \"strict-ish\"; }"));
+        Assert.Empty(
+            TestCompiler.CompileDiagnosticsWithPositions("function f(a = 1) { \"use strict\"; }", target: "es2015"));
+    }
+
     private static (int Line, int Column, int Code)[] Compile(string source) =>
         TestCompiler.CompileDiagnosticsWithPositions(source, target: "esnext", module: "esnext")
             .Select(static diagnostic => (diagnostic.Line, diagnostic.Column, diagnostic.Code))
