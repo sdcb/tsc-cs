@@ -483,7 +483,7 @@ internal static class Program
             Path.Combine(root, ".reference", "typescript-go"),
             Path.Combine(root, "upstream.lock.json"),
             Path.Combine(root, "artifacts", "tools", "tsgo.exe"),
-            Path.Combine(root, "artifacts", "publish", "win-x64-aot", "tscs.exe"),
+            Path.Combine(root, "src", "TypeScriptCS.Cli", "bin", "Release", "net11.0", "tscs.exe"),
             Path.Combine(root, "artifacts", "conformance", "latest"));
     }
 

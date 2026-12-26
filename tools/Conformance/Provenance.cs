@@ -39,6 +39,8 @@ internal sealed class ProvenanceInfo
     public string? ExpectedTypeScriptSubmoduleCommit { get; init; }
     public string? UpstreamCommit { get; init; }
     public string? TypeScriptSubmoduleCommit { get; init; }
+    public bool UpstreamWorktreeClean { get; init; }
+    public bool TypeScriptSubmoduleWorktreeClean { get; init; }
     public bool GitVerified { get; init; }
     public bool LockMatches { get; init; }
 }
@@ -82,26 +84,34 @@ internal static class ProvenanceReader
         var expectedTypeScript = lockFile?.Upstream?.Submodule?.Commit;
         var actualUpstream = TryReadGitHead(fullUpstreamRoot);
         var actualTypeScript = TryReadGitHead(tsRoot);
-        if (expectedUpstream is not null && actualUpstream is not null &&
+        var upstreamClean = TryIsGitClean(fullUpstreamRoot);
+        var typeScriptClean = TryIsGitClean(tsRoot);
+        if (expectedUpstream is not null &&
             !string.Equals(expectedUpstream, actualUpstream, StringComparison.OrdinalIgnoreCase))
         {
             throw new InvalidOperationException(
                 $"Upstream commit mismatch: expected {expectedUpstream}, found {actualUpstream} at {fullUpstreamRoot}.");
         }
 
-        if (expectedTypeScript is not null && actualTypeScript is not null &&
+        if (expectedTypeScript is not null &&
             !string.Equals(expectedTypeScript, actualTypeScript, StringComparison.OrdinalIgnoreCase))
         {
             throw new InvalidOperationException(
                 $"TypeScript submodule commit mismatch: expected {expectedTypeScript}, found {actualTypeScript} at {tsRoot}.");
         }
 
-        var upstreamCommit = actualUpstream ?? expectedUpstream;
-        var typeScriptCommit = actualTypeScript ?? expectedTypeScript;
-        var gitVerified = actualUpstream is not null && actualTypeScript is not null;
-        var lockMatches = expectedUpstream is null || actualUpstream is null ||
+        if (!upstreamClean || !typeScriptClean)
+        {
+            throw new InvalidOperationException(
+                $"Pinned upstream worktree must be clean (typescript-go={upstreamClean}, TypeScript={typeScriptClean}).");
+        }
+
+        var upstreamCommit = actualUpstream;
+        var typeScriptCommit = actualTypeScript;
+        var gitVerified = actualUpstream is not null && actualTypeScript is not null && upstreamClean && typeScriptClean;
+        var lockMatches = expectedUpstream is null ||
                           string.Equals(expectedUpstream, actualUpstream, StringComparison.OrdinalIgnoreCase);
-        lockMatches &= expectedTypeScript is null || actualTypeScript is null ||
+        lockMatches &= expectedTypeScript is null ||
                        string.Equals(expectedTypeScript, actualTypeScript, StringComparison.OrdinalIgnoreCase);
 
         return new ProvenanceInfo
@@ -113,12 +123,20 @@ internal static class ProvenanceReader
             ExpectedTypeScriptSubmoduleCommit = expectedTypeScript,
             UpstreamCommit = upstreamCommit,
             TypeScriptSubmoduleCommit = typeScriptCommit,
+            UpstreamWorktreeClean = upstreamClean,
+            TypeScriptSubmoduleWorktreeClean = typeScriptClean,
             GitVerified = gitVerified,
             LockMatches = lockMatches,
         };
     }
 
     private static string? TryReadGitHead(string directory)
+        => TryReadGitOutput(directory, "rev-parse", "HEAD")?.Trim() is { Length: 40 } head ? head : null;
+
+    private static bool TryIsGitClean(string directory)
+        => TryReadGitOutput(directory, "status", "--porcelain", "--untracked-files=no") is { Length: 0 };
+
+    private static string? TryReadGitOutput(string directory, params string[] arguments)
     {
         try
         {
@@ -131,23 +149,34 @@ internal static class ProvenanceReader
                 UseShellExecute = false,
                 CreateNoWindow = true,
             };
-            startInfo.ArgumentList.Add("rev-parse");
-            startInfo.ArgumentList.Add("HEAD");
+            foreach (var argument in arguments)
+            {
+                startInfo.ArgumentList.Add(argument);
+            }
+
             using var process = Process.Start(startInfo);
             if (process is null)
             {
                 return null;
             }
 
-            var output = process.StandardOutput.ReadToEnd();
-            _ = process.StandardError.ReadToEnd();
+            var outputTask = process.StandardOutput.ReadToEndAsync();
+            var errorTask = process.StandardError.ReadToEndAsync();
             if (!process.WaitForExit(5000) || process.ExitCode != 0)
             {
+                try
+                {
+                    process.Kill(entireProcessTree: true);
+                }
+                catch (InvalidOperationException)
+                {
+                }
+
                 return null;
             }
 
-            var value = output.Trim();
-            return value.Length == 40 ? value : null;
+            _ = errorTask.GetAwaiter().GetResult();
+            return outputTask.GetAwaiter().GetResult();
         }
         catch (Exception exception) when (exception is InvalidOperationException or System.ComponentModel.Win32Exception or IOException)
         {

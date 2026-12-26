@@ -349,8 +349,31 @@ function Assert-PinnedInputs {
     $tree = ((Invoke-Git @('rev-parse', 'HEAD^{tree}') $vscodeRoot) -join "`n").Trim()
     if ($head -ne $vscodeCommit) { throw "VSCode HEAD is $head; expected $vscodeCommit." }
     if ($tree -ne $vscodeTree) { throw "VSCode tree is $tree; expected $vscodeTree." }
+    $dirty = ((Invoke-Git @('status', '--porcelain') $vscodeRoot) -join "`n").Trim()
+    if ($dirty) { throw "VSCode checkout has tracked changes:`n$dirty" }
     if ((Get-FileSha256 (Join-Path $vscodeRoot 'pnpm-lock.yaml')) -ne $lockfileSha256) {
         throw 'pnpm-lock.yaml SHA-256 mismatch.'
+    }
+    if ((Get-FileSha256 (Join-Path $vscodeRoot 'pnpm-workspace.yaml')) -ne $workspaceSha256) {
+        throw 'pnpm-workspace.yaml SHA-256 mismatch.'
+    }
+    $electronTypesPath = Join-Path $vscodeRoot '.build\typings\electron.d.ts'
+    if (-not (Test-Path -LiteralPath $electronTypesPath) -or
+        (Get-FileSha256 $electronTypesPath) -ne $electronTypesSha256) {
+        throw 'Pinned Electron declarations are missing or their SHA-256 differs.'
+    }
+    if (-not (Test-Path -LiteralPath $nodeExe) -or -not (Test-Path -LiteralPath $npmCmd) -or
+        -not (Test-Path -LiteralPath $pnpmEntry)) {
+        throw 'Pinned Node/npm/pnpm toolchain is incomplete; run with setup enabled.'
+    }
+    if (((& $nodeExe --version) | Out-String).Trim() -ne "v$nodeVersion") {
+        throw 'Pinned Node version mismatch.'
+    }
+    if (((& $npmCmd --version) | Out-String).Trim() -ne $expectedNpmVersion) {
+        throw 'Pinned npm version mismatch.'
+    }
+    if (((& $nodeExe $pnpmEntry --version) | Out-String).Trim() -ne $pnpmVersion) {
+        throw 'Pinned pnpm version mismatch.'
     }
     if (-not (Test-Path -LiteralPath $Oracle)) { throw "Pinned oracle is missing: $Oracle" }
     if ((Get-FileSha256 $Oracle) -ne $expectedOracleSha256) { throw 'Pinned oracle SHA-256 mismatch.' }
@@ -679,6 +702,8 @@ try {
     $oracleRuns = @{}
     $candidateRuns = @{}
     $results = New-Object System.Collections.Generic.List[object]
+    $initialOracleIdentity = Get-ToolIdentity $Oracle
+    $initialCandidateIdentity = Get-ToolIdentity $Candidate
 
     Write-Host '==> Running oracle baseline first for all targets'
     foreach ($target in $targets) {
@@ -731,7 +756,12 @@ try {
     try { $hostNpm = ((& npm --version) | Out-String).Trim() } catch { }
     $dotnetVersion = ((& dotnet --version) | Out-String).Trim()
     $gitVersion = ((& git --version) | Out-String).Trim()
-    $candidateIdentity = Get-ToolIdentity $Candidate
+    $candidateIdentity = $initialCandidateIdentity
+    $oracleAfterIdentity = Get-ToolIdentity $Oracle
+    $candidateAfterIdentity = Get-ToolIdentity $Candidate
+    $oraclePayloadUnchangedDuringRun = $initialOracleIdentity.payloadDigest -eq $oracleAfterIdentity.payloadDigest
+    $candidatePayloadUnchangedDuringRun = $initialCandidateIdentity.payloadDigest -eq $candidateAfterIdentity.payloadDigest
+    $binaryUnchangedDuringRun = $oraclePayloadUnchangedDuringRun -and $candidatePayloadUnchangedDuringRun
     $candidateIsManaged = (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $Candidate) 'tscs.dll') -PathType Leaf)
     if ((Split-Path -Leaf $Candidate) -ieq 'tscs.exe' -and
         $candidateIsManaged -and
@@ -781,7 +811,11 @@ try {
             oracle = [ordered]@{
                 path = [IO.Path]::GetFullPath($Oracle)
                 version = 'Version 7.1.0-dev'
-                sha256 = Get-FileSha256 $Oracle
+                bytes = $initialOracleIdentity.bytes
+                sha256 = $initialOracleIdentity.sha256
+                payloadDigest = $initialOracleIdentity.payloadDigest
+                payload = $initialOracleIdentity.payload
+                payloadUnchangedDuringRun = $oraclePayloadUnchangedDuringRun
             }
             candidate = [ordered]@{
                 path = $candidateIdentity.path
@@ -790,6 +824,7 @@ try {
                 sha256 = $candidateIdentity.sha256
                 payloadDigest = $candidateIdentity.payloadDigest
                 payload = $candidateIdentity.payload
+                payloadUnchangedDuringRun = $candidatePayloadUnchangedDuringRun
             }
         }
         run = [ordered]@{
@@ -800,6 +835,7 @@ try {
             oracleCommandTemplate = Format-Command $Oracle $compilerArguments
             candidateCommandTemplate = Format-Command $Candidate $compilerArguments
             outputDirectory = $OutputDirectory
+            binaryUnchangedDuringRun = $binaryUnchangedDuringRun
         }
         aggregate = [ordered]@{
             targetCount = $results.Count
@@ -858,6 +894,11 @@ try {
     Write-Host "Targets: $($results.Count); raw exact: $rawMatches; diagnostic multiset exact: $diagnosticMatches; missing: $totalMissing; extra: $totalExtra"
     foreach ($result in $results) {
         Write-Host "  $($result.id): oracle=$($result.oracle.exitCode)/$($result.oracle.diagnosticItems) candidate=$($result.candidate.exitCode)/$($result.candidate.diagnosticItems) missing=$($result.comparison.missingCount) extra=$($result.comparison.extraCount)"
+    }
+
+    if (-not $binaryUnchangedDuringRun) {
+        Write-Host "Binary payload changed during run: oracle=$oraclePayloadUnchangedDuringRun candidate=$candidatePayloadUnchangedDuringRun."
+        exit 1
     }
 
     if ($FailOnMismatch -and $rawMatches -ne $results.Count) {

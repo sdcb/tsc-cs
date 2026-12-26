@@ -1035,13 +1035,13 @@ function Remove-ArtifactDirectory([string]$Target) {
     }
 }
 
-function Materialize-FrozenProject($Project, [string]$VariantName) {
+function Materialize-FrozenProject($Project, [string]$VariantName, [string]$RunRoot) {
     if (-not $Project.configs.PSObject.Properties.Name.Contains($VariantName)) {
         return $null
     }
 
     $check = Join-Path $ProjectRoot $Project.checkoutDirectory
-    $targetRoot = Join-Path $projectArtifactsRoot $Project.id
+    $targetRoot = Join-Path $RunRoot $Project.id
     Remove-ArtifactDirectory $targetRoot
     $work = Join-Path $targetRoot 'work'
     New-Item -ItemType Directory -Force -Path $work | Out-Null
@@ -1325,23 +1325,25 @@ function Run-FrozenProjects {
     $toolIdentity = Assert-ToolProvenance
     if (-not $candidateIsDefault -and $candidateIsManaged) {
         $freshIdentity = Get-ToolIdentity $defaultCandidate
-        $candidateCore = $toolIdentity.candidate.payload | Where-Object { $_.name -ieq 'TypeScriptCS.Core.dll' } | Select-Object -First 1
-        $freshCore = $freshIdentity.payload | Where-Object { $_.name -ieq 'TypeScriptCS.Core.dll' } | Select-Object -First 1
-        if ($null -eq $candidateCore -or $null -eq $freshCore -or $candidateCore.sha256 -ne $freshCore.sha256) {
+        if ($toolIdentity.candidate.payloadDigest -ne $freshIdentity.payloadDigest) {
             throw 'Explicit framework-dependent candidate payload does not match a fresh Release build of the current source.'
         }
     }
     $outputRoot = [IO.Path]::GetFullPath($OutputDirectory)
-    if (-not $outputRoot.StartsWith($repoRoot, [StringComparison]::OrdinalIgnoreCase)) {
+    $repoPrefix = $repoRoot.TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
+    if (-not $outputRoot.StartsWith($repoPrefix, [StringComparison]::OrdinalIgnoreCase)) {
         throw "Output directory must stay inside the repository for this harness: $outputRoot"
     }
 
     New-Item -ItemType Directory -Force -Path $outputRoot | Out-Null
     $results = New-Object System.Collections.Generic.List[object]
+    $matchedProjectCount = 0
+    $runRoot = Join-Path $projectArtifactsRoot ('runs\' + $Batch + '\' + $Variant + '\' + [Guid]::NewGuid().ToString('N'))
     foreach ($project in $manifest.projects) {
         if ($Filter.Count -gt 0 -and $project.id -notin $Filter) {
             continue
         }
+        $matchedProjectCount++
 
         if (-not $project.configs.PSObject.Properties.Name.Contains($Variant)) {
             Write-Output "[SKIP] $($project.id) $Variant (not applicable to declaration-only project)"
@@ -1349,7 +1351,7 @@ function Run-FrozenProjects {
             continue
         }
 
-        $work = Materialize-FrozenProject $project $Variant
+        $work = Materialize-FrozenProject $project $Variant $runRoot
         $projectOutput = Join-Path $outputRoot $project.id
         New-Item -ItemType Directory -Force -Path $projectOutput | Out-Null
 
@@ -1443,18 +1445,34 @@ function Run-FrozenProjects {
             $artifactComparison.oracleFileCount, $artifactComparison.candidateFileCount)
     }
 
+    if ($matchedProjectCount -eq 0 -or $results.Count -eq 0) {
+        throw 'No real-project entries matched the requested batch/filter; refusing to emit an empty PASS summary.'
+    }
+
+    $postToolIdentity = Assert-ToolProvenance
+    $binaryUnchangedDuringRun =
+        $toolIdentity.candidate.payloadDigest -eq $postToolIdentity.candidate.payloadDigest -and
+        $toolIdentity.oracle.payloadDigest -eq $postToolIdentity.oracle.payloadDigest
+
     $summary = [ordered]@{
         schemaVersion = 1
         generatedAtUtc = [DateTimeOffset]::UtcNow.ToString('O')
         candidate = $toolIdentity.candidate
         oracle = $toolIdentity.oracle
         variant = $Variant
+        binaryUnchangedDuringRun = $binaryUnchangedDuringRun
+        workDirectory = $runRoot
         projects = $results.ToArray()
     }
     Write-Utf8Lf `
         -Path (Join-Path $outputRoot 'summary.json') `
         -Text ($summary | ConvertTo-Json -Depth 14)
     Write-Output "Summary: $(Join-Path $outputRoot 'summary.json')"
+
+    if (-not $binaryUnchangedDuringRun) {
+        Write-Output 'Binary payload changed during real-project run; treating result as failed.'
+        exit 1
+    }
 
     if ($FailOnDifference -and @($results | Where-Object { $_.status -eq 'fail' }).Count -gt 0) {
         exit 1

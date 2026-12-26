@@ -649,7 +649,7 @@ function Get-InterleavedOrder {
         $order.Add([string]$Items[($index + $shift) % $count])
     }
 
-    if (($RoundIndex % 2) -eq 1) { $order.Reverse() }
+    if (([Math]::Floor($RoundIndex / $count) % 2) -eq 1) { $order.Reverse() }
     return $order.ToArray()
 }
 
@@ -1632,6 +1632,11 @@ function Invoke-Benchmark {
                 $quietMisses.Add([ordered]@{ workload = $workload.id; phase = $round.phase; round = $round.round; reason = [string]$round.quiet.reason; observedCpuPercent = $round.quiet.observedCpuPercent })
             }
         }
+        foreach ($pair in @($workload.noiseControl.pairs)) {
+            if ($pair.quiet.enabled -and -not $pair.quiet.met) {
+                $quietMisses.Add([ordered]@{ workload = $workload.id; phase = 'noise-control'; round = [int]$pair.pair; reason = [string]$pair.quiet.reason; observedCpuPercent = $pair.quiet.observedCpuPercent })
+            }
+        }
     }
 
     $allFailures = New-Object System.Collections.Generic.List[object]
@@ -1653,7 +1658,7 @@ function Invoke-Benchmark {
     if ($SkipQuietGate) { $preliminaryReasons.Add('quiet gate skipped by -SkipQuietGate') }
     if ($QuietWaitMilliseconds -lt 500) { $preliminaryReasons.Add("quiet wait=$QuietWaitMilliseconds ms (< 500 ms)") }
     if ($QuietCpuPercent -gt 25) { $preliminaryReasons.Add("quiet CPU threshold=$QuietCpuPercent% (> 25%)") }
-    if ($quietMisses.Count -gt 0) { $preliminaryReasons.Add("$($quietMisses.Count) measured round(s) did not observe a quiet CPU window") }
+    if ($quietMisses.Count -gt 0) { $preliminaryReasons.Add("$($quietMisses.Count) sampled window(s) did not observe a quiet CPU window") }
     $isPreliminary = $preliminaryReasons.Count -gt 0
 
     $warmupRunCount = 0
@@ -1691,6 +1696,8 @@ function Invoke-Benchmark {
     foreach ($part in @('pwsh', '-NoProfile', '-File', $runnerPath, '-Workloads', (($selectedEntries | ForEach-Object { $_.id }) -join ','), '-Tscs', $toolStateById['tscs'].absolutePath, '-Tsgo', $toolStateById['tsgo'].absolutePath, '-TscRs', $toolStateById['tsc-rs'].absolutePath, '-Tsrs', $toolStateById['tsrs'].absolutePath, '-Warmups', [string]$Warmups, '-Samples', [string]$Samples, '-TimeoutSeconds', [string]$TimeoutSeconds, '-NoiseControlPairs', [string]$NoiseControlPairs, '-QuietWaitMilliseconds', [string]$QuietWaitMilliseconds, '-QuietCpuPercent', [string]$QuietCpuPercent, '-QuietProbeMilliseconds', [string]$QuietProbeMilliseconds, '-QuietConsecutiveWindows', [string]$QuietConsecutiveWindows, '-QuietTimeoutSeconds', [string]$QuietTimeoutSeconds)) {
         $reproduceParts.Add((Quote-ProcessArgument $part))
     }
+    $reproduceParts.Add('-CatalogPath')
+    $reproduceParts.Add((Quote-ProcessArgument $catalogFull))
     if ($selectedEntries | Where-Object { $_.source -eq 'harness' }) {
         $reproduceParts.Add('-HarnessFixtureRoot')
         $reproduceParts.Add((Quote-ProcessArgument ([IO.Path]::GetFullPath($HarnessFixtureRoot))))

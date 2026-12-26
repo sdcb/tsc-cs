@@ -40,6 +40,35 @@ $lock = Get-Content -LiteralPath $lockPath -Raw | ConvertFrom-Json
 $oracleCommit = [string]$lock.upstream.commit
 $typeScriptCommit = [string]$lock.upstream.submodule.commit
 
+function Assert-PinnedGit([string]$Path, [string]$ExpectedCommit, [string]$Label) {
+    if (-not (Test-Path -LiteralPath (Join-Path $Path '.git'))) {
+        throw "$Label is not a Git checkout: $Path"
+    }
+    $head = ((& git -C $Path rev-parse HEAD 2>$null) | Select-Object -First 1)
+    if ($LASTEXITCODE -ne 0 -or ([string]$head).Trim() -ne $ExpectedCommit) {
+        throw "$Label checkout is $head; upstream.lock.json requires $ExpectedCommit."
+    }
+    $status = & git -C $Path status --porcelain --untracked-files=no 2>$null
+    if ($LASTEXITCODE -ne 0 -or $status) {
+        throw "$Label worktree is dirty; held-out verification requires clean pinned inputs."
+    }
+}
+
+$repoHead = & git -C $repoFull rev-parse HEAD 2>$null
+if ($LASTEXITCODE -ne 0 -or -not $repoHead) {
+    throw "Unable to read repository Git HEAD: $repoFull"
+}
+$repoStatus = & git -C $repoFull status --porcelain --untracked-files=no 2>$null
+if ($LASTEXITCODE -ne 0 -or $repoStatus) {
+    throw "Repository worktree is dirty; held-out verification requires a clean tree: $repoFull"
+}
+$upstreamRoot = [IO.Path]::GetFullPath((Join-Path $repoFull '.reference\typescript-go'))
+if (-not (Test-Path -LiteralPath (Join-Path $upstreamRoot '.git'))) {
+    $upstreamRoot = [IO.Path]::GetFullPath((Join-Path $tsRoot '..\..'))
+}
+Assert-PinnedGit $upstreamRoot $oracleCommit 'typescript-go'
+Assert-PinnedGit $tsRoot $typeScriptCommit 'TypeScript submodule'
+
 function New-OrdinalSet([string[]]$Values) {
     $set = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach ($value in $Values) {
@@ -61,6 +90,38 @@ $excludeManifests = @(
     'heldout-20261224-stratified-v5.json',
     'heldout-20261224-stratified-v6.json'
 )
+
+$protectedManifestNames = @($excludeManifests) + @('heldout-20261225-stratified-v8.json')
+$protectedPaths = [Collections.Generic.List[string]]::new()
+foreach ($manifestName in $protectedManifestNames) {
+    $protectedPaths.Add([IO.Path]::GetFullPath((Join-Path $repoFull "benchmarks\conformance\$manifestName")))
+}
+foreach ($version in 1..8) {
+    $scriptPath = Join-Path $repoFull "tools\Conformance\heldout-v$version.ps1"
+    if (Test-Path -LiteralPath $scriptPath -PathType Leaf) {
+        $protectedPaths.Add([IO.Path]::GetFullPath($scriptPath))
+    }
+}
+foreach ($protectedPath in $protectedPaths) {
+    if ([string]::Equals($protectedPath, $outputFull, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Refusing to overwrite protected frozen file: $outputFull"
+    }
+}
+$protectedHashes = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::OrdinalIgnoreCase)
+foreach ($protectedPath in $protectedPaths) {
+    if (-not (Test-Path -LiteralPath $protectedPath -PathType Leaf)) {
+        throw "Protected frozen file not found: $protectedPath"
+    }
+    $protectedHashes[$protectedPath] = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([IO.File]::ReadAllBytes($protectedPath))).ToLowerInvariant()
+}
+function Assert-ProtectedFilesUnchanged {
+    foreach ($entry in $protectedHashes.GetEnumerator()) {
+        $current = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([IO.File]::ReadAllBytes($entry.Key))).ToLowerInvariant()
+        if (-not [string]::Equals($current, $entry.Value, [StringComparison]::Ordinal)) {
+            throw "Protected frozen file changed during verification: $($entry.Key)"
+        }
+    }
+}
 
 $exclude = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 foreach ($manifestName in $excludeManifests) {
@@ -317,19 +378,23 @@ if ($Check) {
     if ($existing -ne $json) {
         throw "Manifest verification failed: $outputFull does not match deterministic regeneration (seed $Seed)."
     }
+    Assert-ProtectedFilesUnchanged
     $fileHash = Get-Sha256Hex $existing
     Write-Output "verified $outputFull"
     Write-Output "cases=$($selected.Count) seed=$Seed excludePaths=$($sortedExclude.Count) excludeSetSha256=$excludeDigest"
     Write-Output "strata: $($stratumSummary -join ', ')"
     Write-Output "manifestSha256=$fileHash"
+    Write-Output "protectedFilesUnchanged=$($protectedHashes.Count)"
 }
 else {
     $directory = [IO.Path]::GetDirectoryName($outputFull)
     if ($directory) { [void][IO.Directory]::CreateDirectory($directory) }
     [IO.File]::WriteAllText($outputFull, $json, [Text.UTF8Encoding]::new($false))
+    Assert-ProtectedFilesUnchanged
     $fileHash = Get-Sha256Hex $json
     Write-Output "wrote $outputFull"
     Write-Output "cases=$($selected.Count) seed=$Seed excludePaths=$($sortedExclude.Count) excludeSetSha256=$excludeDigest"
     Write-Output "strata: $($stratumSummary -join ', ')"
     Write-Output "manifestSha256=$fileHash"
+    Write-Output "protectedFilesUnchanged=$($protectedHashes.Count)"
 }

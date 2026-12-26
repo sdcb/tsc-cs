@@ -40,6 +40,35 @@ $lock = Get-Content -LiteralPath $lockPath -Raw | ConvertFrom-Json
 $oracleCommit = [string]$lock.upstream.commit
 $typeScriptCommit = [string]$lock.upstream.submodule.commit
 
+function Assert-PinnedGit([string]$Path, [string]$ExpectedCommit, [string]$Label) {
+    if (-not (Test-Path -LiteralPath (Join-Path $Path '.git'))) {
+        throw "$Label is not a Git checkout: $Path"
+    }
+    $head = ((& git -C $Path rev-parse HEAD 2>$null) | Select-Object -First 1)
+    if ($LASTEXITCODE -ne 0 -or ([string]$head).Trim() -ne $ExpectedCommit) {
+        throw "$Label checkout is $head; upstream.lock.json requires $ExpectedCommit."
+    }
+    $status = & git -C $Path status --porcelain --untracked-files=no 2>$null
+    if ($LASTEXITCODE -ne 0 -or $status) {
+        throw "$Label worktree is dirty; held-out verification requires clean pinned inputs."
+    }
+}
+
+$repoHead = & git -C $repoFull rev-parse HEAD 2>$null
+if ($LASTEXITCODE -ne 0 -or -not $repoHead) {
+    throw "Unable to read repository Git HEAD: $repoFull"
+}
+$repoStatus = & git -C $repoFull status --porcelain --untracked-files=no 2>$null
+if ($LASTEXITCODE -ne 0 -or $repoStatus) {
+    throw "Repository worktree is dirty; held-out verification requires a clean tree: $repoFull"
+}
+$upstreamRoot = [IO.Path]::GetFullPath((Join-Path $repoFull '.reference\typescript-go'))
+if (-not (Test-Path -LiteralPath (Join-Path $upstreamRoot '.git'))) {
+    $upstreamRoot = [IO.Path]::GetFullPath((Join-Path $tsRoot '..\..'))
+}
+Assert-PinnedGit $upstreamRoot $oracleCommit 'typescript-go'
+Assert-PinnedGit $tsRoot $typeScriptCommit 'TypeScript submodule'
+
 function New-OrdinalSet([string[]]$Values) {
     $set = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach ($value in $Values) {
@@ -76,7 +105,7 @@ $protectedPaths = [Collections.Generic.List[string]]::new()
 foreach ($protectedManifestPath in $protectedManifestPaths) {
     $protectedPaths.Add($protectedManifestPath)
 }
-foreach ($version in 1..7) {
+foreach ($version in 1..8) {
     $priorScript = Join-Path $repoFull "tools\Conformance\heldout-v$version.ps1"
     if (Test-Path -LiteralPath $priorScript -PathType Leaf) {
         $protectedPaths.Add([IO.Path]::GetFullPath($priorScript))

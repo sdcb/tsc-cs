@@ -67,9 +67,24 @@ internal static class RobustnessRunner
         var totalStopwatch = Stopwatch.StartNew();
         var workRoot = Path.GetFullPath(options.OutputDirectory);
         var casesRoot = Path.Combine(workRoot, "cases");
+        FileStream outputLock;
         try
         {
             Directory.CreateDirectory(workRoot);
+            outputLock = new FileStream(
+                Path.Combine(workRoot, ".robustness.lock"),
+                FileMode.OpenOrCreate,
+                FileAccess.ReadWrite,
+                FileShare.None);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            Console.Error.WriteLine($"Unable to acquire output directory lock '{workRoot}': {exception.Message}");
+            return 2;
+        }
+
+        try
+        {
             if (Directory.Exists(casesRoot))
             {
                 Directory.Delete(casesRoot, recursive: true);
@@ -79,6 +94,7 @@ internal static class RobustnessRunner
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
+            outputLock.Dispose();
             Console.Error.WriteLine($"Unable to prepare output directory '{workRoot}': {exception.Message}");
             return 2;
         }
@@ -96,6 +112,7 @@ internal static class RobustnessRunner
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
+            outputLock.Dispose();
             Console.Error.WriteLine($"Unable to inspect compiler binaries: {exception.Message}");
             return 2;
         }
@@ -115,6 +132,7 @@ internal static class RobustnessRunner
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
             {
+                outputLock.Dispose();
                 Console.Error.WriteLine($"Unable to write case '{generated.Id}': {exception.Message}");
                 return 2;
             }
@@ -157,6 +175,11 @@ internal static class RobustnessRunner
         }
 
         totalStopwatch.Stop();
+        var oracleAfter = CreateToolInfo(options.OracleExecutable, usesDotnet: false);
+        var candidateAfter = CreateToolInfo(options.CandidateExecutable, options.CandidateUsesDotnet);
+        var oracleUnchanged = string.Equals(oracleInfo.PayloadDigest, oracleAfter.PayloadDigest, StringComparison.Ordinal);
+        var candidateUnchanged = string.Equals(candidateInfo.PayloadDigest, candidateAfter.PayloadDigest, StringComparison.Ordinal);
+        var budgetExceeded = options.MaxRuntimeMs > 0 && totalStopwatch.ElapsedMilliseconds > options.MaxRuntimeMs;
         var totals = BuildTotals(results);
         var report = new RobustnessReport
         {
@@ -169,7 +192,10 @@ internal static class RobustnessRunner
             TimeoutMs = options.TimeoutMs,
             MaxRuntimeMs = options.MaxRuntimeMs,
             TotalWallTimeMs = Math.Round(totalStopwatch.Elapsed.TotalMilliseconds, 2),
-            Passed = totals.FailedCases == 0,
+            Passed = totals.FailedCases == 0 && !budgetExceeded && oracleUnchanged && candidateUnchanged,
+            CacheDirectory = casesRoot,
+            OraclePayloadUnchangedDuringRun = oracleUnchanged,
+            CandidatePayloadUnchangedDuringRun = candidateUnchanged,
             Oracle = oracleInfo,
             Candidate = candidateInfo,
             Machine = new MachineInfo
@@ -194,6 +220,7 @@ internal static class RobustnessRunner
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
+            outputLock.Dispose();
             Console.Error.WriteLine($"Unable to write robustness report '{reportPath}': {exception.Message}");
             return 2;
         }
@@ -207,8 +234,17 @@ internal static class RobustnessRunner
         {
             Console.WriteLine($"Additional failures: start errors={totals.StartErrors}, budget skipped={totals.BudgetSkipped}");
         }
+        if (budgetExceeded)
+        {
+            Console.WriteLine($"Additional failure: overall runtime budget exceeded ({totalStopwatch.ElapsedMilliseconds} ms > {options.MaxRuntimeMs} ms).");
+        }
+        if (!oracleUnchanged || !candidateUnchanged)
+        {
+            Console.WriteLine($"Additional failure: binary payload changed during run (oracle={oracleUnchanged}, candidate={candidateUnchanged}).");
+        }
 
         Console.WriteLine($"Report: {reportPath}");
+        outputLock.Dispose();
         return report.Passed ? 0 : 1;
     }
 
@@ -219,25 +255,32 @@ internal static class RobustnessRunner
         RobustnessOptions options,
         Stopwatch totalStopwatch)
     {
-        if (options.MaxRuntimeMs > 0 && totalStopwatch.ElapsedMilliseconds >= options.MaxRuntimeMs)
+        var effectiveTimeoutMs = options.TimeoutMs;
+        if (options.MaxRuntimeMs > 0)
         {
-            return new RobustnessProcessResult
+            var remainingMs = options.MaxRuntimeMs - totalStopwatch.ElapsedMilliseconds;
+            if (remainingMs <= 0)
             {
-                Outcome = "budget-skipped",
-                ExitCode = null,
-                ExitCodeHex = null,
-                TimedOut = false,
-                AbnormalExit = false,
-                WallTimeMs = 0,
-                Diagnostics = DiagnosticCounts.Empty,
-                StandardOutputChars = 0,
-                StandardErrorChars = 0,
-                Error = $"runtime budget of {options.MaxRuntimeMs} ms exhausted before process start",
-                OutputPreview = null,
-            };
+                return new RobustnessProcessResult
+                {
+                    Outcome = "budget-skipped",
+                    ExitCode = null,
+                    ExitCodeHex = null,
+                    TimedOut = false,
+                    AbnormalExit = false,
+                    WallTimeMs = 0,
+                    Diagnostics = DiagnosticCounts.Empty,
+                    StandardOutputChars = 0,
+                    StandardErrorChars = 0,
+                    Error = $"runtime budget of {options.MaxRuntimeMs} ms exhausted before process start",
+                    OutputPreview = null,
+                };
+            }
+
+            effectiveTimeoutMs = (int)Math.Min(options.TimeoutMs, Math.Max(1, remainingMs));
         }
 
-        return await ExecuteProcessAsync(executable, directory, usesDotnet, options.TimeoutMs).ConfigureAwait(false);
+        return await ExecuteProcessAsync(executable, directory, usesDotnet, effectiveTimeoutMs).ConfigureAwait(false);
     }
 
     private static async Task<RobustnessProcessResult> ExecuteProcessAsync(
@@ -487,7 +530,7 @@ internal static class RobustnessRunner
         }
     }
 
-    private static RobustnessToolInfo CreateToolInfo(string executable, bool usesDotnet)
+    internal static RobustnessToolInfo CreateToolInfo(string executable, bool usesDotnet)
     {
         var payload = BuildToolPayload(executable, usesDotnet);
         return new RobustnessToolInfo
@@ -501,7 +544,7 @@ internal static class RobustnessRunner
         };
     }
 
-    private static (List<RobustnessPayloadEntry> Entries, string Digest) BuildToolPayload(
+    internal static (List<RobustnessPayloadEntry> Entries, string Digest) BuildToolPayload(
         string executable,
         bool usesDotnet)
     {
@@ -808,6 +851,9 @@ internal sealed class RobustnessReport
     public required int MaxRuntimeMs { get; init; }
     public required double TotalWallTimeMs { get; init; }
     public required bool Passed { get; init; }
+    public required string CacheDirectory { get; init; }
+    public required bool OraclePayloadUnchangedDuringRun { get; init; }
+    public required bool CandidatePayloadUnchangedDuringRun { get; init; }
     public required RobustnessToolInfo Oracle { get; init; }
     public required RobustnessToolInfo Candidate { get; init; }
     public required MachineInfo Machine { get; init; }

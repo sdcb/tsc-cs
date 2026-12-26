@@ -37,6 +37,21 @@ function Get-RequiredGitHead([string]$Path, [string]$Label) {
     return ([string]($output | Select-Object -First 1)).Trim()
 }
 
+function Assert-GitClean([string]$Path, [string]$Label) {
+    if (-not (Test-Path -LiteralPath (Join-Path $Path '.git'))) {
+        throw "$Label is not a Git checkout: $Path"
+    }
+
+    $status = & git -C $Path status --porcelain --untracked-files=no 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Unable to inspect $Label worktree status: $Path"
+    }
+
+    if ($status) {
+        throw "$Label worktree is dirty; pinned-input evidence requires a clean tree: $Path"
+    }
+}
+
 try {
     if ($Mode -ne 'run' -and $Gate) {
         throw '-Gate is only valid with -Mode run.'
@@ -86,6 +101,8 @@ try {
             throw "Upstream lock file not found: $LockFile"
         }
 
+        Assert-GitClean $repoRoot 'Repository'
+
         $lock = Get-Content -LiteralPath $LockFile -Raw | ConvertFrom-Json
         $expectedUpstream = [string]$lock.upstream.commit
         $expectedTypeScript = [string]$lock.upstream.submodule.commit
@@ -96,6 +113,7 @@ try {
         if ($actualUpstream -ne $expectedUpstream) {
             throw "typescript-go checkout is $actualUpstream; upstream.lock.json requires $expectedUpstream."
         }
+        Assert-GitClean $Upstream 'typescript-go'
 
         if (-not (Test-Path -LiteralPath $typeScriptRoot -PathType Container)) {
             throw "Pinned TypeScript submodule checkout not found: $typeScriptRoot. Initialize the submodule first."
@@ -105,6 +123,7 @@ try {
         if ($actualTypeScript -ne $expectedTypeScript) {
             throw "TypeScript submodule checkout is $actualTypeScript; upstream.lock.json requires $expectedTypeScript."
         }
+        Assert-GitClean $typeScriptRoot 'TypeScript submodule'
 
         $arguments = [System.Collections.Generic.List[string]]::new()
         $arguments.Add($Mode)

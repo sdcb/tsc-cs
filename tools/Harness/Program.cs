@@ -51,6 +51,9 @@ internal static class Program
             return 2;
         }
 
+        var oracleBefore = RobustnessRunner.CreateToolInfo(options.OracleExecutable, usesDotnet: false);
+        var candidateBefore = RobustnessRunner.CreateToolInfo(options.CandidateExecutable, options.CandidateUsesDotnet);
+
         var workRoot = Path.GetFullPath(options.OutputDirectory);
         Directory.CreateDirectory(workRoot);
         var workloads = Workload.All.Where(workload => options.Filter.IsMatch(workload.Name)).ToArray();
@@ -111,10 +114,22 @@ internal static class Program
             TimestampUtc = DateTimeOffset.UtcNow,
             OracleExecutable = Path.GetFullPath(options.OracleExecutable),
             CandidateExecutable = Path.GetFullPath(options.CandidateExecutable),
-            OracleExecutableBytes = new FileInfo(options.OracleExecutable).Length,
-            CandidateExecutableBytes = new FileInfo(options.CandidateExecutable).Length,
-            OracleExecutableSha256 = ComputeFileHash(options.OracleExecutable),
-            CandidateExecutableSha256 = ComputeFileHash(options.CandidateExecutable),
+            OracleExecutableBytes = oracleBefore.ExecutableBytes,
+            CandidateExecutableBytes = candidateBefore.ExecutableBytes,
+            OracleExecutableSha256 = oracleBefore.ExecutableSha256,
+            CandidateExecutableSha256 = candidateBefore.ExecutableSha256,
+            OraclePayloadDigest = oracleBefore.PayloadDigest,
+            CandidatePayloadDigest = candidateBefore.PayloadDigest,
+            OraclePayload = oracleBefore.Payload,
+            CandidatePayload = candidateBefore.Payload,
+            OraclePayloadUnchangedDuringRun = string.Equals(
+                oracleBefore.PayloadDigest,
+                RobustnessRunner.CreateToolInfo(options.OracleExecutable, usesDotnet: false).PayloadDigest,
+                StringComparison.Ordinal),
+            CandidatePayloadUnchangedDuringRun = string.Equals(
+                candidateBefore.PayloadDigest,
+                RobustnessRunner.CreateToolInfo(options.CandidateExecutable, options.CandidateUsesDotnet).PayloadDigest,
+                StringComparison.Ordinal),
             Samples = options.Samples,
             Warmups = options.Warmups,
             ServerGc = options.ServerGc,
@@ -141,6 +156,12 @@ internal static class Program
             string.Create(
                 CultureInfo.InvariantCulture,
                 $"Binary size: Go {report.OracleExecutableBytes / 1048576.0:F2} MiB, C# {report.CandidateExecutableBytes / 1048576.0:F2} MiB"));
+        if (!report.OraclePayloadUnchangedDuringRun || !report.CandidatePayloadUnchangedDuringRun)
+        {
+            Console.Error.WriteLine(
+                $"Binary payload changed during run: oracle={report.OraclePayloadUnchangedDuringRun}, candidate={report.CandidatePayloadUnchangedDuringRun}.");
+            return 1;
+        }
         return 0;
     }
 
@@ -490,8 +511,6 @@ internal static class Program
         return Convert.ToHexString(hash.GetHashAndReset());
     }
 
-    private static string ComputeFileHash(string path) => Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path)));
-
     private static void PrintHelp()
     {
         Console.WriteLine("TypeScriptCS differential performance harness");
@@ -717,6 +736,12 @@ internal sealed class HarnessReport
     public required long CandidateExecutableBytes { get; init; }
     public required string OracleExecutableSha256 { get; init; }
     public required string CandidateExecutableSha256 { get; init; }
+    public required string OraclePayloadDigest { get; init; }
+    public required string CandidatePayloadDigest { get; init; }
+    public required List<RobustnessPayloadEntry> OraclePayload { get; init; }
+    public required List<RobustnessPayloadEntry> CandidatePayload { get; init; }
+    public required bool OraclePayloadUnchangedDuringRun { get; init; }
+    public required bool CandidatePayloadUnchangedDuringRun { get; init; }
     public required int Samples { get; init; }
     public required int Warmups { get; init; }
     public required bool ServerGc { get; init; }
