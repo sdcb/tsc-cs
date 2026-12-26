@@ -43,19 +43,20 @@ Correctness is measured against a **pinned oracle**, not against evolving upstre
 - Frozen manifests, baselines and expected outputs are never relaxed to make a change pass.
 
 Snapshot from the final frozen evidence run at compiler source anchor
-[`a7508c5`](https://github.com/sdcb/tscs/commit/a7508c5), packaged as `v0.4.0` preview
-(2026-12-26). Release preparation after that anchor changes version metadata, documentation,
-LINQPad samples and packaging checks; it does not claim a new compiler-parity level.
+[`a7508c5`](https://github.com/sdcb/tscs/commit/a7508c5) and release candidate `ed88c6a`,
+packaged as `v0.4.0` preview (2026-12-26). Release preparation after that anchor changes version
+metadata, documentation, LINQPad samples and packaging checks; it does not claim a new
+compiler-parity level.
 
 | Gate | Result |
 | --- | --- |
-| Unit tests at frozen anchor (`dotnet test TypeScriptCS.slnx -c Release`) | **2,902 passed / 0 failed / 0 skipped** |
+| Unit tests at release prep (`dotnet test TypeScriptCS.slnx -c Release`) | **2,903 passed / 0 failed / 0 skipped** (2,902 frozen-anchor tests plus the LINQPad contract test) |
 | Curated conformance gate (209 configurations) | 179 passed / 27 retained oracle-baseline failures / 3 skipped; **0 candidate-vs-oracle failures**, 0 new skips, 0 regressions |
 | Frozen held-out samples v1–v9 | 574 passed / 39 retained oracle-baseline failures / 127 skipped; **0 candidate-vs-oracle mismatches** |
 | VSCode subset | **5/5 raw exact** |
 | Real project checks (`20261223`) | **4/4 PASS**; raw exact 1/4, remaining differences CRLF-only (LF-normalized 4/4 exact) |
 | Robustness full corpus | **432/432** cases across 16 seeds; 864/864 normal exits, 0 timeouts, 0 abnormal exits |
-| Frozen Native AOT binary | **16,638,976 bytes** vs Go oracle 29,468,672 bytes (28.10 MiB) |
+| Frozen Native AOT binary | **16,638,976 bytes**, SHA-256 `C1384289…2C94` vs Go oracle 29,468,672 bytes (28.10 MiB) |
 
 Formal frozen-AOT reruns for real-project batches r3-r6 remain outstanding; the r6 exploratory
 batch is 0/4. The 167-entry audit ledger records 3 `confirmed-blocker` and 114
@@ -67,18 +68,19 @@ retained oracle-baseline differences, not candidate regressions.
 
 The `v0.3.1` absolute Go comparison is retained as historical data in
 [Experiment 0018](docs/history/experiments/0018-tscs-structural-performance-sprint.md). On the
-quiet 3800X host, the frozen `v0.4.0` candidate was checked with a detached bidirectional A/B
-against `74cf97b` (7 warmups / 15 samples per direction; all four output fingerprints matched):
+quiet 3800X host, the final `v0.4.0` release candidate was checked with a detached bidirectional
+A/B against `74cf97b` (7 warmups / 15 samples per direction; 38.78 s; all four output
+fingerprints matched):
 
 | Workload | Forward ratio | Reverse-folded ratio | Bidirectional geometric mean |
 | --- | ---: | ---: | ---: |
-| `version` | 1.004× | 1.011× | 1.007× |
-| `medium` | 1.013× | 0.990× | 1.001× |
-| `declarations` | 1.049× | 1.039× | 1.044× (+4.38%) |
-| `huge-file` | 1.041× | 1.049× | 1.045× (+4.48%) |
+| `version` | 1.025× | 0.999× | 1.012× (+1.20%; mixed) |
+| `medium` | 1.014× | 1.027× | 1.021× (+2.05%) |
+| `declarations` | 1.037× | 1.032× | 1.034× (+3.45%) |
+| `huge-file` | 1.043× | 1.096× | 1.070× (+6.95%) |
 
-`declarations` and `huge-file` remain visibly slower relative to that baseline, so the
-performance hold stays in place and this preview makes no speedup claim.
+`medium`, `declarations` and `huge-file` are consistently slower relative to that baseline, so
+the performance hold stays in place and this preview makes no speedup claim.
 
 ## Branding and legacy names
 
@@ -210,9 +212,9 @@ upstream.lock.json           Pinned upstream and oracle versions
   real-project reruns are still required, and the r6 exploratory batch is 0/4. See
   [`feature-audit-status.md`](docs/research/feature-audit-status.md).
 - Emit is tested on frozen real projects, but broad ecosystem compatibility is not yet proven.
-- The `v0.4.0` frozen candidate remains about 4-5% slower than `74cf97b` on `declarations` and
-  `huge-file`; the performance hold remains open, and synthetic workload results are not general
-  compiler claims.
+- The final `v0.4.0` candidate remains slower than `74cf97b` on `medium` (+2.05%), `declarations`
+  (+3.45%) and `huge-file` (+6.95%) by bidirectional geometric mean; the performance hold remains
+  open, and synthetic workload results are not general compiler claims.
 - The compiler tracks its pinned upstream snapshot, not the latest TypeScript nightly features.
 - NuGet packages are preview releases distributed as GitHub Release assets and mirrored to the
   project's internal ProGet test feed, not nuget.org; their public API is not yet stable.

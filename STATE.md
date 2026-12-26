@@ -51,9 +51,10 @@ commitment.
 
 ## Frozen evidence snapshot (`v0.4.0` preview, 2026-12-26)
 
-- compiler source freeze: `a7508c5`; release preparation adds version metadata `0.4.0`, docs,
-  LINQPad samples and packaging checks; GitHub marks the `v0.4.0` release as a pre-release
-- xUnit tests at the frozen anchor: **2,902 passed / 0 failed / 0 skipped**
+- compiler source freeze: `a7508c5`; release candidate `ed88c6a` adds version metadata `0.4.0`,
+  docs, LINQPad samples and packaging checks; GitHub marks the `v0.4.0` release as a pre-release
+- xUnit tests at release prep: **2,903 passed / 0 failed / 0 skipped** (2,902 frozen-anchor tests
+  plus the LINQPad sample contract test)
 - curated gate (209 configurations): 179 passed / 27 retained oracle-baseline discrepancies /
   3 skipped; 0 candidate-vs-oracle failures, 0 regressions
 - frozen held-out v1-v9: 574 passed / 39 retained oracle-baseline discrepancies / 127 skipped;
@@ -62,11 +63,12 @@ commitment.
   CRLF-only differences otherwise; LF-normalized 4/4 exact); zod: 8.34-8.96 s, 590.54-590.89 MiB,
   exact two `TS2339` diagnostics
 - robustness: 432/432 cases across 16 seeds; 864/864 normal exits, 0 timeouts or abnormal exits
-- frozen Native AOT `win-x64` binary: 16,638,976 bytes, SHA-256
-  `9C771191DFE37E6338AB08090D725FD25D936755FC35C8BBF69CEADEC854943B`
-- detached 3800X bidirectional A/B vs `74cf97b`: forward/folded ratios `version` 1.004x/1.011x,
-  `medium` 1.013x/0.990x, `declarations` 1.049x/1.039x, `huge-file` 1.041x/1.049x; output
-  fingerprints matched and the declarations/huge-file performance hold remains
+- frozen release Native AOT `win-x64` binary: 16,638,976 bytes, SHA-256
+  `C1384289E7497DC14A592DBFCC3F310B9B602526DF3C692C89E0355A36EA2C94`
+- detached 3800X bidirectional A/B vs `74cf97b` (38.78 s, 1% start load): forward/folded ratios
+  `version` 1.025x/0.999x, `medium` 1.014x/1.027x, `declarations` 1.037x/1.032x,
+  `huge-file` 1.043x/1.096x; geometric means 1.012x/1.021x/1.034x/1.070x; all four output
+  fingerprints matched and the performance hold remains
 - formal frozen-AOT reruns for real-project batches r3-r6 remain outstanding; r6 exploratory is
   0/4; audit ledger has 3 confirmed blockers, 114 confirmed should-fix entries and partial coverage
 
@@ -80,7 +82,8 @@ Still an early preview rather than a complete `tsc` replacement: no watch/increm
 no language-service/LSP features, no full compiler-API compatibility, and the public NuGet API is
 unstable. Audit coverage is partial, the 167-entry ledger has 3 confirmed blockers and 114
 confirmed should-fix entries, formal r3-r6 real-project reruns remain outstanding, and the r6
-exploratory batch is 0/4. The `declarations` and `huge-file` workloads remain about 4-5% slower
-than `74cf97b`, so the performance hold stays open and `v0.4.0` is a preview milestone rather
-than a parity claim. See [`docs/research/feature-audit-status.md`](docs/research/feature-audit-status.md)
+exploratory batch is 0/4. The final candidate is slower than `74cf97b` on `medium` (+2.05%),
+`declarations` (+3.45%) and `huge-file` (+6.95%) by bidirectional geometric mean, so the
+performance hold stays open and `v0.4.0` is a preview milestone rather than a parity claim. See
+[`docs/research/feature-audit-status.md`](docs/research/feature-audit-status.md)
 for the current audit state and next-wave backlog.

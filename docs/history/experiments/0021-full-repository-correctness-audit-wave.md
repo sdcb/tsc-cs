@@ -327,3 +327,11 @@ reruns, r6 exploratory 0/4 results and the declarations/huge-file 4-5% performan
 release adds version metadata, the six P0 LINQPad samples, packaging checks and documentation;
 it does not claim that the audit gap or performance hold has been closed.
 
+The final `Version 0.4.0` win-x64 AOT built from `ed88c6a` has SHA-256
+`C1384289E7497DC14A592DBFCC3F310B9B602526DF3C692C89E0355A36EA2C94`. A detached 38.78 s
+3800X bidirectional A/B vs `74cf97b` matched all four output fingerprints and produced
+forward/reverse-folded ratios `version` 1.025x/0.999x, `medium` 1.014x/1.027x,
+`declarations` 1.037x/1.032x, `huge-file` 1.043x/1.096x (bidirectional geometric means 1.012x,
+1.021x, 1.034x, 1.070x). The medium/declarations/huge-file regressions reinforce the open
+performance hold; releasing 0.4.0 as a preview does not waive it.
+
