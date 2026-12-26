@@ -328,7 +328,15 @@ public sealed partial class Checker
             constraint = TypeRelations.Materialize(typeParameter.Constraint);
         }
 
-        if (!constraint.IsAny && constraint is not PrimitiveType { DisplayName: "unknown" })
+        var isTopType = constraint.IsAny ||
+            constraint is PrimitiveType { DisplayName: "unknown" } ||
+            constraint is UnionType union &&
+            union.Types.Any(member =>
+            {
+                var materialized = TypeRelations.Materialize(member);
+                return materialized.IsAny || materialized is PrimitiveType { DisplayName: "unknown" };
+            });
+        if (!isTopType)
         {
             return false;
         }
