@@ -642,6 +642,85 @@ public sealed class TypeDirectiveResolutionWaveTests
         Assert.False(controlResult.HasErrors);
     }
 
+    [Fact]
+    public void AutomaticTypesExportsTrailingSlashPrefixResolvesExplicitDeclaration()
+    {
+        using var project = TemporaryProject.Create(
+            ("tsconfig.json", """
+                {
+                  "compilerOptions": { "strict": true, "noEmit": true, "types": ["pkg/sub/foo.d.ts"] },
+                  "files": ["main.ts"]
+                }
+                """),
+            ("main.ts", "const value: string = pkgValue;\n"),
+            ("node_modules/@types/pkg/package.json", """
+                { "name": "@types/pkg", "version": "1.0.0", "exports": { "./sub/": "./types/" } }
+                """),
+            ("node_modules/@types/pkg/types/foo.d.ts", """
+                declare global { var pkgValue: string; }
+                export {};
+                """));
+
+        var loaded = ProjectLoader.Load(project.Directory);
+        var result = Compiler.CompileProject(loaded, emit: false);
+
+        Assert.DoesNotContain(result.Diagnostics, static diagnostic => diagnostic.Code == 2688);
+        Assert.False(result.HasErrors);
+        Assert.Contains(project.PathOf("node_modules/@types/pkg/types/foo.d.ts"), loaded.TypeDirectiveFiles);
+    }
+
+    [Fact]
+    public void AutomaticTypesExportsExtensionlessTargetIsNotImplicitlyResolved()
+    {
+        using var project = TemporaryProject.Create(
+            ("tsconfig.json", """
+                {
+                  "compilerOptions": { "strict": true, "noEmit": true, "types": ["pkg"] },
+                  "files": ["main.ts"]
+                }
+                """),
+            ("main.ts", "const value: string = pkgValue;\n"),
+            ("node_modules/@types/pkg/package.json", """
+                { "name": "@types/pkg", "version": "1.0.0", "exports": { ".": "./types" } }
+                """),
+            ("node_modules/@types/pkg/types.d.ts", """
+                declare global { var pkgValue: string; }
+                export {};
+                """));
+
+        var loaded = ProjectLoader.Load(project.Directory);
+        var result = Compiler.CompileProject(loaded, emit: false);
+
+        Assert.Contains(result.Diagnostics, static diagnostic => diagnostic.Code == 2688);
+        Assert.DoesNotContain(project.PathOf("node_modules/@types/pkg/types.d.ts"), loaded.TypeDirectiveFiles);
+    }
+
+    [Fact]
+    public void AutomaticTypesExportsExplicitNullBlocksArrayFallback()
+    {
+        using var project = TemporaryProject.Create(
+            ("tsconfig.json", """
+                {
+                  "compilerOptions": { "strict": true, "noEmit": true, "types": ["pkg"] },
+                  "files": ["main.ts"]
+                }
+                """),
+            ("main.ts", "const value: string = pkgValue;\n"),
+            ("node_modules/@types/pkg/package.json", """
+                { "name": "@types/pkg", "version": "1.0.0", "exports": { ".": [null, "./types.d.ts"] } }
+                """),
+            ("node_modules/@types/pkg/types.d.ts", """
+                declare global { var pkgValue: string; }
+                export {};
+                """));
+
+        var loaded = ProjectLoader.Load(project.Directory);
+        var result = Compiler.CompileProject(loaded, emit: false);
+
+        Assert.Contains(result.Diagnostics, static diagnostic => diagnostic.Code == 2688);
+        Assert.DoesNotContain(project.PathOf("node_modules/@types/pkg/types.d.ts"), loaded.TypeDirectiveFiles);
+    }
+
     private sealed class TemporaryProject : IDisposable
     {
         private TemporaryProject(string directory)

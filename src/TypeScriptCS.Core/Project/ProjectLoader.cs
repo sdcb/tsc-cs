@@ -639,11 +639,11 @@ public static partial class ProjectLoader
             if (IsExportsSubpathMap(exports))
             {
                 return exports.TryGetProperty(".", out var rootExport)
-                    ? ResolveExportsValue(packageDirectory, rootExport, conditions)
+                    ? ResolveExportsValue(packageDirectory, rootExport, conditions).Path
                     : null;
             }
 
-            return ResolveExportsValue(packageDirectory, exports, conditions);
+            return ResolveExportsValue(packageDirectory, exports, conditions).Path;
         }
 
         if (!IsExportsSubpathMap(exports))
@@ -653,14 +653,24 @@ public static partial class ProjectLoader
 
         if (exports.TryGetProperty(subpath, out var mapped))
         {
-            return ResolveExportsValue(packageDirectory, mapped, conditions);
+            return ResolveExportsValue(packageDirectory, mapped, conditions).Path;
         }
 
         var patterns = new List<JsonProperty>();
         foreach (var property in exports.EnumerateObject())
         {
             var star = property.Name.IndexOf('*');
-            if (star < 0 || property.Name.IndexOf('*', star + 1) >= 0)
+            if (star < 0)
+            {
+                if (property.Name.EndsWith('/'))
+                {
+                    patterns.Add(property);
+                }
+
+                continue;
+            }
+
+            if (property.Name.IndexOf('*', star + 1) >= 0)
             {
                 continue;
             }
@@ -673,6 +683,23 @@ public static partial class ProjectLoader
         foreach (var property in patterns)
         {
             var star = property.Name.IndexOf('*');
+            if (star < 0)
+            {
+                var prefixKey = property.Name;
+                if (subpath.StartsWith(prefixKey, StringComparison.Ordinal))
+                {
+                    var remainder = subpath[prefixKey.Length..];
+                    return ResolveExportsValue(
+                        packageDirectory,
+                        property.Value,
+                        conditions,
+                        remainder,
+                        appendMatch: true).Path;
+                }
+
+                continue;
+            }
+
             var prefix = property.Name[..star];
             var suffix = property.Name[(star + 1)..];
             if (subpath.StartsWith(prefix, StringComparison.Ordinal) &&
@@ -680,18 +707,28 @@ public static partial class ProjectLoader
                 subpath.Length >= prefix.Length + suffix.Length)
             {
                 var matched = subpath[prefix.Length..(subpath.Length - suffix.Length)];
-                return ResolveExportsValue(packageDirectory, property.Value, conditions, matched);
+                return ResolveExportsValue(packageDirectory, property.Value, conditions, matched, appendMatch: false).Path;
             }
         }
 
         return null;
     }
 
-    private static string? ResolveExportsValue(
+    private readonly record struct ExportsTargetResolution(string? Path, bool Blocked)
+    {
+        public static ExportsTargetResolution Continue => new(null, false);
+
+        public static ExportsTargetResolution ExplicitNull => new(null, true);
+
+        public bool ShouldStop => Path is not null || Blocked;
+    }
+
+    private static ExportsTargetResolution ResolveExportsValue(
         string packageDirectory,
         JsonElement value,
         IReadOnlySet<string> conditions,
-        string? patternMatch = null)
+        string? patternMatch = null,
+        bool appendMatch = false)
     {
         switch (value.ValueKind)
         {
@@ -699,49 +736,60 @@ public static partial class ProjectLoader
                 var target = value.GetString();
                 if (string.IsNullOrEmpty(target))
                 {
-                    return null;
+                    return ExportsTargetResolution.Continue;
                 }
 
                 if (patternMatch is not null)
                 {
-                    target = target.Replace("*", patternMatch, StringComparison.Ordinal);
+                    target = appendMatch
+                        ? target + patternMatch
+                        : target.Replace("*", patternMatch, StringComparison.Ordinal);
                 }
 
-                return ResolvePackageJsonDeclarationTarget(packageDirectory, target, allowDirectoryIndexFallback: false);
+                var path = ResolvePackageJsonDeclarationTarget(
+                    packageDirectory,
+                    target,
+                    allowDirectoryIndexFallback: false,
+                    allowExtensionlessTarget: false);
+                return path is null
+                    ? ExportsTargetResolution.Continue
+                    : new ExportsTargetResolution(path, false);
+            case JsonValueKind.Null:
+                return ExportsTargetResolution.ExplicitNull;
             case JsonValueKind.Array:
                 foreach (var item in value.EnumerateArray())
                 {
-                    var resolved = ResolveExportsValue(packageDirectory, item, conditions, patternMatch);
-                    if (resolved is not null)
+                    var resolved = ResolveExportsValue(packageDirectory, item, conditions, patternMatch, appendMatch);
+                    if (resolved.ShouldStop)
                     {
                         return resolved;
                     }
                 }
 
-                return null;
+                return ExportsTargetResolution.Continue;
             case JsonValueKind.Object:
                 if (IsExportsSubpathMap(value))
                 {
                     return value.TryGetProperty(".", out var nestedRoot)
-                        ? ResolveExportsValue(packageDirectory, nestedRoot, conditions, patternMatch)
-                        : null;
+                        ? ResolveExportsValue(packageDirectory, nestedRoot, conditions, patternMatch, appendMatch)
+                        : ExportsTargetResolution.Continue;
                 }
 
                 foreach (var property in value.EnumerateObject())
                 {
                     if (property.Name == "default" || conditions.Contains(property.Name))
                     {
-                        var resolved = ResolveExportsValue(packageDirectory, property.Value, conditions, patternMatch);
-                        if (resolved is not null)
+                        var resolved = ResolveExportsValue(packageDirectory, property.Value, conditions, patternMatch, appendMatch);
+                        if (resolved.ShouldStop)
                         {
                             return resolved;
                         }
                     }
                 }
 
-                return null;
+                return ExportsTargetResolution.Continue;
             default:
-                return null;
+                return ExportsTargetResolution.Continue;
         }
     }
 
@@ -766,7 +814,8 @@ public static partial class ProjectLoader
     private static string? ResolvePackageJsonDeclarationTarget(
         string packageDirectory,
         string? target,
-        bool allowDirectoryIndexFallback = true)
+        bool allowDirectoryIndexFallback = true,
+        bool allowExtensionlessTarget = true)
     {
         if (string.IsNullOrWhiteSpace(target))
         {
@@ -786,6 +835,11 @@ public static partial class ProjectLoader
         var extension = Path.GetExtension(candidate);
         if (string.IsNullOrEmpty(extension))
         {
+            if (!allowExtensionlessTarget)
+            {
+                return null;
+            }
+
             foreach (var implementationExtension in new[] { ".ts", ".tsx" })
             {
                 var implementation = candidate + implementationExtension;
