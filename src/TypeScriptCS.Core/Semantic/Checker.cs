@@ -2898,7 +2898,9 @@ public sealed partial class Checker
         }
 
         environment = resolvedEnvironment;
-        var isAsync = (declaration.Modifiers & SyntaxModifiers.Async) != 0 && !declaration.IsGenerator;
+        var isAsyncModifier = (declaration.Modifiers & SyntaxModifiers.Async) != 0;
+        var isAsync = isAsyncModifier && !declaration.IsGenerator;
+        var isAsyncGenerator = isAsyncModifier && declaration.IsGenerator;
         var runtimeParameters = TypeResolver.GetRuntimeParameters(declaration.Parameters);
         ReportDuplicateParameterNames(runtimeParameters);
         var parameters = new ParameterType[runtimeParameters.Count];
@@ -2956,7 +2958,7 @@ public sealed partial class Checker
             returnType = isAsync
                 ? WrapPromiseType(inferredReturnType)
                 : declaration.IsGenerator
-                    ? WrapGeneratorReturnType(PrimitiveType.Any, inferredReturnType)
+                    ? WrapGeneratorReturnType(PrimitiveType.Any, inferredReturnType, isAsyncGenerator)
                     : inferredReturnType;
         }
 
@@ -3688,7 +3690,9 @@ public sealed partial class Checker
             bodyEnvironmentBuilder["this"] = TypeResolver.CreatePolymorphicThisType(thisType);
             environment = bodyEnvironmentBuilder.ToImmutable();
         }
-        var isAsync = (declaration.Modifiers & SyntaxModifiers.Async) != 0 && !declaration.IsGenerator;
+        var isAsyncModifier = (declaration.Modifiers & SyntaxModifiers.Async) != 0;
+        var isAsync = isAsyncModifier && !declaration.IsGenerator;
+        var isAsyncGenerator = isAsyncModifier && declaration.IsGenerator;
         var asyncReturnType = isAsync && IsPromiseReturnType(parameters.ReturnType) ? parameters.ReturnType : null;
         var asyncReturnDiagnosticSpan = isAsync && declaration.ReturnType is not null && asyncReturnType is not null
             ? declaration.Name.Value.Length > 0 ? declaration.Name.Span : declaration.Span
@@ -4003,7 +4007,8 @@ public sealed partial class Checker
                 {
                     var actualGeneratorType = WrapGeneratorReturnType(
                         expectedYield,
-                        GetGeneratorValueReturnType(expectedGeneratorType));
+                        GetGeneratorValueReturnType(expectedGeneratorType),
+                        isAsyncGenerator);
                     if (!TypeRelations.IsAssignableTo(actualGeneratorType, expectedGeneratorType))
                     {
                         if (TryFormatGeneratorIntersectionTarget(
@@ -9770,16 +9775,17 @@ public sealed partial class Checker
         return PrimitiveType.Any;
     }
 
-    private TsType WrapGeneratorReturnType(TsType yieldType, TsType returnType)
+    private TsType WrapGeneratorReturnType(TsType yieldType, TsType returnType, bool isAsync = false)
     {
+        var generatorName = isAsync ? "AsyncGenerator" : "Generator";
         if (_libraries is not null &&
-            _libraries.TryGetType("Generator", out var generatorType) &&
+            _libraries.TryGetType(generatorName, out var generatorType) &&
             generatorType is InterfaceSymbol generatorInterface)
         {
             return generatorInterface.Instantiate([yieldType, returnType, PrimitiveType.Unknown]);
         }
 
-        return new ObjectType($"Generator<{yieldType.DisplayName}, {returnType.DisplayName}, unknown>");
+        return new ObjectType($"{generatorName}<{yieldType.DisplayName}, {returnType.DisplayName}, unknown>");
     }
 
     private static bool TryFormatGeneratorIntersectionTarget(

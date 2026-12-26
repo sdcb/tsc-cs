@@ -20,6 +20,30 @@ public sealed class AmbientGrammarResidualRegressionTests
         Assert.Equal((2, 12, 1243), (diagnostic.Line, diagnostic.Column, diagnostic.Code));
     }
 
+    [Fact]
+    public void AmbientAsyncGeneratorReportsModifierAndGeneratorWithoutPromiseReturnError()
+    {
+        var diagnostics = TestCompiler.CompileDiagnosticsWithPositions("""
+            declare async function* g(): AsyncIterable<number>;
+            """,
+            target: "esnext",
+            strict: true);
+
+        Assert.Equal(
+            [(1, 9, 1040), (1, 23, 1221)],
+            diagnostics.Select(static diagnostic => (diagnostic.Line, diagnostic.Column, diagnostic.Code)));
+    }
+
+    [Fact]
+    public void AsyncGeneratorReturningAsyncIterableIsAccepted()
+    {
+        Assert.Empty(TestCompiler.CompileDiagnostics("""
+            class C { async *m(): AsyncIterable<number> { yield 1; } }
+            """,
+            target: "esnext",
+            strict: true));
+    }
+
     private const string AmbientInitializer = "Initializers are not allowed in ambient contexts.";
     private const string AmbientImplementation = "An implementation cannot be declared in ambient contexts.";
     private const string AmbientStatement = "Statements are not allowed in ambient contexts.";

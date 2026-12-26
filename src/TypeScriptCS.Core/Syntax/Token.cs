@@ -11,11 +11,13 @@ public readonly record struct Token(SyntaxKind Kind, int FullStart, int Start, i
         int end,
         bool precedingLineBreak,
         bool containsInvalidEscape,
-        bool unterminated)
+        bool unterminated,
+        bool containsEscape = false)
         : this(kind, fullStart, start, end, precedingLineBreak)
     {
         ContainsInvalidEscape = containsInvalidEscape;
         Unterminated = unterminated;
+        ContainsEscape = containsEscape;
     }
 
     public TextSpan Span => new(Start, Math.Max(0, End - Start));
@@ -23,6 +25,8 @@ public readonly record struct Token(SyntaxKind Kind, int FullStart, int Start, i
     public bool IsMissing => Start == End;
 
     internal bool ContainsInvalidEscape { get; init; }
+
+    internal bool ContainsEscape { get; init; }
 
     internal bool Unterminated { get; init; }
 }

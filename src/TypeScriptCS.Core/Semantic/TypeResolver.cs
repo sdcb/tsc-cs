@@ -6272,10 +6272,10 @@ public sealed class TypeResolver
         }
         else if (declaration.IsGenerator && declaration.ReturnType is null)
         {
-            returnType = _libraries is not null && _libraries.TryGetType("Generator", out var generatorType) &&
-                generatorType is InterfaceSymbol generatorInterface
-                    ? generatorInterface.Instantiate([PrimitiveType.Any, returnType, PrimitiveType.Unknown])
-                    : new ObjectType($"Generator<any, {returnType.DisplayName}, unknown>");
+            returnType = WrapGeneratorTypeForInference(
+                PrimitiveType.Any,
+                returnType,
+                isAsync: (declaration.Modifiers & SyntaxModifiers.Async) != 0);
         }
 
         return new FunctionType(
@@ -8344,10 +8344,7 @@ public sealed class TypeResolver
         }
         else if (isGenerator && returnTypeSyntax is null)
         {
-            returnType = _libraries is not null && _libraries.TryGetType("Generator", out var generatorType) &&
-                generatorType is InterfaceSymbol generatorInterface
-                    ? generatorInterface.Instantiate([PrimitiveType.Any, returnType, PrimitiveType.Unknown])
-                    : new ObjectType($"Generator<any, {returnType.DisplayName}, unknown>");
+            returnType = WrapGeneratorTypeForInference(PrimitiveType.Any, returnType, isAsync);
         }
 
         return new FunctionType(
@@ -10063,6 +10060,16 @@ public sealed class TypeResolver
         promiseType is InterfaceSymbol promiseInterface
             ? promiseInterface.Instantiate([returnType])
             : new ObjectType($"Promise<{returnType.DisplayName}>");
+
+    private TsType WrapGeneratorTypeForInference(TsType yieldType, TsType returnType, bool isAsync)
+    {
+        var generatorName = isAsync ? "AsyncGenerator" : "Generator";
+        return _libraries is not null &&
+            _libraries.TryGetType(generatorName, out var generatorType) &&
+            generatorType is InterfaceSymbol generatorInterface
+                ? generatorInterface.Instantiate([yieldType, returnType, PrimitiveType.Unknown])
+                : new ObjectType($"{generatorName}<{yieldType.DisplayName}, {returnType.DisplayName}, unknown>");
+    }
 
     private bool TryApplySimpleNullishGuardAssignment(
         IfStatementSyntax ifStatement,

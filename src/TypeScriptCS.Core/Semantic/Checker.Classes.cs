@@ -9049,7 +9049,8 @@ public sealed partial class Checker
         TextSpan declarationSpan,
         TypeSyntax? returnType,
         IReadOnlyDictionary<string, TsType> environment,
-        bool reportModifierError = true)
+        bool reportModifierError = true,
+        bool isGenerator = false)
     {
         if ((modifiers & SyntaxModifiers.Async) == 0)
         {
@@ -9064,7 +9065,7 @@ public sealed partial class Checker
                 DiagnosticMessages.Format(1040, "async"));
         }
 
-        if (returnType is null)
+        if (returnType is null || isGenerator)
         {
             return;
         }
@@ -9519,7 +9520,8 @@ public sealed partial class Checker
                 functionEnvironment,
                 reportModifierError:
                     (declaration.Modifiers & (SyntaxModifiers.Declare | SyntaxModifiers.Async)) !=
-                    (SyntaxModifiers.Declare | SyntaxModifiers.Async));
+                    (SyntaxModifiers.Declare | SyntaxModifiers.Async),
+                isGenerator: declaration.IsGenerator);
             if (declaration.Body is not null)
             {
                 Report(declaration.Body.Span, 1183, DiagnosticMessages.Format(1183));
@@ -10081,7 +10083,8 @@ public sealed partial class Checker
                         methodDeclaration.Modifiers,
                         methodDeclaration.Span,
                         methodDeclaration.ReturnType,
-                        methodEnvironment);
+                        methodEnvironment,
+                        isGenerator: methodDeclaration.IsGenerator);
                     if (methodDeclaration.Body is not null)
                     {
                         Report(methodDeclaration.Body.Span, 1183, DiagnosticMessages.Format(1183));

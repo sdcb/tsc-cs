@@ -8280,6 +8280,11 @@ public sealed class Parser
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void NextToken()
     {
+        if (_current.Kind.IsKeyword() && _current.ContainsEscape)
+        {
+            _diagnostics.ReportError(_source, _current.Span, 1260, DiagnosticMessages.Format(1260));
+        }
+
         if (_hasBufferedNext)
         {
             _hasBufferedNext = false;

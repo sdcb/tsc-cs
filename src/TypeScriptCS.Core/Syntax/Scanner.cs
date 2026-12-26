@@ -146,6 +146,7 @@ public sealed class Scanner
     private Action<int, TextSpan, string>? _reportError;
     private int _position;
     private bool _tokenContainsInvalidEscape;
+    private bool _tokenContainsEscape;
     private bool _tokenUnterminated;
     private List<CommentDirective>? _commentDirectives;
     private HashSet<int>? _commentDirectiveStarts;
@@ -232,6 +233,7 @@ public sealed class Scanner
 
         var start = _position;
         _tokenContainsInvalidEscape = false;
+        _tokenContainsEscape = false;
         _tokenUnterminated = false;
         var kind = ScanToken();
 
@@ -242,7 +244,8 @@ public sealed class Scanner
             _position,
             precedingLineBreak,
             _tokenContainsInvalidEscape,
-            _tokenUnterminated);
+            _tokenUnterminated,
+            _tokenContainsEscape);
     }
 
     public void ResetTo(int start)
@@ -1068,6 +1071,13 @@ public sealed class Scanner
         var length = _position - start;
         if (hasEscape)
         {
+            var escapedKeyword = DecodeEscapedKeywordKind(start, length);
+            if (escapedKeyword != SyntaxKind.Identifier)
+            {
+                _tokenContainsEscape = true;
+                return escapedKeyword;
+            }
+
             return SyntaxKind.Identifier;
         }
 
@@ -1102,6 +1112,38 @@ public sealed class Scanner
         }
 
         return SyntaxKind.Identifier;
+    }
+
+    private SyntaxKind DecodeEscapedKeywordKind(int start, int length)
+    {
+        var builder = new System.Text.StringBuilder(length);
+        var end = start + length;
+        var position = start;
+        while (position < end)
+        {
+            if (_bytes[position] == (byte)'\\' &&
+                TryReadUnicodeEscapeAt(position, out var rune, out var escapedLength))
+            {
+                if (rune.Value >= 0x80)
+                {
+                    return SyntaxKind.Identifier;
+                }
+
+                builder.Append((char)rune.Value);
+                position += escapedLength;
+                continue;
+            }
+
+            if (_bytes[position] >= 0x80)
+            {
+                return SyntaxKind.Identifier;
+            }
+
+            builder.Append((char)_bytes[position]);
+            position++;
+        }
+
+        return SyntaxFacts.GetKeywordKind(builder.ToString());
     }
 
     private bool ScanIdentifierCharacters()
