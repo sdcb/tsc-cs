@@ -55,4 +55,29 @@ public sealed class ClassExpressionStaticThisRegressionTests
             """));
         Assert.Equal(2322, diagnostic.Code);
     }
+
+    [Fact]
+    public void ClassExpressionStaticGettersExposeInferredReturnTypes()
+    {
+        Assert.Empty(TestCompiler.CompileDiagnostics("""
+            const C = class {
+              static other = 1;
+              static get value() { return this.other; }
+              static set value(v: number) { this.other = v; }
+            };
+            const direct: number = C.value;
+            """));
+
+        var diagnostic = Assert.Single(TestCompiler.CompileDiagnostics("""
+            const C = class { static get s() { return "x"; } };
+            const s: number = C.s;
+            """));
+        Assert.Equal(2322, diagnostic.Code);
+
+        var readonlyDiagnostic = Assert.Single(TestCompiler.CompileDiagnostics("""
+            const C = class { static get s() { return "x"; } };
+            C.s = "y";
+            """));
+        Assert.Equal(2540, readonlyDiagnostic.Code);
+    }
 }

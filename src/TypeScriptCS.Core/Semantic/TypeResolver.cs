@@ -7974,11 +7974,15 @@ public sealed class TypeResolver
                         Declaration: method));
                     break;
                 case GetAccessorDeclarationSyntax getter
-                    when (getter.Modifiers & SyntaxModifiers.Static) != 0 &&
-                         getter.ReturnType is { } getterType:
+                    when (getter.Modifiers & SyntaxModifiers.Static) != 0:
+                    var getterType = getter.ReturnType is not null
+                        ? ResolveType(getter.ReturnType, environment)
+                        : getter.Body is not null
+                            ? InferGetterReturnType(getter, environment, properties, [])
+                            : PrimitiveType.Any;
                     SetClassExpressionStaticProperty(properties, new TsProperty(
                         ResolvePropertyName(getter.Name),
-                        ResolveType(getterType, environment),
+                        getterType,
                         false,
                         true,
                         NameSpan: getter.Name.Span,
