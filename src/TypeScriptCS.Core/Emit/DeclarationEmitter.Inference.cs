@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text.Json;
 using TypeScriptCS.Diagnostics;
 using TypeScriptCS.Project;
+using TypeScriptCS.Semantic;
 using TypeScriptCS.StringUtil;
 using TypeScriptCS.Syntax;
 
@@ -24,7 +25,7 @@ public sealed partial class DeclarationEmitter
     private HashSet<(SourceFileSyntax File, string Name)> _convertingTypeQueries =>
         _convertingTypeQueriesStorage ??= [];
 
-    private readonly record struct MappedKeyName(string Name, bool IsUniqueSymbol = false);
+    private readonly record struct MappedKeyName(string Name, bool IsUniqueSymbol = false, bool IsNumeric = false);
 
     private sealed class InferenceScope
     {
@@ -108,48 +109,58 @@ public sealed partial class DeclarationEmitter
         return new KeywordDeclaredType("any");
     }
 
-    private DeclaredType ConvertExternalDeclarationType(TypeSyntax syntax, SourceFileSyntax owner)
+    private DeclaredType ConvertExternalDeclarationType(
+        TypeSyntax syntax,
+        SourceFileSyntax owner,
+        IReadOnlyDictionary<string, DeclaredType>? substitutions = null)
     {
+        if (substitutions is not null &&
+            syntax is TypeReferenceSyntax { TypeArguments.Count: 0, TypeName: IdentifierNameSyntax mappedIdentifier } &&
+            substitutions.TryGetValue(mappedIdentifier.Value, out var substitution))
+        {
+            return substitution;
+        }
+
         switch (syntax)
         {
             case ParenthesizedTypeSyntax parenthesized:
-                return ConvertExternalDeclarationType(parenthesized.Type, owner);
+                return ConvertExternalDeclarationType(parenthesized.Type, owner, substitutions);
             case TypeReferenceSyntax reference:
                 return ConvertExternalTypeReference(reference, owner);
             case FunctionTypeSyntax function:
                 var convertedParameterTypes = function.Parameters
-                    .Select(static parameter => parameter.Type is null
+                    .Select(parameter => parameter.Type is null
                         ? null
                         : parameter.Type)
-                    .Select(type => type is null ? null : (DeclaredType?)ConvertExternalDeclarationType(type, owner))
+                    .Select(type => type is null ? null : (DeclaredType?)ConvertExternalDeclarationType(type, owner, substitutions))
                     .ToArray();
                 return new FunctionDeclaredType(
                     function.TypeParameters,
                     function.Parameters,
                     function.ReturnType is null
                         ? new KeywordDeclaredType("void")
-                        : ConvertExternalDeclarationType(function.ReturnType, owner),
+                        : ConvertExternalDeclarationType(function.ReturnType, owner, substitutions),
                     function.IsConstructor,
                     function.IsAbstract,
                     convertedParameterTypes);
             case ArrayTypeSyntax array:
                 return new ArrayDeclaredType(
-                    ConvertExternalDeclarationType(array.ElementType, owner),
+                    ConvertExternalDeclarationType(array.ElementType, owner, substitutions),
                     array.IsReadonly);
             case TupleTypeSyntax tuple:
                 return new TupleDeclaredType(tuple.Elements
-                    .Select(element => ConvertExternalDeclarationType(element, owner))
+                    .Select(element => ConvertExternalDeclarationType(element, owner, substitutions))
                     .ToArray());
             case UnionTypeSyntax union:
                 return new UnionDeclaredType(union.Types
-                    .Select(type => ConvertExternalDeclarationType(type, owner))
+                    .Select(type => ConvertExternalDeclarationType(type, owner, substitutions))
                     .ToArray());
             case IntersectionTypeSyntax intersection:
                 return new IntersectionDeclaredType(intersection.Types
-                    .Select(type => ConvertExternalDeclarationType(type, owner))
+                    .Select(type => ConvertExternalDeclarationType(type, owner, substitutions))
                     .ToArray());
             case ObjectTypeSyntax objectType:
-                return ConvertExternalObjectType(objectType, owner);
+                return ConvertExternalObjectType(objectType, owner, substitutions);
             case MappedTypeSyntax mapped:
                 return ConvertExternalMappedType(mapped, owner);
             case TypeQuerySyntax query:
@@ -160,7 +171,7 @@ public sealed partial class DeclarationEmitter
                     Type: ArrayTypeSyntax readonlyArray,
                 }:
                 return new ArrayDeclaredType(
-                    ConvertExternalDeclarationType(readonlyArray.ElementType, owner),
+                    ConvertExternalDeclarationType(readonlyArray.ElementType, owner, substitutions),
                     IsReadonly: true);
             default:
                 return CreateExternalSyntaxDeclaredType(syntax, owner);
@@ -285,12 +296,16 @@ public sealed partial class DeclarationEmitter
         }
     }
 
-    private DeclaredType ConvertExternalObjectType(ObjectTypeSyntax objectType, SourceFileSyntax owner)
-        => ConvertObjectMembersToDeclaredType(objectType.Members, owner);
+    private DeclaredType ConvertExternalObjectType(
+        ObjectTypeSyntax objectType,
+        SourceFileSyntax owner,
+        IReadOnlyDictionary<string, DeclaredType>? substitutions = null) =>
+        ConvertObjectMembersToDeclaredType(objectType.Members, owner, substitutions);
 
     private DeclaredType ConvertObjectMembersToDeclaredType(
         IReadOnlyList<TypeElementSyntax> members,
-        SourceFileSyntax owner)
+        SourceFileSyntax owner,
+        IReadOnlyDictionary<string, DeclaredType>? substitutions = null)
     {
         var properties = new List<DeclaredProperty>();
         var mapNameNode = _sourceFile is not null && IsSameSourceFile(owner, _sourceFile);
@@ -304,7 +319,7 @@ public sealed partial class DeclarationEmitter
             var name = GetPropertyNameText(property.Name);
 
             var propertyType = property.Type is not null
-                ? ConvertExternalDeclarationType(property.Type, owner)
+                ? ConvertExternalDeclarationType(property.Type, owner, substitutions)
                 : new KeywordDeclaredType("any");
             // Property annotations are reused by declaration emit rather than expanded. Preserve
             // annotations whose display form changed with unique-symbol mapped-type expansion.
@@ -343,31 +358,116 @@ public sealed partial class DeclarationEmitter
             return new SyntaxDeclaredType(mapped, MapSource: false);
         }
 
-        var valueType = mapped.Type is not null
-            ? ConvertExternalDeclarationType(mapped.Type, owner)
-            : new KeywordDeclaredType("any");
-        var optional = mapped.QuestionToken is not null;
-        if (optional && valueType is not KeywordDeclaredType { Keyword: "undefined" })
-        {
-            valueType = new UnionDeclaredType([valueType, new KeywordDeclaredType("undefined")]);
-        }
+        keys = keys
+            .OrderBy(static key => key.Name, StringComparer.Ordinal)
+            .ToArray();
 
+        var optional = mapped.QuestionToken is not null &&
+                       mapped.QuestionModifierToken != SyntaxKind.MinusToken;
+        var isReadonly = mapped.ReadonlyModifierToken is SyntaxKind.ReadonlyKeyword or SyntaxKind.PlusToken;
         var properties = new List<DeclaredProperty>(keys.Count);
         foreach (var key in keys)
         {
+            var valueType = mapped.Type is not null
+                ? ConvertExternalMappedValueType(mapped.Type, owner, mapped.TypeParameterName.Value, key)
+                : new KeywordDeclaredType("any");
+            if (optional && !ContainsUndefinedOrVoid(valueType))
+            {
+                valueType = new UnionDeclaredType([valueType, new KeywordDeclaredType("undefined")]);
+            }
+
             var formattedKey = "[" + key.Name + "]";
             var name = key.IsUniqueSymbol
                 ? formattedKey
-                : IsSimpleDeclaredPropertyName(key.Name) ? key.Name : JsStringCodec.Quote(key.Name);
+                : FormatMappedKeyPropertyName(key);
             properties.Add(new DeclaredProperty(
                 name,
                 optional,
                 valueType,
-                NonSerializablePropertyName: key.IsUniqueSymbol ? formattedKey : null));
+                NonSerializablePropertyName: key.IsUniqueSymbol ? formattedKey : null,
+                IsReadonly: isReadonly));
         }
 
         return new ObjectDeclaredType(properties);
     }
+
+    private DeclaredType ConvertExternalMappedValueType(
+        TypeSyntax syntax,
+        SourceFileSyntax owner,
+        string parameterName,
+        MappedKeyName key)
+    {
+        while (syntax is ParenthesizedTypeSyntax parenthesized)
+        {
+            syntax = parenthesized.Type;
+        }
+
+        var keyLiteral = CreateMappedKeyLiteralType(key);
+        if (syntax is TypeReferenceSyntax
+            {
+                TypeArguments.Count: 0,
+                TypeName: IdentifierNameSyntax identifier,
+            } &&
+            identifier.Value == parameterName)
+        {
+            return keyLiteral;
+        }
+
+        if (syntax is IndexedAccessTypeSyntax indexed &&
+            indexed.IndexType is TypeReferenceSyntax
+            {
+                TypeArguments.Count: 0,
+                TypeName: IdentifierNameSyntax indexIdentifier,
+            } &&
+            indexIdentifier.Value == parameterName)
+        {
+            var objectType = ConvertExternalDeclarationType(indexed.ObjectType, owner);
+            if (objectType is ObjectDeclaredType objectDeclared)
+            {
+                var propertyName = FormatMappedKeyPropertyName(key);
+                var property = objectDeclared.Properties.FirstOrDefault(candidate =>
+                    candidate.Name == propertyName ||
+                    candidate.Name == key.Name ||
+                    candidate.Name == JsStringCodec.Quote(key.Name));
+                if (property is not null)
+                {
+                    return property.Type;
+                }
+            }
+        }
+
+        var substitutions = new Dictionary<string, DeclaredType>(StringComparer.Ordinal)
+        {
+            [parameterName] = keyLiteral,
+        };
+        return ConvertExternalDeclarationType(syntax, owner, substitutions);
+    }
+
+    private static DeclaredType CreateMappedKeyLiteralType(MappedKeyName key) =>
+        key.IsUniqueSymbol
+            ? new KeywordDeclaredType("symbol")
+            : new LiteralDeclaredType(key.IsNumeric ? key.Name : JsStringCodec.Quote(key.Name));
+
+    private static string FormatMappedKeyPropertyName(MappedKeyName key) =>
+        key.IsUniqueSymbol
+            ? "[" + key.Name + "]"
+            : key.IsNumeric
+                ? key.Name
+                : IsSimpleDeclaredPropertyName(key.Name) ? key.Name : JsStringCodec.Quote(key.Name);
+
+    private static bool ContainsUndefinedOrVoid(DeclaredType type) => type switch
+    {
+        KeywordDeclaredType { Keyword: "undefined" or "void" } => true,
+        SyntaxDeclaredType
+        {
+            Syntax: KeywordTypeSyntax
+            {
+                Keyword: SyntaxKind.UndefinedKeyword or SyntaxKind.VoidKeyword,
+            },
+        } => true,
+        UnionDeclaredType union => union.Types.Any(ContainsUndefinedOrVoid),
+        _ => false,
+    };
 
     private IReadOnlyList<MappedKeyName> ExpandMappedKeyNames(DeclaredType type, int depth)
     {
@@ -399,9 +499,18 @@ public sealed partial class DeclarationEmitter
             case SyntaxDeclaredType { Syntax: ParenthesizedTypeSyntax parenthesized }:
                 return ExpandMappedKeyNames(new SyntaxDeclaredType(parenthesized.Type, MapSource: false), depth + 1);
             case SyntaxDeclaredType { Syntax: LiteralTypeSyntax literal }:
-                return [new MappedKeyName(literal.Literal is LiteralExpressionSyntax expression
-                    ? expression.CookedValue
-                    : literal.Literal.Text)];
+                if (literal.Literal is LiteralExpressionSyntax expression)
+                {
+                    return expression.Kind == SyntaxKind.NumericLiteralExpression
+                        ? [new MappedKeyName(
+                            TemplateLiteralFormatting.FormatNumberLiteral(expression.Text),
+                            IsNumeric: true)]
+                        : [new MappedKeyName(expression.CookedValue)];
+                }
+
+                return [new MappedKeyName(
+                    literal.Literal.Text,
+                    IsNumeric: literal.Literal.Kind == SyntaxKind.NumericLiteral)];
             default:
                 return [];
         }

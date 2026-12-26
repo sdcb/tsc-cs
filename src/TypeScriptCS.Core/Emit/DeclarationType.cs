@@ -29,6 +29,8 @@ internal sealed record UniqueSymbolDeclaredType(
 
 internal sealed record KeywordDeclaredType(string Keyword) : DeclaredType;
 
+internal sealed record LiteralDeclaredType(string Text) : DeclaredType;
+
 internal sealed record ArrayDeclaredType(DeclaredType ElementType, bool IsReadonly = false) : DeclaredType;
 
 internal sealed record TupleDeclaredType(
@@ -311,6 +313,9 @@ internal sealed class DeclaredTypePrinter(
                 break;
             case KeywordDeclaredType keyword:
                 writer.Write(keyword.Keyword);
+                break;
+            case LiteralDeclaredType literal:
+                writer.Write(literal.Text);
                 break;
             case ArrayDeclaredType array:
                 if (array.IsReadonly)
