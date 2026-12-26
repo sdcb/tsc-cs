@@ -309,8 +309,8 @@ confirmed 9/9 by Arendt (27 fixtures / 54 serial calls, 0 overlap/timeout/hash d
 MID-1346-01); Mencius (`Checker.Helpers.cs`, 7 candidates) was independently confirmed 7/7 by
 Halley (54 fixtures / 60 inputs / 218 calls, 0 overlap/timeout/hash drift; 4 High, 3 Medium).
 
-Dalton completed full `DeferredTypes.cs` (1–4024) and `TypeMapper.cs` (1–770) audit with 5 High candidates pending Pasteur; Bohr completed `Checker.Flow.cs:1–5000` with 8 candidates (4 High/4 Medium) pending Peirce and left `5001–10056` unfinished; Beauvoir completed full `ModuleBinder.StrictMode.cs` / `Diagnostics.cs` with 6 candidates (4 Medium/2 Low) pending Huygens; Kirk localized AUD-0138 residuals with no new owner. Pasteur confirmed DTM-1346-01..04 High and rejected DTM-1346-05 as BTW3-04 duplicate. Ledger at this checkpoint: **146 entries** — 2 `confirmed-blocker`, 71
-`confirmed-should-fix`, 39 `pending-independent-verification`, 32 `rejected-resolved`, 1
+Dalton completed full `DeferredTypes.cs` (1–4024) and `TypeMapper.cs` (1–770) audit with 5 High candidates pending Pasteur; Bohr completed `Checker.Flow.cs:1–5000` with 8 candidates (4 High/4 Medium) pending Peirce and left `5001–10056` unfinished; Beauvoir completed full `ModuleBinder.StrictMode.cs` / `Diagnostics.cs` with 6 candidates (4 Medium/2 Low) confirmed 6/6 by Huygens; Kirk localized AUD-0138 residuals with no new owner. Pasteur confirmed DTM-1346-01..04 High and rejected DTM-1346-05 as BTW3-04 duplicate. Huygens confirmed MBSD-1346-01..06 6/6, Peirce confirmed Flow AFH-1346-01..07 (AFH-04 High, AFH-03 Medium) while merging AFH-1346-08 to H06 duplicate, and Carver added UPM-1346-01 pending Nietzsche. Ledger at this checkpoint: **147 entries** — 2 `confirmed-blocker`, 84
+`confirmed-should-fix`, 26 `pending-independent-verification`, 33 `rejected-resolved`, 1
 `active`, 1 `accepted-gap`. Coverage remains partial; open correctness residuals plus the
 declarations/huge-file performance gap keep **0.4.0 held** with no release, tag, version,
 frozen-input, workflow or public-release-asset change.
