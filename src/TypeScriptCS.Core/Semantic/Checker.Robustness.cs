@@ -583,8 +583,19 @@ public sealed partial class Checker
         }
 
         var reportStrictModeReserved = list.DeclarationKind is SyntaxKind.LetKeyword or SyntaxKind.ConstKeyword;
+        var isUsing = list.DeclarationKind == SyntaxKind.UsingKeyword;
+        var usingDeclarationName = list.IsAwaitUsing ? "await using" : "using";
         foreach (var declaration in list.Declarations)
         {
+            if (isUsing && declaration.Name is ObjectBindingPatternSyntax or ArrayBindingPatternSyntax)
+            {
+                Report(
+                    declaration.Span,
+                    1492,
+                    DiagnosticMessages.Format(1492, usingDeclarationName));
+                continue;
+            }
+
             ReportRestrictedLexicalBindingName(declaration.Name, reportStrictModeReserved);
         }
     }
