@@ -2461,7 +2461,7 @@ public sealed partial class Compiler
                 ReportWriteError(
                     projectDiagnostics,
                     artifact.Path,
-                    $"mkdir {(directory ?? string.Empty).Replace('\\', '/')}: {exception.Message}");
+                    FormatWriteErrorDetail(artifact.Path, directory, exception, creatingDirectory: true));
                 hadError = true;
                 continue;
             }
@@ -2498,12 +2498,70 @@ public sealed partial class Compiler
                 ReportWriteError(
                     projectDiagnostics,
                     artifact.Path,
-                    $"open {artifact.Path.Replace('\\', '/')}: {exception.Message}");
+                    FormatWriteErrorDetail(artifact.Path, directory, exception, creatingDirectory: false));
                 hadError = true;
             }
         }
 
         return hadError;
+    }
+
+    private static string FormatWriteErrorDetail(
+        string artifactPath,
+        string? directory,
+        Exception exception,
+        bool creatingDirectory)
+    {
+        var displayPath = artifactPath.Replace('\\', '/');
+        if (creatingDirectory)
+        {
+            var displayDirectory = (directory ?? string.Empty).Replace('\\', '/');
+            if (!string.IsNullOrEmpty(directory) && File.Exists(directory))
+            {
+                return $"mkdir {displayDirectory}: The system cannot find the path specified.";
+            }
+
+            if (exception is UnauthorizedAccessException)
+            {
+                return $"mkdir {displayDirectory}: Access is denied.";
+            }
+
+            return $"mkdir {displayDirectory}: {exception.Message}";
+        }
+
+        if (Directory.Exists(artifactPath))
+        {
+            return $"open {displayPath}: is a directory";
+        }
+
+        if (exception is UnauthorizedAccessException)
+        {
+            return $"open {displayPath}: Access is denied.";
+        }
+
+        if (File.Exists(artifactPath))
+        {
+            try
+            {
+                if ((File.GetAttributes(artifactPath) & FileAttributes.ReadOnly) != 0)
+                {
+                    return $"open {displayPath}: Access is denied.";
+                }
+            }
+            catch (IOException)
+            {
+            }
+            catch (UnauthorizedAccessException)
+            {
+            }
+        }
+
+        if (exception is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return $"open {displayPath}: The system cannot find the path specified.";
+        }
+
+        return $"open {displayPath}: {exception.Message}";
     }
 
     private static void ReportWriteError(List<Diagnostic> diagnostics, string path, string detail)
