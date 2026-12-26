@@ -556,7 +556,8 @@ public sealed class InterfaceSymbol : TypeSymbol
     internal static ResolvedObjectMembers MergeObjectMembers(
         ResolvedObjectMembers primary,
         ResolvedObjectMembers additional,
-        bool preferLibraryTypes)
+        bool preferLibraryTypes,
+        bool preferIncomingInherited = false)
     {
         var properties = new List<TsProperty>(primary.Properties);
         HashSet<string>? ownPropertyNames = null;
@@ -600,6 +601,15 @@ public sealed class InterfaceSymbol : TypeSymbol
                 // Provenance: pinned typescript-go internal/checker/checker.go
                 // addInheritedMembers only imports a base member when the merged declared
                 // member table has no entry for that name, regardless of declaration order.
+                continue;
+            }
+
+            if (preferIncomingInherited && !existingIsOwn && !incomingIsOwn)
+            {
+                // A merged class+interface symbol resolves the class base types before the
+                // interface base types, so a class-inherited property wins over an inherited
+                // interface property even when the interface declaration appears first.
+                properties[existingIndex] = property;
                 continue;
             }
 
@@ -1146,7 +1156,7 @@ public sealed class ClassSymbol : TypeSymbol
 {
     private readonly TypeResolver _resolver;
     private readonly ClassDeclarationSyntax _declaration;
-    private List<(InterfaceDeclarationSyntax Declaration, TypeResolver Resolver)>? _mergedInterfaces;
+    private List<(InterfaceDeclarationSyntax Declaration, TypeResolver Resolver, bool PrecedesClass)>? _mergedInterfaces;
     private Dictionary<string, ObjectType>? _instances;
     private ObjectType? _type;
 
@@ -1162,12 +1172,41 @@ public sealed class ClassSymbol : TypeSymbol
     internal TypeResolver Resolver => _resolver;
 
     internal IEnumerable<InterfaceDeclarationSyntax> MergedInterfaceDeclarations =>
-        _mergedInterfaces is null ? [] : _mergedInterfaces.Select(static merged => merged.Declaration);
+        _mergedInterfaces is null
+            ? []
+            : _mergedInterfaces.Select(static merged => merged.Declaration);
 
-    internal IReadOnlyList<(InterfaceDeclarationSyntax Declaration, TypeResolver Resolver)> MergedInterfaces =>
-        _mergedInterfaces ?? [];
+    internal IEnumerable<(InterfaceDeclarationSyntax Declaration, TypeResolver Resolver)> MergedInterfaces
+    {
+        get
+        {
+            if (_mergedInterfaces is null)
+            {
+                yield break;
+            }
 
-    internal void AddMergedInterface(InterfaceDeclarationSyntax declaration, TypeResolver resolver)
+            foreach (var merged in _mergedInterfaces)
+            {
+                yield return (merged.Declaration, merged.Resolver);
+            }
+        }
+    }
+
+    internal IEnumerable<(InterfaceDeclarationSyntax Declaration, TypeResolver Resolver)> MergedInterfacesBeforeClass =>
+        _mergedInterfaces is null
+            ? []
+            : _mergedInterfaces
+                .Where(static merged => merged.PrecedesClass)
+                .Select(static merged => (merged.Declaration, merged.Resolver));
+
+    internal IEnumerable<(InterfaceDeclarationSyntax Declaration, TypeResolver Resolver)> MergedInterfacesAfterClass =>
+        _mergedInterfaces is null
+            ? []
+            : _mergedInterfaces
+                .Where(static merged => !merged.PrecedesClass)
+                .Select(static merged => (merged.Declaration, merged.Resolver));
+
+    internal void AddMergedInterface(InterfaceDeclarationSyntax declaration, TypeResolver resolver, bool precedesClass = false)
     {
         if (_mergedInterfaces is not null)
         {
@@ -1180,7 +1219,7 @@ public sealed class ClassSymbol : TypeSymbol
             }
         }
 
-        (_mergedInterfaces ??= []).Add((declaration, resolver));
+        (_mergedInterfaces ??= []).Add((declaration, resolver, precedesClass));
         _type = null;
         _instances?.Clear();
     }
@@ -1248,8 +1287,46 @@ public sealed class ClassSymbol : TypeSymbol
 
             if (_mergedInterfaces is not null)
             {
-                foreach (var merged in _mergedInterfaces)
+                ResolvedObjectMembers? precedingMembers = null;
+                for (var i = 0; i < _mergedInterfaces.Count; i++)
                 {
+                    var merged = _mergedInterfaces[i];
+                    if (!merged.PrecedesClass)
+                    {
+                        continue;
+                    }
+
+                    var additional = merged.Resolver.ResolveInterfaceMembers(merged.Declaration, environment);
+                    if (additional.IsProvisional)
+                    {
+                        return additional;
+                    }
+
+                    precedingMembers = precedingMembers is null
+                        ? additional
+                        : InterfaceSymbol.MergeObjectMembers(precedingMembers, additional, merged.Resolver.PreferLibraryTypes);
+                }
+
+                if (precedingMembers is not null)
+                {
+                    // A class and its merged interfaces form one declared-member table. Merge
+                    // those interfaces first when they precede the class so conflicting own
+                    // properties keep the first declaration's type.
+                    members = InterfaceSymbol.MergeObjectMembers(
+                        precedingMembers,
+                        members,
+                        _resolver.PreferLibraryTypes,
+                        preferIncomingInherited: true);
+                }
+
+                for (var i = 0; i < _mergedInterfaces.Count; i++)
+                {
+                    var merged = _mergedInterfaces[i];
+                    if (merged.PrecedesClass)
+                    {
+                        continue;
+                    }
+
                     var additional = merged.Resolver.ResolveInterfaceMembers(merged.Declaration, environment);
                     if (additional.IsProvisional)
                     {

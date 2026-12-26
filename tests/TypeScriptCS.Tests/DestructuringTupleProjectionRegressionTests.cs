@@ -287,4 +287,115 @@ public sealed class DestructuringTupleProjectionRegressionTests
             void [declared, ok];
             """));
     }
+
+    [Fact]
+    public void ConstrainedGenericTupleRestAssignmentUsesIteratedArray()
+    {
+        var fixedDiagnostics = TestCompiler.CompileDiagnosticsWithPositions("""
+            function fixed<T extends readonly [string, number]>(src: T) {
+              let pair: [string, number];
+              [...pair] = src;
+              void pair;
+            }
+            void fixed;
+            """);
+        Assert.Equal(
+            [
+                (3, 7, 2322, "Type '(string | number)[]' is not assignable to type '[string, number]'.\n  Target requires 2 element(s) but source may have fewer."),
+            ],
+            fixedDiagnostics);
+
+        var middleDiagnostics = TestCompiler.CompileDiagnosticsWithPositions("""
+            function middle<T extends [number, ...string[], boolean]>(src: T) {
+              let rest: [...string[], boolean];
+              [, ...rest] = src;
+              void rest;
+            }
+            void middle;
+            """);
+        Assert.Equal(
+            [
+                (3, 9, 2322, "Type '(string | number | boolean)[]' is not assignable to type '[...string[], boolean]'.\n  Source provides no match for required element at position 1 in target."),
+            ],
+            middleDiagnostics);
+
+        Assert.Empty(TestCompiler.CompileDiagnosticsWithPositions("""
+            declare const fixed: [string, number];
+            let fixedRest: [number];
+            [, ...fixedRest] = fixed;
+            declare const named: [first: string, second: number];
+            let namedRest: [number];
+            [, ...namedRest] = named;
+            declare const union: [number, string] | [number, boolean];
+            let unionRest: [string | boolean];
+            [, ...unionRest] = union;
+            void [fixedRest, namedRest, unionRest];
+            """));
+    }
+
+    [Fact]
+    public void TupleObjectIntersectionProjectsFixedPrefixAcrossBindingPaths()
+    {
+        Assert.Empty(TestCompiler.CompileDiagnosticsWithPositions("""
+            declare const src: [string, number] & { readonly tag: "x" };
+            let a: string;
+            let b: number;
+            let c: string | number;
+            [a, b, c] = src;
+            const [d, e, f] = src;
+            const dCheck: string = d;
+            const eCheck: number = e;
+            function g([p, q, r]: [string, number] & { readonly tag: "x" }) {
+              const pCheck: string = p;
+              const qCheck: number = q;
+              void [p, q, r, pCheck, qCheck];
+            }
+            declare const frozen: readonly [string, number] & { tag: 1 };
+            let x: string;
+            let y: number;
+            let z: string | number;
+            [x, y, z] = frozen;
+            declare const branch: ([string, number] | [string, boolean]) & { readonly tag: "x" };
+            let u: string;
+            let v: number | boolean;
+            let w: string | number | boolean;
+            [u, v, w] = branch;
+            void [a, b, c, d, e, f, dCheck, eCheck, g, x, y, z, u, v, w];
+            """));
+    }
+
+    [Fact]
+    public void TupleObjectIntersectionFallsBackToIteratedElementPastFixedPrefix()
+    {
+        var diagnostic = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions("""
+            declare const src: [string, number] & { readonly tag: "x" };
+            let a: string;
+            let b: number;
+            let c: string | number;
+            [a, b, c] = src;
+            void [a, b, c];
+            """, noUncheckedIndexedAccess: true));
+        Assert.Equal((5, 8, 2322), (diagnostic.Line, diagnostic.Column, diagnostic.Code));
+        Assert.Equal(
+            "Type 'string | number | undefined' is not assignable to type 'string | number'.\n  Type 'undefined' is not assignable to type 'string | number'.",
+            diagnostic.Message);
+
+        var restSlice = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions("""
+            declare const src: [string, number] & { readonly tag: "x" };
+            let rest: [number];
+            [...rest] = src;
+            void rest;
+            """));
+        Assert.Equal((3, 5, 2322), (restSlice.Line, restSlice.Column, restSlice.Code));
+        Assert.Equal(
+            "Type '(string | number)[]' is not assignable to type '[number]'.\n  Target requires 1 element(s) but source may have fewer.",
+            restSlice.Message);
+
+        Assert.Empty(TestCompiler.CompileDiagnosticsWithPositions("""
+            declare const src: [string, number] & { readonly tag: "x" };
+            let rest: (string | number)[];
+            [...rest] = src;
+            void rest;
+            """));
+    }
 }

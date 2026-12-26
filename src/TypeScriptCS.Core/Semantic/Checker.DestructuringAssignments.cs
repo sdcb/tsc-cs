@@ -487,7 +487,8 @@ public sealed partial class Checker
                         out var resolvedRestType,
                         out _,
                         out _,
-                        out _)
+                        out _,
+                        requireDirectTupleForRest: true)
                     ? resolvedRestType
                     : PrimitiveType.Any;
                 if (materializedSource.IsAny)
@@ -989,7 +990,8 @@ public sealed partial class Checker
         out TsType elementType,
         out bool tupleOutOfBounds,
         out TupleType? tuple,
-        out UnionType? unionTupleOutOfBounds)
+        out UnionType? unionTupleOutOfBounds,
+        bool requireDirectTupleForRest = false)
     {
         tupleOutOfBounds = false;
         tuple = null;
@@ -1001,7 +1003,12 @@ public sealed partial class Checker
             return true;
         }
 
-        if (source is TypeParameterType { Constraint: not null } parameter)
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // checkArrayLiteralDestructuringElementAssignment gates rest slicing on
+        // everyType(sourceType, isTupleType). A top-level constrained type parameter is
+        // not itself a tuple, even when its constraint is one.
+        var restrictRestToDirectTuples = isRest && requireDirectTupleForRest;
+        if (!restrictRestToDirectTuples && source is TypeParameterType { Constraint: not null } parameter)
         {
             return TryResolveDestructuringElementType(
                 parameter.Constraint,
@@ -1014,7 +1021,12 @@ public sealed partial class Checker
         }
 
         var tupleMembers = new List<TupleType>();
-        if (TryCollectDestructuringTupleMembers(source, tupleMembers))
+        if ((!restrictRestToDirectTuples || IsDestructuringDirectTupleRestSource(source)) &&
+            TryCollectDestructuringTupleMembers(
+                source,
+                tupleMembers,
+                allowIntersection: !isRest,
+                out var tupleRequiresFixedPrefix))
         {
             if (isRest)
             {
@@ -1025,6 +1037,34 @@ public sealed partial class Checker
                 }
 
                 elementType = CombineDestructuringTypes(slices);
+                return true;
+            }
+
+            if (tupleRequiresFixedPrefix)
+            {
+                // Provenance: pinned typescript-go internal/checker/flow.go
+                // getTypeOfDestructuredArrayElement only finds fixed tuple numeric properties
+                // on an intersection; everyType(intersection, isTupleType) is false, so rest
+                // and out-of-range positions fall back to the iterated element type.
+                var fixedParts = new TsType[tupleMembers.Count];
+                for (var i = 0; i < tupleMembers.Count; i++)
+                {
+                    if (index < 0 || index >= GetDestructuringTupleFixedLength(tupleMembers[i]))
+                    {
+                        if (!TryGetDestructuringIteratedElementType(source, out var intersectionIteratedElementType))
+                        {
+                            elementType = PrimitiveType.Any;
+                            return false;
+                        }
+
+                        elementType = AddDestructuringUncheckedUndefined(intersectionIteratedElementType);
+                        return true;
+                    }
+
+                    fixedParts[i] = GetDestructuringTupleElementType(tupleMembers[i], index);
+                }
+
+                elementType = CombineDestructuringTypes(fixedParts);
                 return true;
             }
 
@@ -1191,17 +1231,84 @@ public sealed partial class Checker
         return restIndex >= 0 ? restIndex : tuple.ElementTypes.Count;
     }
 
-    private bool TryCollectDestructuringTupleMembers(TsType rawSource, List<TupleType> tuples)
+    private static bool IsDestructuringDirectTupleRestSource(TsType rawSource)
     {
+        var source = TypeRelations.Materialize(rawSource);
+        return source switch
+        {
+            TupleType => true,
+            UnionType union => union.Types.Count > 0 &&
+                union.Types.All(static member => TypeRelations.Materialize(member) is TupleType),
+            _ => false,
+        };
+    }
+
+    private bool TryCollectDestructuringTupleMembers(
+        TsType rawSource,
+        List<TupleType> tuples,
+        bool allowIntersection,
+        out bool requiresFixedPrefix)
+    {
+        requiresFixedPrefix = false;
         var source = TypeRelations.Materialize(rawSource);
         if (source is TypeParameterType { Constraint: not null } parameter)
         {
-            return TryCollectDestructuringTupleMembers(parameter.Constraint, tuples);
+            return TryCollectDestructuringTupleMembers(
+                parameter.Constraint,
+                tuples,
+                allowIntersection,
+                out requiresFixedPrefix);
         }
 
         if (source is TupleType tuple)
         {
             tuples.Add(tuple);
+            return true;
+        }
+
+        if (allowIntersection && source is IntersectionType intersection)
+        {
+            var tupleBearingGroups = 0;
+            var intersectionMembers = new List<TupleType>();
+            foreach (var intersectionMember in intersection.Types)
+            {
+                var materialized = TypeRelations.Materialize(intersectionMember);
+                if (materialized is not (TupleType or UnionType or TypeParameterType))
+                {
+                    continue;
+                }
+
+                var candidateMembers = new List<TupleType>();
+                if (!TryCollectDestructuringTupleMembers(
+                        intersectionMember,
+                        candidateMembers,
+                        allowIntersection: false,
+                        out _))
+                {
+                    if (materialized is TupleType or UnionType)
+                    {
+                        return false;
+                    }
+
+                    continue;
+                }
+
+                if (candidateMembers.Count == 0)
+                {
+                    continue;
+                }
+
+                tupleBearingGroups++;
+                intersectionMembers.AddRange(candidateMembers);
+            }
+
+            if (tupleBearingGroups != 1 || intersectionMembers.Count == 0)
+            {
+                return false;
+            }
+
+            tuples.AddRange(intersectionMembers);
+            requiresFixedPrefix = true;
             return true;
         }
 
@@ -1211,6 +1318,7 @@ public sealed partial class Checker
         }
 
         var members = new List<TupleType>(union.Types.Count);
+        var anyRequiresFixedPrefix = false;
         foreach (var unionMember in union.Types)
         {
             var member = TypeRelations.Materialize(unionMember);
@@ -1220,13 +1328,20 @@ public sealed partial class Checker
                 continue;
             }
 
-            if (!TryCollectDestructuringTupleMembers(member, members))
+            if (!TryCollectDestructuringTupleMembers(
+                    member,
+                    members,
+                    allowIntersection,
+                    out var memberRequiresFixedPrefix))
             {
                 return false;
             }
+
+            anyRequiresFixedPrefix |= memberRequiresFixedPrefix;
         }
 
         tuples.AddRange(members);
+        requiresFixedPrefix = anyRequiresFixedPrefix;
         return members.Count > 0;
     }
 

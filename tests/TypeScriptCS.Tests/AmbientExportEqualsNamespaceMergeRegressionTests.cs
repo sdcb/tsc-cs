@@ -267,6 +267,248 @@ public sealed class AmbientExportEqualsNamespaceMergeRegressionTests
         Assert.Contains("Type 'string' is not assignable to type 'number'", diagnostic.Message);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void CrossFileClassInterfaceConflictKeepsFirstClassProperty(bool skipLibCheck)
+    {
+        var diagnostics = Compile(
+            [
+                ("a.d.ts", """
+                    declare namespace Ns {
+                      class C { x: number; }
+                    }
+                    """),
+                ("b.d.ts", """
+                    declare namespace Ns {
+                      interface C { x: string; }
+                      function f(c: C): void;
+                    }
+                    declare module "ns" { export = Ns; }
+                    """),
+                ("main.ts", """
+                    import { C, f } from "ns";
+                    const c = new C();
+                    const n: number = c.x;
+                    const s: string = c.x;
+                    f(c);
+                    """),
+            ],
+            skipLibCheck);
+
+        var diagnostic = Assert.Single(diagnostics, static item => item.Code == 2322);
+        Assert.Contains("Type 'number' is not assignable to type 'string'", diagnostic.Message);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void CrossFileClassInterfaceConflictKeepsFirstInterfaceProperty(bool skipLibCheck)
+    {
+        var diagnostics = Compile(
+            [
+                ("a.d.ts", """
+                    declare namespace Ns {
+                      interface C { x: string; }
+                    }
+                    """),
+                ("b.d.ts", """
+                    declare namespace Ns {
+                      class C { x: number; }
+                      function f(c: C): void;
+                    }
+                    declare module "ns" { export = Ns; }
+                    """),
+                ("main.ts", """
+                    import { C, f } from "ns";
+                    const c = new C();
+                    const n: number = c.x;
+                    const s: string = c.x;
+                    f(c);
+                    """),
+            ],
+            skipLibCheck);
+
+        var diagnostic = Assert.Single(diagnostics, static item => item.Code == 2322);
+        Assert.Contains("Type 'string' is not assignable to type 'number'", diagnostic.Message);
+    }
+
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public void SameFileNamespaceClassInterfaceConflictKeepsFirstDeclaration(bool classFirst, bool skipLibCheck)
+    {
+        var declarations = classFirst
+            ? """
+                class C { x: number; }
+                interface C { x: string; }
+                """
+            : """
+                interface C { x: string; }
+                class C { x: number; }
+                """;
+        var diagnostics = Compile(
+            [
+                ("globals.d.ts", $$"""
+                    declare namespace Ns {
+                      {{declarations}}
+                      function f(c: C): void;
+                    }
+                    declare module "ns" { export = Ns; }
+                    """),
+                ("main.ts", """
+                    import { C, f } from "ns";
+                    const c = new C();
+                    const n: number = c.x;
+                    const s: string = c.x;
+                    f(c);
+                    """),
+            ],
+            skipLibCheck);
+
+        var diagnostic = Assert.Single(diagnostics, static item => item.Code == 2322);
+        Assert.Contains(
+            classFirst
+                ? "Type 'number' is not assignable to type 'string'"
+                : "Type 'string' is not assignable to type 'number'",
+            diagnostic.Message);
+    }
+
+    [Fact]
+    public void CrossFileInterfaceClassInterfaceConflictKeepsFirstDeclaration()
+    {
+        var diagnostics = Compile(
+            ("a.d.ts", """
+                declare namespace Ns {
+                  interface C { x: string; }
+                }
+                """),
+            ("b.d.ts", """
+                declare namespace Ns {
+                  class C { x: number; }
+                }
+                """),
+            ("c.d.ts", """
+                declare namespace Ns {
+                  interface C { x: boolean; }
+                }
+                declare module "ns" { export = Ns; }
+                """),
+            ("main.ts", """
+                import { C } from "ns";
+                const c = new C();
+                const n: number = c.x;
+                const s: string = c.x;
+                const b: boolean = c.x;
+                """));
+
+        var assignments = diagnostics.Where(static item => item.Code == 2322).ToArray();
+        Assert.Equal(2, assignments.Length);
+        Assert.All(assignments, static item =>
+            Assert.Contains("Type 'string' is not assignable to type", item.Message));
+        Assert.Contains(assignments, static item => item.Message.Contains("type 'number'"));
+        Assert.Contains(assignments, static item => item.Message.Contains("type 'boolean'"));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void SameFileModuleClassInterfaceConflictKeepsFirstDeclaration(bool classFirst)
+    {
+        var declarations = classFirst
+            ? """
+                export class C { x: number = 1; }
+                export interface C { x: string; }
+                """
+            : """
+                export interface C { x: string; }
+                export class C { x: number = 1; }
+                """;
+        var diagnostics = Compile(
+            ("main.ts", $$"""
+                {{declarations}}
+                const c = new C();
+                const n: number = c.x;
+                const s: string = c.x;
+                """));
+
+        var diagnostic = Assert.Single(diagnostics, static item => item.Code == 2322);
+        Assert.Contains(
+            classFirst
+                ? "Type 'number' is not assignable to type 'string'"
+                : "Type 'string' is not assignable to type 'number'",
+            diagnostic.Message);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void LibraryAugmentationConflictKeepsFirstLibraryProperty(bool skipLibCheck)
+    {
+        var diagnostics = Compile(
+            [
+                ("augment.d.ts", "interface Array<T> { length: string; }"),
+                ("main.ts", """
+                    const xs: number[] = [];
+                    const n: number = xs.length;
+                    const s: string = xs.length;
+                    """),
+            ],
+            skipLibCheck);
+
+        var diagnostic = Assert.Single(diagnostics, static item => item.Code == 2322);
+        Assert.Contains("Type 'number' is not assignable to type 'string'", diagnostic.Message);
+    }
+
+    [Fact]
+    public void OwnInterfacePropertyOverridesEarlierClassInheritedProperty()
+    {
+        var diagnostics = Compile(
+            ("a.d.ts", """
+                declare namespace Ns {
+                  class Base { x: number; }
+                  class C extends Base {}
+                  interface C { x: string; }
+                }
+                declare module "ns" { export = Ns; }
+                """),
+            ("main.ts", """
+                import { C } from "ns";
+                const c = new C();
+                const n: number = c.x;
+                const s: string = c.x;
+                """));
+
+        var diagnostic = Assert.Single(diagnostics, static item => item.Code == 2322);
+        Assert.Contains("Type 'string' is not assignable to type 'number'", diagnostic.Message);
+    }
+
+    [Fact]
+    public void ClassInheritedPropertyTakesPriorityOverEarlierInterfaceBaseProperty()
+    {
+        var diagnostics = Compile(
+            ("a.d.ts", """
+                declare namespace Ns {
+                  interface BaseI { x: string; }
+                  interface C extends BaseI { y: string; }
+                  class BaseC { x: number; }
+                  class C extends BaseC {}
+                }
+                declare module "ns" { export = Ns; }
+                """),
+            ("main.ts", """
+                import { C } from "ns";
+                const c = new C();
+                const n: number = c.x;
+                const s: string = c.x;
+                """));
+
+        var diagnostic = Assert.Single(diagnostics, static item => item.Code == 2322);
+        Assert.Contains("Type 'number' is not assignable to type 'string'", diagnostic.Message);
+    }
+
     [Fact]
     public void ExposesExportedImportEqualsAliasesThroughAmbientExportEquals()
     {

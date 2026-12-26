@@ -4379,8 +4379,14 @@ public static class TypeRelations
                     }
 
                     var requiredTargetElementCount = 0;
+                    var targetRestIndex = -1;
                     for (var requiredIndex = 0; requiredIndex < targetTuple.ElementTypes.Count; requiredIndex++)
                     {
+                        if (targetRestIndex < 0 && targetTuple.IsRestElement(requiredIndex))
+                        {
+                            targetRestIndex = requiredIndex;
+                        }
+
                         if (!targetTuple.IsOptionalElement(requiredIndex) && !targetTuple.IsRestElement(requiredIndex))
                         {
                             requiredTargetElementCount++;
@@ -4389,6 +4395,25 @@ public static class TypeRelations
 
                     if (requiredTargetElementCount > 0)
                     {
+                        if (targetRestIndex >= 0)
+                        {
+                            // Provenance: pinned typescript-go internal/checker/relater.go
+                            // propertiesRelatedTo: an array source has one implicit rest position.
+                            // When the target has a rest element it maps over the rest segment and
+                            // reports the required target element that cannot be supplied.
+                            var targetPosition = targetRestIndex == 0
+                                ? targetTuple.ElementTypes.Count - 1
+                                : 0;
+                            if (!targetTuple.IsOptionalElement(targetPosition) &&
+                                !targetTuple.IsRestElement(targetPosition))
+                            {
+                                failure = new RelationFailure(
+                                    Mismatch(source, target).Message,
+                                    [$"  Source provides no match for required element at position {targetPosition} in target."]);
+                                return false;
+                            }
+                        }
+
                         failure = new RelationFailure(
                             Mismatch(source, target).Message,
                             [$"  Target requires {requiredTargetElementCount} element(s) but source may have fewer."]);

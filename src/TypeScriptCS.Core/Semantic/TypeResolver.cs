@@ -6160,7 +6160,7 @@ public sealed class TypeResolver
         {
             foreach (var (declaration, resolver) in existingInterface.AllDeclarations)
             {
-                incomingClass.AddMergedInterface(declaration, resolver);
+                incomingClass.AddMergedInterface(declaration, resolver, precedesClass: true);
             }
 
             return incomingClass;
@@ -7123,6 +7123,12 @@ public sealed class TypeResolver
             List<IndexSignatureType>? indexSignatures = null;
             List<FunctionType>? callSignatures = null;
             List<ConstructorType>? constructSignatures = null;
+            HashSet<string>? ownPropertyNames = null;
+            void RecordOwnProperty(string name)
+            {
+                (ownPropertyNames ??= new HashSet<string>(StringComparer.Ordinal)).Add(name);
+            }
+
             ObjectType? instanceThisObject = null;
             TsType? instanceThisType = null;
             IReadOnlyDictionary<string, TsType> GetInstanceTypeEnvironment(
@@ -7294,9 +7300,10 @@ public sealed class TypeResolver
                                     ? InferClassPropertyInitializerType(property, propertyEnvironment)
                                     : PrimitiveType.Any;
                         properties ??= new List<TsProperty>(declaration.Members.Count);
+                        var propertyName = ResolvePropertyName(property.Name);
                         AddOrReplaceProperty(
                             properties,
-                            ResolvePropertyName(property.Name),
+                            propertyName,
                             propertyType,
                             property.IsOptional,
                             (property.Modifiers & SyntaxModifiers.Readonly) != 0,
@@ -7304,6 +7311,7 @@ public sealed class TypeResolver
                             nameSpan: property.Name.Span,
                             typeSpan: property.Type?.Span,
                             declaration: property);
+                        RecordOwnProperty(propertyName);
                         break;
                     case MethodDeclarationSyntax method when (method.Modifiers & SyntaxModifiers.Static) == 0:
                         var methodEnvironment = CreateMethodEnvironment(
@@ -7333,9 +7341,10 @@ public sealed class TypeResolver
                         }
 
                         properties ??= new List<TsProperty>(declaration.Members.Count);
+                        var methodName = ResolvePropertyName(method.Name);
                         AddOrReplaceProperty(
                             properties,
-                            ResolvePropertyName(method.Name),
+                            methodName,
                             new FunctionType(
                                 parameters,
                                 returnType,
@@ -7348,6 +7357,7 @@ public sealed class TypeResolver
                             nameSpan: method.Name.Span,
                             typeSpan: method.ReturnType?.Span,
                             declaration: method);
+                        RecordOwnProperty(methodName);
                         break;
                     case GetAccessorDeclarationSyntax getter when (getter.Modifiers & SyntaxModifiers.Static) == 0:
                         properties ??= new List<TsProperty>(declaration.Members.Count);
@@ -7373,6 +7383,7 @@ public sealed class TypeResolver
                             nameSpan: getter.Name.Span,
                             typeSpan: getter.ReturnType?.Span,
                             declaration: getter);
+                        RecordOwnProperty(getterName);
                         break;
                     case SetAccessorDeclarationSyntax setter when (setter.Modifiers & SyntaxModifiers.Static) == 0:
                         TsType setterType = PrimitiveType.Any;
@@ -7411,6 +7422,7 @@ public sealed class TypeResolver
                                 TypeSpan: setter.Parameters.Count > 0 ? setter.Parameters[0].Type?.Span : null,
                                 CheckFlags: GetAccessibilityCheckFlags(setter.Modifiers),
                                 Declaration: setter));
+                            RecordOwnProperty(setterName);
                         }
 
                         break;
@@ -7453,6 +7465,7 @@ public sealed class TypeResolver
                                 nameSpan: parameterName.Span,
                                 typeSpan: parameter.Type?.Span,
                                 declaration: parameter);
+                            RecordOwnProperty(parameterName.Value);
                         }
 
                         break;
@@ -7492,7 +7505,8 @@ public sealed class TypeResolver
                 resolvedProperties,
                 resolvedIndexSignatures,
                 resolvedCallSignatures,
-                resolvedConstructSignatures);
+                resolvedConstructSignatures,
+                OwnPropertyNames: ownPropertyNames);
     }
 
     private TsType InferClassPropertyInitializerType(

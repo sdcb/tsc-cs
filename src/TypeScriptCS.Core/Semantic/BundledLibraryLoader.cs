@@ -220,26 +220,56 @@ internal sealed class BundledLibraryLoader(CompilerOptions options, IReadOnlyLis
             return symbols[0];
         }
 
-        var classSymbol = symbols.OfType<ClassSymbol>().FirstOrDefault();
-        if (classSymbol is not null)
+        var classIndex = -1;
+        for (var i = 0; i < symbols.Count; i++)
         {
+            if (symbols[i] is ClassSymbol)
+            {
+                classIndex = i;
+                break;
+            }
+        }
+
+        if (classIndex >= 0)
+        {
+            var classSymbol = (ClassSymbol)symbols[classIndex];
             // Provenance: pinned typescript-go internal/checker/checker.go
             // mergeSymbol merges a class and compatible interface declarations into one
-            // symbol whose members include both class and interface declarations.
+            // symbol whose members include both class and interface declarations. Preserve
+            // encounter order on either side of the class so the first declaration owns
+            // conflicting properties.
             var mergedClass = new ClassSymbol(classSymbol.Name, classSymbol.Declaration, classSymbol.Resolver);
-            foreach (var (declaration, resolver) in classSymbol.MergedInterfaces)
+            for (var i = 0; i < classIndex; i++)
             {
-                mergedClass.AddMergedInterface(declaration, resolver);
-            }
-
-            foreach (var symbol in symbols)
-            {
-                if (symbol is not InterfaceSymbol mergedInterface)
+                if (symbols[i] is not InterfaceSymbol precedingInterface)
                 {
                     continue;
                 }
 
-                foreach (var (declaration, resolver) in mergedInterface.AllDeclarations)
+                foreach (var (declaration, resolver) in precedingInterface.AllDeclarations)
+                {
+                    mergedClass.AddMergedInterface(declaration, resolver, precedesClass: true);
+                }
+            }
+
+            foreach (var (declaration, resolver) in classSymbol.MergedInterfacesBeforeClass)
+            {
+                mergedClass.AddMergedInterface(declaration, resolver, precedesClass: true);
+            }
+
+            foreach (var (declaration, resolver) in classSymbol.MergedInterfacesAfterClass)
+            {
+                mergedClass.AddMergedInterface(declaration, resolver);
+            }
+
+            for (var i = classIndex + 1; i < symbols.Count; i++)
+            {
+                if (symbols[i] is not InterfaceSymbol followingInterface)
+                {
+                    continue;
+                }
+
+                foreach (var (declaration, resolver) in followingInterface.AllDeclarations)
                 {
                     mergedClass.AddMergedInterface(declaration, resolver);
                 }

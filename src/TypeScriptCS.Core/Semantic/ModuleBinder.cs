@@ -5832,7 +5832,7 @@ internal sealed partial class ModuleBinder
                 {
                     foreach (var (declaration, resolver) in existingInterface.AllDeclarations)
                     {
-                        incomingClass.AddMergedInterface(declaration, resolver);
+                        incomingClass.AddMergedInterface(declaration, resolver, precedesClass: true);
                     }
 
                     ReplaceRegisteredType(existing, incomingClass);

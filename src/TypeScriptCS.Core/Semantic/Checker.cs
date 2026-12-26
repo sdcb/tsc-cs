@@ -558,14 +558,20 @@ public sealed partial class Checker
                 return;
             }
 
-            if (existing is ClassSymbol && symbol is InterfaceSymbol)
+            if (existing is ClassSymbol existingClass && symbol is InterfaceSymbol incomingInterface)
             {
+                existingClass.AddMergedInterface(incomingInterface.Declaration, incomingInterface.Resolver);
                 return;
             }
 
-            if (existing is InterfaceSymbol && symbol is ClassSymbol)
+            if (existing is InterfaceSymbol existingInterface && symbol is ClassSymbol incomingClass)
             {
-                _types[symbol.Name] = symbol;
+                foreach (var (declaration, resolver) in existingInterface.AllDeclarations)
+                {
+                    incomingClass.AddMergedInterface(declaration, resolver, precedesClass: true);
+                }
+
+                _types[symbol.Name] = incomingClass;
                 return;
             }
 
@@ -9140,24 +9146,12 @@ public sealed partial class Checker
             return false;
         }
 
-        var hasGlobalPromise = _libraries is not null && _libraries.TryGetType("Promise", out _);
-        var isGlobalPromise = hasGlobalPromise &&
-            _libraries!.TryGetType("Promise", out var promiseSymbol) &&
-            promiseSymbol is InterfaceSymbol promiseInterface &&
-            ReferenceEquals(promise.GenericSymbol, promiseInterface);
-        if (!isGlobalPromise && hasGlobalPromise)
+        if (_libraries is null ||
+            !_libraries.TryGetType("Promise", out var promiseSymbol) ||
+            promiseSymbol is not InterfaceSymbol promiseInterface ||
+            !ReferenceEquals(promise.GenericSymbol, promiseInterface))
         {
             return false;
-        }
-
-        if (!isGlobalPromise)
-        {
-            var name = promise.Name;
-            if (name is null || !name.StartsWith("Promise", StringComparison.Ordinal) ||
-                name.Length > "Promise".Length && name["Promise".Length] != '<')
-            {
-                return false;
-            }
         }
 
         var argument = promise.GenericArguments is { Count: > 0 } genericArguments
