@@ -3945,6 +3945,15 @@ public sealed partial class Checker
                     !TryLookupValueIncludingGlobals(identifier.Value, out _))
                 {
                     _ = CheckExpression(identifier);
+                    continue;
+                }
+
+                if (computed.Expression is not (
+                        ThisExpressionSyntax or
+                        IdentifierExpressionSyntax or
+                        PropertyAccessExpressionSyntax))
+                {
+                    _ = CheckExpression(computed.Expression);
                 }
             }
         }
