@@ -6707,9 +6707,22 @@ public sealed class TypeResolver
                     properties ??= new List<TsProperty>(declaration.Members.Count + 1);
                     AddArrayHeritageMembers(arrayBase, properties);
                 }
+                else if (resolvedBase is UnionType anyUnion &&
+                         anyUnion.Types.Any(static member => TypeRelations.Materialize(member).IsAny))
+                {
+                    // A union that collapses to any is a valid interface base.
+                }
                 else if (resolvedBase is PrimitiveType or LiteralType or EnumType or OpaqueType)
                 {
                     var heritageText = extended.Source.ToString(extended.Span).Trim();
+                    if (resolvedBase is PrimitiveType { DisplayName: "any" } &&
+                        !string.Equals(heritageText, "any", StringComparison.Ordinal))
+                    {
+                        // A type alias that resolves to any is a valid interface heritage;
+                        // only the direct primitive keyword produces TS2840.
+                        continue;
+                    }
+
                     var code = resolvedBase is PrimitiveType &&
                         heritageText is "any" or "string" or "number" or "boolean" or "never" or "unknown"
                             ? 2840

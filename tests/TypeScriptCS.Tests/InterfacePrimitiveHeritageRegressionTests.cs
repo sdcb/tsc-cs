@@ -57,4 +57,28 @@ public sealed class InterfacePrimitiveHeritageRegressionTests
             strict: false,
             sortByFile: false));
     }
+
+    [Fact]
+    public void TypeAliasResolvingToAnyIsValidInterfaceHeritage()
+    {
+        Assert.Empty(TestCompiler.CompileDiagnosticsWithPositions(
+            "type X = any;\ninterface Bad extends X {}\n",
+            strict: false,
+            sortByFile: false));
+        Assert.Empty(TestCompiler.CompileDiagnosticsWithPositions(
+            "type X = any | number;\ninterface Bad extends X {}\n",
+            strict: false,
+            sortByFile: false));
+        Assert.Empty(TestCompiler.CompileDiagnosticsWithPositions(
+            "type X = any & { tag: 1 };\ninterface Bad extends X {}\n",
+            strict: false,
+            sortByFile: false));
+
+        Assert.Equal(
+            [(1, 23, 2840, string.Format(PrimitiveMessage, "any"))],
+            TestCompiler.CompileDiagnosticsWithPositions(
+                "interface Bad extends any {}\n",
+                strict: false,
+                sortByFile: false));
+    }
 }

@@ -2789,10 +2789,15 @@ public sealed partial class Checker
             materializedContext = TypeRelations.Materialize(constraint);
         }
 
-        if (materializedContext is not (IntersectionType or ObjectType { CallSignatures.Count: > 1 }) ||
+        if (materializedContext is not (UnionType or IntersectionType or ObjectType { CallSignatures.Count: > 1 }) ||
             declaredTypeParameterCount == 0 && parameters.All(static parameter => parameter.Type is not null))
         {
             return Expand(FindContextualFunctionType(materializedContext));
+        }
+
+        if (materializedContext is UnionType contextualUnion)
+        {
+            return Expand(FindArityFilteredUnionContextualSignature(contextualUnion, parameters));
         }
 
         var candidates = new List<(FunctionType Signature, ObjectType? Owner)>();
@@ -2858,6 +2863,76 @@ public sealed partial class Checker
         }
 
         return Expand(combined);
+    }
+
+    private FunctionType? FindArityFilteredUnionContextualSignature(
+        UnionType union,
+        IReadOnlyList<ParameterSyntax> parameters)
+    {
+        var collected = new List<FunctionType>();
+        foreach (var member in union.Types)
+        {
+            var memberCandidates = new List<(FunctionType Signature, ObjectType? Owner)>();
+            CollectContextualCallSignatures(
+                member,
+                memberCandidates,
+                new HashSet<TsType>(ReferenceEqualityComparer.Instance),
+                depth: 0);
+            var applicable = memberCandidates
+                .Where(candidate => !IsAritySmaller(candidate.Signature, parameters))
+                .ToArray();
+            if (applicable.Length == 0)
+            {
+                continue;
+            }
+
+            FunctionType? memberSignature = null;
+            if (applicable.Length == 1)
+            {
+                memberSignature = WithContextualObjectParameters(applicable[0]);
+            }
+            else if (Strict)
+            {
+                foreach (var candidate in applicable)
+                {
+                    var signature = WithContextualObjectParameters(candidate);
+                    if (memberSignature is null)
+                    {
+                        memberSignature = signature;
+                        continue;
+                    }
+
+                    if (!CompareTypeParametersIdentical(
+                            memberSignature.TypeParameters,
+                            signature.TypeParameters))
+                    {
+                        memberSignature = null;
+                        break;
+                    }
+
+                    memberSignature = CombineUnionOrIntersectionMemberSignatures(
+                        memberSignature,
+                        signature,
+                        isUnion: false);
+                }
+            }
+
+            if (memberSignature is null)
+            {
+                continue;
+            }
+
+            if (collected.Count > 0 &&
+                (!ParametersEquivalent(collected[0].Parameters, memberSignature.Parameters) ||
+                 !CompareTypeParametersIdentical(collected[0].TypeParameters, memberSignature.TypeParameters)))
+            {
+                return null;
+            }
+
+            collected.Add(memberSignature);
+        }
+
+        return collected.Count == 0 ? null : collected[0];
     }
 
     // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,

@@ -7224,7 +7224,7 @@ public sealed partial class Checker
             NewExpressionSyntax newExpression => CheckNew(newExpression, contextualType),
             AssignmentExpressionSyntax assignment => CheckAssignment(assignment, contextualType),
             ArrowFunctionSyntax arrow => contextualType is not null &&
-                FindContextualFunctionType(contextualType) is { } contextualFunction
+                FindContextualFunctionType(contextualType, arrow.Parameters, arrow.TypeParameters.Count) is { } contextualFunction
                 ? CheckArrow(arrow, contextualFunction)
                 : CheckArrow(
                     arrow,
@@ -7235,7 +7235,10 @@ public sealed partial class Checker
             AsExpressionSyntax assertion => CheckAssertion(assertion, contextualType),
             NonNullExpressionSyntax nonNull => CheckNonNullExpressionType(nonNull, contextualType),
             FunctionExpressionSyntax functionExpression => contextualType is not null &&
-                FindContextualFunctionType(contextualType) is { } functionContext
+                FindContextualFunctionType(
+                    contextualType,
+                    functionExpression.Declaration.Parameters,
+                    functionExpression.Declaration.TypeParameters.Count) is { } functionContext
                 ? CheckFunctionExpression(functionExpression, functionContext)
                 : CheckFunctionExpression(
                     functionExpression,
