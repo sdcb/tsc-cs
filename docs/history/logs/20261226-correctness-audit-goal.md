@@ -284,7 +284,7 @@ remain unavailable, not counted as passes.
   after downgrading MID-1346-09 to Medium to avoid double-counting MID-1346-01); Mencius
   completed `Checker.Helpers.cs` (7 executable candidates, 4 High/3 Medium), and Halley
   independently confirmed all 7 (54 fixtures / 60 inputs / 218 calls, 0 overlap/timeout/hash
-  drift). Dalton completed full `DeferredTypes.cs` (1–4024) and `TypeMapper.cs` (1–770) audit with 5 executable High candidates pending Pasteur's independent replay; Bohr completed `Checker.Flow.cs:1–5000` with 8 executable candidates (4 High/4 Medium) pending Peirce and left `5001–10056` explicit as unfinished; Beauvoir completed full `ModuleBinder.StrictMode.cs` / `ModuleBinder.Diagnostics.cs` with 6 candidates (4 Medium/2 Low) pending Huygens; Kirk localized AUD-0138 residuals without a new owner. Ledger: **146 entries** — 2 `confirmed-blocker`, 67
+  drift). Dalton completed full `DeferredTypes.cs` (1–4024) and `TypeMapper.cs` (1–770) audit with 5 executable High candidates pending Pasteur's independent replay; Bohr completed `Checker.Flow.cs:1–5000` with 8 executable candidates (4 High/4 Medium) pending Peirce and left `5001–10056` explicit as unfinished; Beauvoir completed full `ModuleBinder.StrictMode.cs` / `ModuleBinder.Diagnostics.cs` with 6 candidates (4 Medium/2 Low) pending Huygens; Kirk localized AUD-0138 residuals without a new owner; Pasteur confirmed DTM-1346-01..04 High and rejected DTM-1346-05 as BTW3-04 duplicate. Ledger: **146 entries** — 2 `confirmed-blocker`, 71
   `confirmed-should-fix`, 44 `pending-independent-verification`, 31 `rejected-resolved`,
   1 `active`, 1 `accepted-gap`.
   Coverage remains **partial**; no complete line-by-line claim is made. **Recommendation:
