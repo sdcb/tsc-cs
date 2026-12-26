@@ -3987,6 +3987,27 @@ internal sealed partial class ModuleBinder
     {
         ValidateVerbatimExportEquals(assignment);
 
+        if (assignment.Expression is IdentifierExpressionSyntax globalIdentifier &&
+            _module.IsAmbientContext &&
+            !_module.Values.ContainsKey(globalIdentifier.Value) &&
+            _resolver.FindGlobalOnlyNamespaceScope([globalIdentifier.Value]) is { } globalNamespaceScope)
+        {
+            // Ambient external modules in declaration packages often merge with a global
+            // class/namespace (`declare namespace Mocha { ... }` + `export = Mocha`).
+            // Re-expose the merged global namespace's exported members on the module face.
+            foreach (var pair in globalNamespaceScope.ExportedTypes)
+            {
+                AddDirectExport(pair.Key, pair.Value, valueSymbol: null);
+            }
+
+            foreach (var pair in globalNamespaceScope.ExportedValues)
+            {
+                AddDirectExport(pair.Key, typeSymbol: null, pair.Value);
+            }
+
+            return;
+        }
+
         if (assignment.Expression is IdentifierExpressionSyntax identifier &&
             _module.Values.TryGetValue(identifier.Value, out var existing))
         {

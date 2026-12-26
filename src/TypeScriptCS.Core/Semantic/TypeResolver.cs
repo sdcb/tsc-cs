@@ -2074,17 +2074,6 @@ internal sealed class InferenceConditionalType(
                         BindInferTypes(checkArgument, pair.Value, bindings, visited, requiredIdentities, depth + 1);
                     }
                 }
-
-                if (patternArguments.Count == checkArguments.Count)
-                {
-                    var patternValues = patternArguments.Values.ToArray();
-                    var checkValues = checkArguments.Values.ToArray();
-                    for (var i = 0; i < patternValues.Length; i++)
-                    {
-                        BindInferTypes(checkValues[i], patternValues[i], bindings, visited, requiredIdentities, depth + 1);
-                    }
-                }
-
             }
 
             foreach (var patternProperty in patternObject.Properties)
@@ -2948,6 +2937,7 @@ public sealed class TypeResolver
         new(SyntaxIdentityComparer<InferTypeSyntax>.Instance);
     private readonly HashSet<IndexedAccessTypeSyntax> _reportedInvalidGenericIndexedAccesses =
         new(SyntaxIdentityComparer<IndexedAccessTypeSyntax>.Instance);
+    private readonly List<(object Identity, TsType Constraint)> _conditionalTrueBranchConstraints = [];
     private readonly HashSet<ConditionalTypeSyntax> _diagnosticallyCheckedConditionals =
         new(SyntaxIdentityComparer<ConditionalTypeSyntax>.Instance);
     private readonly UnionOrIntersectionPropertyResolver _defaultUnionOrIntersectionPropertyResolver = new();
@@ -3543,7 +3533,9 @@ public sealed class TypeResolver
                TypeRelations.StrictNullChecks &&
                ShouldInferBindingPatternType(parameter.Name, parameter.Initializer)
                   ? SynthesizeBindingPatternParameterType(parameter.Name, environment, valueBindings)
-                  : PrimitiveType.Any);
+                  : parameter.Initializer is { } initializer
+                      ? EnumLiteralWidening.Widen(InferSimpleReturnExpressionType(initializer, environment))
+                      : PrimitiveType.Any);
         update.Complete(parameterType);
 
         var inheritContextualModifiers = contextualParameter is not null &&
@@ -4359,7 +4351,26 @@ public sealed class TypeResolver
             return;
         }
 
+        if (IndexSyntaxIntersectsKeyOfObject(indexed.IndexType, indexed.ObjectType) ||
+            rawIndexType is TypeParameterType { Identity: MappedTypeSyntax } ||
+            indexType is TypeParameterType { Identity: MappedTypeSyntax } ||
+            (indexed.IndexType is TypeReferenceSyntax { TypeArguments.Count: 0 } &&
+             TypeContainsKeyOfParameter(indexType, objectType)) ||
+            IsDeclaredKeyOfObject(objectType, indexType))
+        {
+            return;
+        }
+
         var constraint = objectType.ActualConstraint ?? objectType.Constraint;
+        for (var i = _conditionalTrueBranchConstraints.Count - 1; i >= 0; i--)
+        {
+            if (ReferenceEquals(_conditionalTrueBranchConstraints[i].Identity, objectType.Identity))
+            {
+                constraint = _conditionalTrueBranchConstraints[i].Constraint;
+                break;
+            }
+        }
+
         if (constraint is null &&
             t_resolvingTypeParameterConstraints is { Count: > 0 } resolvingConstraints &&
             resolvingConstraints.Exists(parameter => ReferenceEquals(parameter, objectType.Identity)))
@@ -4368,6 +4379,17 @@ public sealed class TypeResolver
             // its own constraint is still being resolved. The pinned checker resolves
             // indexed access lazily after the constraint is installed, so reporting
             // TS2536 against the empty provisional constraint is premature.
+            return;
+        }
+
+        if (TypeRelations.Materialize(indexType) is PrimitiveType { DisplayName: "number" } &&
+            ConstraintHasNumericIndex(constraint))
+        {
+            return;
+        }
+
+        if (IsComplexConstraintValidationDeferred(constraint))
+        {
             return;
         }
 
@@ -4474,6 +4496,122 @@ public sealed class TypeResolver
 
         return type is IntersectionType intersection &&
             intersection.Types.Any(member => IsKeyOfTypeParameter(member, parameter, depth + 1));
+    }
+
+    private static bool IndexSyntaxIntersectsKeyOfObject(TypeSyntax indexType, TypeSyntax objectType, int depth = 0)
+    {
+        if (depth > 16)
+        {
+            return false;
+        }
+
+        while (indexType is ParenthesizedTypeSyntax parenthesized)
+        {
+            indexType = parenthesized.Type;
+        }
+
+        return indexType switch
+        {
+            KeyOfTypeSyntax keyOf => string.Equals(
+                keyOf.Type.Text.Trim(),
+                objectType.Text.Trim(),
+                StringComparison.Ordinal),
+            IntersectionTypeSyntax intersection => intersection.Types.Any(item =>
+                IndexSyntaxIntersectsKeyOfObject(item, objectType, depth + 1)),
+            _ => false,
+        };
+    }
+
+    private static bool IsDeclaredKeyOfObject(TypeParameterType objectType, TsType indexType)
+    {
+        if (indexType is not TypeParameterType indexParameter)
+        {
+            return false;
+        }
+
+        foreach (var constraint in new[]
+        {
+            indexParameter.DeclaredConstraint,
+            indexParameter.ActualConstraint,
+            indexParameter.Constraint,
+        })
+        {
+            if (constraint is not null && IsKeyOfTypeParameter(constraint, objectType))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool TypeContainsKeyOfParameter(TsType rawType, TypeParameterType parameter, int depth = 0)
+    {
+        if (depth > 16)
+        {
+            return false;
+        }
+
+        var type = TypeRelations.Materialize(rawType);
+        switch (type)
+        {
+            case KeyOfType keyOf:
+                return TypeRelations.Materialize(keyOf.Target) is TypeParameterType target &&
+                    ReferenceEquals(target.Identity, parameter.Identity);
+            case UnionType union:
+                return union.Types.Any(item => TypeContainsKeyOfParameter(item, parameter, depth + 1));
+            case IntersectionType intersection:
+                return intersection.Types.Any(item => TypeContainsKeyOfParameter(item, parameter, depth + 1));
+            case TypeParameterType typeParameter:
+                return (typeParameter.ActualConstraint is { } actual &&
+                        TypeContainsKeyOfParameter(actual, parameter, depth + 1)) ||
+                    (typeParameter.Constraint is { } constraint &&
+                     TypeContainsKeyOfParameter(constraint, parameter, depth + 1));
+            default:
+                return false;
+        }
+    }
+
+    private static bool ConstraintHasNumericIndex(TsType? rawConstraint, int depth = 0)
+    {
+        if (rawConstraint is null || depth > 16)
+        {
+            return false;
+        }
+
+        var constraint = TypeRelations.Materialize(rawConstraint);
+        return constraint switch
+        {
+            ArrayType or TupleType => true,
+            PrimitiveType { DisplayName: "any" or "string" } => true,
+            UnionType union => union.Types.Any(item => ConstraintHasNumericIndex(item, depth + 1)),
+            IntersectionType intersection => intersection.Types.Any(item => ConstraintHasNumericIndex(item, depth + 1)),
+            TypeParameterType { ActualConstraint: { } actual } => ConstraintHasNumericIndex(actual, depth + 1),
+            TypeParameterType { Constraint: { } nested } => ConstraintHasNumericIndex(nested, depth + 1),
+            ObjectType obj => obj.IndexSignatures.Any(static signature =>
+                signature.KeyType.DisplayName is "number" or "string") ||
+                obj.IndexValueType is not null,
+            _ => false,
+        };
+    }
+
+    private static bool IsComplexConstraintValidationDeferred(TsType? rawConstraint)
+    {
+        if (rawConstraint is null)
+        {
+            return false;
+        }
+
+        var constraint = TypeRelations.Materialize(rawConstraint);
+        return constraint switch
+        {
+            TypeAliasReference or NamedObjectReference or DeferredTypeReference or DeferredType => true,
+            ObjectType { Name: not null } => true,
+            ObjectType { GenericSymbol: not null } => true,
+            UnionType union => union.Types.Any(IsComplexConstraintValidationDeferred),
+            IntersectionType intersection => intersection.Types.Any(IsComplexConstraintValidationDeferred),
+            _ => false,
+        };
     }
 
     // Provenance: pinned typescript-go internal/checker/checker.go
@@ -7211,11 +7349,37 @@ public sealed class TypeResolver
     internal ConstructorType ResolveClassExpressionConstructor(
         ClassExpressionSyntax expression,
         IReadOnlyDictionary<string, TsType>? outerEnvironment,
+        string? inferredName = null) =>
+        ResolveClassExpressionConstructorCore(expression, outerEnvironment, inferredName, out _);
+
+    internal TsType ResolveClassExpressionValueType(
+        ClassExpressionSyntax expression,
+        IReadOnlyDictionary<string, TsType>? outerEnvironment = null,
         string? inferredName = null)
+    {
+        var constructor = ResolveClassExpressionConstructorCore(
+            expression,
+            outerEnvironment,
+            inferredName,
+            out var environment);
+        var staticProperties = ResolveClassExpressionStaticProperties(expression, environment);
+        var name = expression.Name?.Value ?? inferredName ?? "Anonymous class";
+        return new ObjectType(
+            name,
+            () => staticProperties,
+            environment,
+            constructSignatures: [constructor]);
+    }
+
+    private ConstructorType ResolveClassExpressionConstructorCore(
+        ClassExpressionSyntax expression,
+        IReadOnlyDictionary<string, TsType>? outerEnvironment,
+        string? inferredName,
+        out IReadOnlyDictionary<string, TsType> environment)
     {
         var resolvedName = expression.Name?.Value ?? inferredName;
         var instanceType = ResolveClassExpressionType(expression, outerEnvironment, inferredName);
-        var environment = instanceType is ObjectType { TypeArguments: { } combinedEnvironment }
+        environment = instanceType is ObjectType { TypeArguments: { } combinedEnvironment }
             ? combinedEnvironment
             : CreateMethodEnvironment(outerEnvironment ?? EmptyEnvironment, expression.TypeParameters);
         var constructor = expression.Members.OfType<ConstructorDeclarationSyntax>()
@@ -7233,6 +7397,49 @@ public sealed class TypeResolver
             instanceType,
             resolvedName,
             GetTypeParameters(environment, expression.TypeParameters));
+    }
+
+    private IReadOnlyList<TsProperty> ResolveClassExpressionStaticProperties(
+        ClassExpressionSyntax expression,
+        IReadOnlyDictionary<string, TsType> environment)
+    {
+        var properties = new List<TsProperty>();
+        foreach (var member in expression.Members)
+        {
+            switch (member)
+            {
+                case PropertyDeclarationSyntax property
+                    when (property.Modifiers & SyntaxModifiers.Static) != 0:
+                    var propertyType = property.Type is not null
+                        ? ResolveType(property.Type, environment)
+                        : property.Initializer is not null
+                            ? InferSimpleReturnExpressionType(property.Initializer, environment)
+                            : PrimitiveType.Any;
+                    properties.Add(new TsProperty(
+                        ResolvePropertyName(property.Name),
+                        propertyType,
+                        property.IsOptional,
+                        (property.Modifiers & SyntaxModifiers.Readonly) != 0,
+                        NameSpan: property.Name.Span,
+                        TypeSpan: property.Type?.Span,
+                        Declaration: property));
+                    break;
+                case GetAccessorDeclarationSyntax getter
+                    when (getter.Modifiers & SyntaxModifiers.Static) != 0 &&
+                         getter.ReturnType is { } getterType:
+                    properties.Add(new TsProperty(
+                        ResolvePropertyName(getter.Name),
+                        ResolveType(getterType, environment),
+                        false,
+                        true,
+                        NameSpan: getter.Name.Span,
+                        TypeSpan: getter.ReturnType?.Span,
+                        Declaration: getter));
+                    break;
+            }
+        }
+
+        return properties;
     }
 
     internal TsType InferFunctionReturnType(FunctionDeclarationSyntax declaration, IReadOnlyDictionary<string, TsType> environment)
@@ -7460,6 +7667,8 @@ public sealed class TypeResolver
                     (declaration.Modifiers & SyntaxModifiers.Async) != 0,
                     declaration.IsGenerator,
                     environment);
+            case ClassExpressionSyntax classExpression:
+                return ResolveClassExpressionValueType(classExpression, environment);
             case ObjectLiteralExpressionSyntax objectLiteral:
                 return InferSimpleObjectLiteralType(objectLiteral, environment);
             case ArrayLiteralExpressionSyntax arrayLiteral:
@@ -12969,6 +13178,24 @@ public sealed class TypeResolver
             checkParameterIdentity = checkTypeParameter.Identity;
         }
 
+        TsType ResolveTrueBranch()
+        {
+            if (checkParameterIdentity is null)
+            {
+                return ResolveType(conditional.TrueType, branchEnvironment);
+            }
+
+            _conditionalTrueBranchConstraints.Add((checkParameterIdentity, extendsType));
+            try
+            {
+                return ResolveType(conditional.TrueType, branchEnvironment);
+            }
+            finally
+            {
+                _conditionalTrueBranchConstraints.RemoveAt(_conditionalTrueBranchConstraints.Count - 1);
+            }
+        }
+
         if (HasUnresolvedEnvironment(environment))
         {
             CheckConditionalBranchDiagnostics(conditional, environment, branchEnvironment, extendsType);
@@ -12978,14 +13205,14 @@ public sealed class TypeResolver
                 trueType: null,
                 falseType: null,
                 checkParameterIdentity,
-                () => ResolveType(conditional.TrueType, branchEnvironment),
+                ResolveTrueBranch,
                 () => ResolveType(conditional.FalseType, environment),
                 trueDisplayText: conditional.TrueType.Text,
                 falseDisplayText: conditional.FalseType.Text,
                 checkParameter: checkParameter);
         }
 
-        var trueType = ResolveType(conditional.TrueType, branchEnvironment);
+        var trueType = ResolveTrueBranch();
         var falseType = ResolveType(conditional.FalseType, environment);
         return new ConditionalType(
             checkType,

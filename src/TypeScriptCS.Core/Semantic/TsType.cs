@@ -2817,6 +2817,21 @@ public static class TypeRelations
     private static readonly ConditionalWeakTable<SyntaxNode, ClassSymbol> DeclaringClassByMember = new();
     private static readonly ConditionalWeakTable<ClassSymbol, object> RegisteredClassSymbols = new();
     private static readonly ConditionalWeakTable<SourceText, ClassSymbolsBySource> ClassesBySource = new();
+    private static readonly ConditionalWeakTable<TypeSymbol, GenericVarianceCacheEntry> GenericVarianceCaches = new();
+
+    private sealed class GenericVarianceCacheEntry
+    {
+        public readonly object Gate = new();
+        public VarianceCacheValue?[]? Variances;
+    }
+
+    private readonly record struct VarianceCacheValue(bool Succeeded, InferredVariance Variance);
+
+    [ThreadStatic]
+    private static HashSet<TypeSymbol>? t_activeDeclarationVarianceSymbols;
+
+    [ThreadStatic]
+    private static int t_varianceCycleHits;
 
     private const int MaxRelationFamilyDepth = 5;
     private const int MaxRelationRecursionDepth = 100;
@@ -6800,6 +6815,20 @@ public static class TypeRelations
             return false;
         }
 
+        if (TryResolveIndexedAccessThroughConstraint(sourceObject, sourceIndex, out sourceResolved) &&
+            TryResolveIndexedAccessThroughConstraint(targetObject, targetIndex, out targetResolved))
+        {
+            if (IsAssignableTo(sourceResolved, targetResolved, active, out var constraintPropertyFailure))
+            {
+                return true;
+            }
+
+            failure = constraintPropertyFailure is null
+                ? Mismatch(sourceDisplay, targetDisplay)
+                : NestFailure(Mismatch(sourceDisplay, targetDisplay), constraintPropertyFailure);
+            return false;
+        }
+
         if (!IsAssignableTo(sourceIndex, targetIndex, active, out var indexFailure))
         {
             failure = indexFailure is null
@@ -6817,6 +6846,29 @@ public static class TypeRelations
         }
 
         return true;
+    }
+
+    private static bool TryResolveIndexedAccessThroughConstraint(
+        TsType rawObject,
+        TsType index,
+        out TsType resolved)
+    {
+        resolved = null!;
+        if (rawObject is not TypeParameterType parameter ||
+            ReferenceEquals(parameter.Identity, TypeResolver.ThisTypeIdentity) ||
+            GetBaseConstraintOfTypeForRelation(parameter) is not { } constraint)
+        {
+            return false;
+        }
+
+        var candidate = TypeOperations.ResolveIndexedAccess(new IndexedAccessType(constraint, index));
+        if (candidate is null)
+        {
+            return false;
+        }
+
+        resolved = Materialize(candidate);
+        return resolved is not DeferredType;
     }
 
     [ThreadStatic]
@@ -9618,6 +9670,223 @@ public static class TypeRelations
         out InferredVariance variance)
     {
         variance = InferredVariance.Unknown;
+        var cacheSymbol = ReferenceEquals(source.GenericSymbol, target.GenericSymbol)
+            ? source.GenericSymbol
+            : null;
+        GenericVarianceCacheEntry? cacheEntry = null;
+        if (cacheSymbol is not null)
+        {
+            cacheEntry = GenericVarianceCaches.GetValue(
+                cacheSymbol,
+                static _ => new GenericVarianceCacheEntry());
+            lock (cacheEntry.Gate)
+            {
+                if (cacheEntry.Variances is { } cachedVariances &&
+                    argumentIndex < cachedVariances.Length &&
+                    cachedVariances[argumentIndex] is { } cachedVariance)
+                {
+                    variance = cachedVariance.Variance;
+                    return cachedVariance.Succeeded;
+                }
+            }
+
+            if (t_activeDeclarationVarianceSymbols?.Contains(cacheSymbol) == true)
+            {
+                return false;
+            }
+        }
+        var succeeded = TryInferArgumentVarianceCore(
+            source,
+            target,
+            argumentIndex,
+            sourceArgument,
+            targetArgument,
+            out variance);
+        if (cacheEntry is not null &&
+            !IsProvisional(source.Properties) &&
+            !IsProvisional(target.Properties))
+        {
+            lock (cacheEntry.Gate)
+            {
+                cacheEntry.Variances ??= new VarianceCacheValue?[argumentIndex + 1];
+                if (cacheEntry.Variances.Length <= argumentIndex)
+                {
+                    Array.Resize(ref cacheEntry.Variances, argumentIndex + 1);
+                }
+
+                cacheEntry.Variances[argumentIndex] = new VarianceCacheValue(succeeded, variance);
+            }
+        }
+
+        return succeeded;
+    }
+
+    private static bool TryInferArgumentVarianceCore(
+        ObjectType source,
+        ObjectType target,
+        int argumentIndex,
+        TsType sourceArgument,
+        TsType targetArgument,
+        out InferredVariance variance)
+    {
+        if (TryInferDeclarationVariance(source, argumentIndex, out variance))
+        {
+            return true;
+        }
+
+        if (TryInferArgumentVarianceByOccurrences(
+                source,
+                target,
+                argumentIndex,
+                sourceArgument,
+                targetArgument,
+                out variance))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool TryInferDeclarationVariance(
+        ObjectType source,
+        int argumentIndex,
+        out InferredVariance variance)
+    {
+        variance = InferredVariance.Unknown;
+        if (source.GenericSymbol is not { } symbol ||
+            !TryGetGenericTypeParameters(symbol, out var parameters) ||
+            argumentIndex < 0 ||
+            argumentIndex >= parameters.Count)
+        {
+            return false;
+        }
+
+        var activeSymbols = t_activeDeclarationVarianceSymbols ??= new HashSet<TypeSymbol>(ReferenceEqualityComparer.Instance);
+        if (!activeSymbols.Add(symbol))
+        {
+            return false;
+        }
+
+        try
+        {
+            var cycleHitsBefore = t_varianceCycleHits;
+            var declaredType = symbol switch
+            {
+                InterfaceSymbol interfaceSymbol => interfaceSymbol.Type as ObjectType,
+                ClassSymbol classSymbol => classSymbol.Type as ObjectType,
+                _ => null,
+            };
+            if (declaredType is null)
+            {
+                return false;
+            }
+
+            var declaredArguments = GetOrderedTypeArguments(declaredType, parameters);
+            if (declaredArguments is null || argumentIndex >= declaredArguments.Count)
+            {
+                return false;
+            }
+
+            var argument = declaredArguments[argumentIndex];
+            var allowed = InferredVariance.Bivariant;
+            var hasOccurrence = false;
+            foreach (var property in declaredType.Properties)
+            {
+                if (!TryCollectVarianceOccurrences(
+                        property.Type,
+                        property.Type,
+                        argument,
+                        argument,
+                        symbol,
+                        argumentIndex,
+                        VariancePolarity.Positive,
+                        0,
+                        ref allowed,
+                        ref hasOccurrence))
+                {
+                    return false;
+                }
+            }
+
+            foreach (var signature in declaredType.IndexSignatures)
+            {
+                if (!TryCollectVarianceOccurrences(
+                        signature.ValueType,
+                        signature.ValueType,
+                        argument,
+                        argument,
+                        symbol,
+                        argumentIndex,
+                        VariancePolarity.Positive,
+                        0,
+                        ref allowed,
+                        ref hasOccurrence))
+                {
+                    return false;
+                }
+            }
+
+            foreach (var signature in declaredType.CallSignatures)
+            {
+                if (!TryCollectVarianceOccurrences(
+                        signature,
+                        signature,
+                        argument,
+                        argument,
+                        symbol,
+                        argumentIndex,
+                        VariancePolarity.Positive,
+                        0,
+                        ref allowed,
+                        ref hasOccurrence))
+                {
+                    return false;
+                }
+            }
+
+            foreach (var signature in declaredType.ConstructSignatures)
+            {
+                if (!TryCollectVarianceOccurrences(
+                        signature,
+                        signature,
+                        argument,
+                        argument,
+                        symbol,
+                        argumentIndex,
+                        VariancePolarity.Positive,
+                        0,
+                        ref allowed,
+                        ref hasOccurrence))
+                {
+                    return false;
+                }
+            }
+
+            if (allowed == InferredVariance.Bivariant &&
+                t_varianceCycleHits > cycleHitsBefore)
+            {
+                return false;
+            }
+
+            variance = hasOccurrence ? allowed : InferredVariance.Independent;
+            return true;
+        }
+        finally
+        {
+            activeSymbols.Remove(symbol);
+        }
+    }
+
+    private static bool TryInferArgumentVarianceByOccurrences(
+        ObjectType source,
+        ObjectType target,
+        int argumentIndex,
+        TsType sourceArgument,
+        TsType targetArgument,
+        out InferredVariance variance)
+    {
+        variance = InferredVariance.Unknown;
         if (source.CallSignatures.Count != 0 || target.CallSignatures.Count != 0 ||
             source.ConstructSignatures.Count != 0 || target.ConstructSignatures.Count != 0 ||
             source.IndexSignatures.Count != 0 || target.IndexSignatures.Count != 0 ||
@@ -9679,9 +9948,89 @@ public static class TypeRelations
         ref InferredVariance allowed,
         ref bool hasOccurrence)
     {
+        return TryCollectVarianceOccurrencesCore(
+            rawSource,
+            rawTarget,
+            sourceArgument,
+            targetArgument,
+            currentGenericSymbol,
+            argumentIndex,
+            polarity,
+            depth,
+            ref allowed,
+            ref hasOccurrence);
+    }
+
+    private static bool TryCollectVarianceOccurrencesCore(
+        TsType rawSource,
+        TsType rawTarget,
+        TsType sourceArgument,
+        TsType targetArgument,
+        TypeSymbol? currentGenericSymbol,
+        int argumentIndex,
+        VariancePolarity polarity,
+        int depth,
+        ref InferredVariance allowed,
+        ref bool hasOccurrence)
+    {
         if (depth > 8)
         {
             return false;
+        }
+
+        if (MatchesVarianceArgument(rawSource, sourceArgument) &&
+            MatchesVarianceArgument(rawTarget, targetArgument))
+        {
+            hasOccurrence = true;
+            allowed &= polarity switch
+            {
+                VariancePolarity.Positive => InferredVariance.Covariant,
+                VariancePolarity.Negative => InferredVariance.Contravariant,
+                VariancePolarity.Bivariant => InferredVariance.Bivariant,
+                _ => InferredVariance.Unknown,
+            };
+            return true;
+        }
+
+        if (TryGetIndexedAccessParts(rawSource, out var rawSourceObject, out var rawSourceIndex) &&
+            TryGetIndexedAccessParts(rawTarget, out var rawTargetObject, out var rawTargetIndex))
+        {
+            if (MatchesVarianceArgument(rawSourceObject, sourceArgument) &&
+                MatchesVarianceArgument(rawTargetObject, targetArgument))
+            {
+                hasOccurrence = true;
+                allowed &= polarity switch
+                {
+                    VariancePolarity.Positive => InferredVariance.Covariant,
+                    VariancePolarity.Negative => InferredVariance.Contravariant,
+                    VariancePolarity.Bivariant => InferredVariance.Bivariant,
+                    _ => InferredVariance.Unknown,
+                };
+                return true;
+            }
+
+            return TryCollectVarianceOccurrences(
+                    rawSourceObject,
+                    rawTargetObject,
+                    sourceArgument,
+                    targetArgument,
+                    currentGenericSymbol,
+                    argumentIndex,
+                    polarity,
+                    depth + 1,
+                    ref allowed,
+                    ref hasOccurrence) &&
+                TryCollectVarianceOccurrences(
+                    rawSourceIndex,
+                    rawTargetIndex,
+                    sourceArgument,
+                    targetArgument,
+                    currentGenericSymbol,
+                    argumentIndex,
+                    polarity,
+                    depth + 1,
+                    ref allowed,
+                    ref hasOccurrence);
         }
 
         var source = Materialize(rawSource);
@@ -9698,6 +10047,245 @@ public static class TypeRelations
                 _ => InferredVariance.Unknown,
             };
             return true;
+        }
+
+        if (!MayContainVarianceArgument(source, sourceArgument) &&
+            !MayContainVarianceArgument(target, targetArgument))
+        {
+            return true;
+        }
+
+        if (TryGetIndexedAccessParts(source, out var sourceIndexedObject, out var sourceIndexedType) &&
+            TryGetIndexedAccessParts(target, out var targetIndexedObject, out var targetIndexedType))
+        {
+            if (MatchesVarianceArgument(sourceIndexedObject, sourceArgument) &&
+                MatchesVarianceArgument(targetIndexedObject, targetArgument))
+            {
+                hasOccurrence = true;
+                allowed &= polarity switch
+                {
+                    VariancePolarity.Positive => InferredVariance.Covariant,
+                    VariancePolarity.Negative => InferredVariance.Contravariant,
+                    VariancePolarity.Bivariant => InferredVariance.Bivariant,
+                    _ => InferredVariance.Unknown,
+                };
+                return true;
+            }
+
+            return TryCollectVarianceOccurrences(
+                    sourceIndexedObject,
+                    targetIndexedObject,
+                    sourceArgument,
+                    targetArgument,
+                    currentGenericSymbol,
+                    argumentIndex,
+                    polarity,
+                    depth + 1,
+                    ref allowed,
+                    ref hasOccurrence) &&
+                TryCollectVarianceOccurrences(
+                    sourceIndexedType,
+                    targetIndexedType,
+                    sourceArgument,
+                    targetArgument,
+                    currentGenericSymbol,
+                    argumentIndex,
+                    polarity,
+                    depth + 1,
+                    ref allowed,
+                    ref hasOccurrence);
+        }
+
+        if (TryGetIndexedAccessParts(source, out _, out _) ||
+            TryGetIndexedAccessParts(target, out _, out _))
+        {
+            return false;
+        }
+
+        if (source is TypeAliasReference sourceAlias && target is TypeAliasReference targetAlias)
+        {
+            if (sourceAlias.Arguments.Count != targetAlias.Arguments.Count)
+            {
+                return false;
+            }
+
+            for (var i = 0; i < sourceAlias.Arguments.Count; i++)
+            {
+                if (!TryCollectVarianceOccurrences(
+                        sourceAlias.Arguments[i],
+                        targetAlias.Arguments[i],
+                        sourceArgument,
+                        targetArgument,
+                        currentGenericSymbol,
+                        argumentIndex,
+                        polarity,
+                        depth + 1,
+                        ref allowed,
+                        ref hasOccurrence))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        if (source is ConditionalType sourceConditional && target is ConditionalType targetConditional)
+        {
+            if (!TryCollectVarianceOccurrences(
+                    sourceConditional.CheckType,
+                    targetConditional.CheckType,
+                    sourceArgument,
+                    targetArgument,
+                    currentGenericSymbol,
+                    argumentIndex,
+                    VariancePolarity.Bivariant,
+                    depth + 1,
+                    ref allowed,
+                    ref hasOccurrence) ||
+                !TryCollectVarianceOccurrences(
+                    sourceConditional.ExtendsType,
+                    targetConditional.ExtendsType,
+                    sourceArgument,
+                    targetArgument,
+                    currentGenericSymbol,
+                    argumentIndex,
+                    VariancePolarity.Bivariant,
+                    depth + 1,
+                    ref allowed,
+                    ref hasOccurrence))
+            {
+                return false;
+            }
+
+            if (sourceConditional.ResolvedTrueType is { } sourceTrue &&
+                targetConditional.ResolvedTrueType is { } targetTrue &&
+                !TryCollectVarianceOccurrences(
+                    sourceTrue,
+                    targetTrue,
+                    sourceArgument,
+                    targetArgument,
+                    currentGenericSymbol,
+                    argumentIndex,
+                    polarity,
+                    depth + 1,
+                    ref allowed,
+                    ref hasOccurrence))
+            {
+                return false;
+            }
+
+            return sourceConditional.ResolvedFalseType is not { } sourceFalse ||
+                targetConditional.ResolvedFalseType is not { } targetFalse ||
+                TryCollectVarianceOccurrences(
+                    sourceFalse,
+                    targetFalse,
+                    sourceArgument,
+                    targetArgument,
+                    currentGenericSymbol,
+                    argumentIndex,
+                    polarity,
+                    depth + 1,
+                    ref allowed,
+                    ref hasOccurrence);
+        }
+
+        if (source is KeyOfType sourceKeyOf && target is KeyOfType targetKeyOf)
+        {
+            return TryCollectVarianceOccurrences(
+                sourceKeyOf.Target,
+                targetKeyOf.Target,
+                sourceArgument,
+                targetArgument,
+                currentGenericSymbol,
+                argumentIndex,
+                VariancePolarity.Bivariant,
+                depth + 1,
+                ref allowed,
+                ref hasOccurrence);
+        }
+
+        if (source is InferenceConditionalType sourceInferenceConditional &&
+            target is InferenceConditionalType targetInferenceConditional)
+        {
+            if (!TryCollectVarianceOccurrences(
+                    sourceInferenceConditional.CheckType,
+                    targetInferenceConditional.CheckType,
+                    sourceArgument,
+                    targetArgument,
+                    currentGenericSymbol,
+                    argumentIndex,
+                    VariancePolarity.Bivariant,
+                    depth + 1,
+                    ref allowed,
+                    ref hasOccurrence) ||
+                !TryCollectVarianceOccurrences(
+                    sourceInferenceConditional.ExtendsType,
+                    targetInferenceConditional.ExtendsType,
+                    sourceArgument,
+                    targetArgument,
+                    currentGenericSymbol,
+                    argumentIndex,
+                    VariancePolarity.Bivariant,
+                    depth + 1,
+                    ref allowed,
+                    ref hasOccurrence))
+            {
+                return false;
+            }
+
+            foreach (var pair in sourceInferenceConditional.Environment)
+            {
+                if (targetInferenceConditional.Environment.TryGetValue(pair.Key, out var targetValue) &&
+                    !TryCollectVarianceOccurrences(
+                        pair.Value,
+                        targetValue,
+                        sourceArgument,
+                        targetArgument,
+                        currentGenericSymbol,
+                        argumentIndex,
+                        VariancePolarity.Bivariant,
+                        depth + 1,
+                        ref allowed,
+                        ref hasOccurrence))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        if (source is MappedType sourceMappedType && target is MappedType targetMappedType)
+        {
+            if (sourceMappedType.ValueType is { } sourceMappedValue &&
+                targetMappedType.ValueType is { } targetMappedValue &&
+                !TryCollectVarianceOccurrences(
+                    sourceMappedValue,
+                    targetMappedValue,
+                    sourceArgument,
+                    targetArgument,
+                    currentGenericSymbol,
+                    argumentIndex,
+                    polarity,
+                    depth + 1,
+                    ref allowed,
+                    ref hasOccurrence))
+            {
+                return false;
+            }
+
+            return TryCollectVarianceOccurrences(
+                sourceMappedType.Constraint,
+                targetMappedType.Constraint,
+                sourceArgument,
+                targetArgument,
+                currentGenericSymbol,
+                argumentIndex,
+                VariancePolarity.Bivariant,
+                depth + 1,
+                ref allowed,
+                ref hasOccurrence);
         }
 
         if (source is ErrorType || target is ErrorType ||
@@ -9740,11 +10328,42 @@ public static class TypeRelations
             return false;
         }
 
+        if (source is IntersectionType sourceIntersection && target is IntersectionType targetIntersection)
+        {
+            if (sourceIntersection.Types.Count != targetIntersection.Types.Count)
+            {
+                return false;
+            }
+
+            for (var i = 0; i < sourceIntersection.Types.Count; i++)
+            {
+                if (!TryCollectVarianceOccurrences(
+                        sourceIntersection.Types[i],
+                        targetIntersection.Types[i],
+                        sourceArgument,
+                        targetArgument,
+                        currentGenericSymbol,
+                        argumentIndex,
+                        polarity,
+                        depth + 1,
+                        ref allowed,
+                        ref hasOccurrence))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        if (source is IntersectionType || target is IntersectionType)
+        {
+            return false;
+        }
+
         if (source is FunctionType sourceFunction && target is FunctionType targetFunction)
         {
-            if (sourceFunction.TypeParameters.Count != 0 ||
-                targetFunction.TypeParameters.Count != 0 ||
-                sourceFunction.TypePredicate is not null ||
+            if (sourceFunction.TypePredicate is not null ||
                 targetFunction.TypePredicate is not null ||
                 sourceFunction.Parameters.Count != targetFunction.Parameters.Count)
             {
@@ -9802,6 +10421,49 @@ public static class TypeRelations
         }
 
         if (source is FunctionType || target is FunctionType)
+        {
+            return false;
+        }
+
+        if (source is ConstructorType sourceConstructor && target is ConstructorType targetConstructor)
+        {
+            if (sourceConstructor.Parameters.Count != targetConstructor.Parameters.Count)
+            {
+                return false;
+            }
+
+            for (var i = 0; i < sourceConstructor.Parameters.Count; i++)
+            {
+                if (!TryCollectVarianceOccurrences(
+                        sourceConstructor.Parameters[i].Type,
+                        targetConstructor.Parameters[i].Type,
+                        sourceArgument,
+                        targetArgument,
+                        currentGenericSymbol,
+                        argumentIndex,
+                        VariancePolarity.Bivariant,
+                        depth + 1,
+                        ref allowed,
+                        ref hasOccurrence))
+                {
+                    return false;
+                }
+            }
+
+            return TryCollectVarianceOccurrences(
+                sourceConstructor.InstanceType,
+                targetConstructor.InstanceType,
+                sourceArgument,
+                targetArgument,
+                currentGenericSymbol,
+                argumentIndex,
+                polarity,
+                depth + 1,
+                ref allowed,
+                ref hasOccurrence);
+        }
+
+        if (source is ConstructorType || target is ConstructorType)
         {
             return false;
         }
@@ -9870,8 +10532,10 @@ public static class TypeRelations
             {
                 if (ReferenceEquals(sourceGenericSymbol, currentGenericSymbol))
                 {
-                    if (sourceObject.GenericArguments is { } recursiveSourceArguments &&
-                        targetObject.GenericArguments is { } recursiveTargetArguments &&
+                    var recursiveSourceArguments = GetTypeArgumentValues(sourceObject);
+                    var recursiveTargetArguments = GetTypeArgumentValues(targetObject);
+                    if (recursiveSourceArguments is { Count: > 0 } &&
+                        recursiveTargetArguments is { Count: > 0 } &&
                         argumentIndex < recursiveSourceArguments.Count &&
                         argumentIndex < recursiveTargetArguments.Count &&
                         MatchesVarianceArgument(recursiveSourceArguments[argumentIndex], sourceArgument) &&
@@ -9890,21 +10554,131 @@ public static class TypeRelations
                     return true;
                 }
 
-                var sourceNestedArguments = sourceObject.GenericArguments ??
-                    sourceObject.TypeArguments?.Values.ToArray();
-                var targetNestedArguments = targetObject.GenericArguments ??
-                    targetObject.TypeArguments?.Values.ToArray();
-                if (sourceNestedArguments is null || targetNestedArguments is null ||
-                    sourceNestedArguments.Count != targetNestedArguments.Count)
+                var sourceNestedArguments = GetTypeArgumentValues(sourceObject);
+                var targetNestedArguments = GetTypeArgumentValues(targetObject);
+                if (sourceNestedArguments.Count != targetNestedArguments.Count)
                 {
                     return false;
                 }
 
                 for (var i = 0; i < sourceNestedArguments.Count; i++)
                 {
+                    if (!MayContainVarianceArgument(sourceNestedArguments[i], sourceArgument) &&
+                        !MayContainVarianceArgument(targetNestedArguments[i], targetArgument))
+                    {
+                        continue;
+                    }
+
+                    var nestedPolarity = polarity;
+                    if (sourceGenericSymbol is InterfaceSymbol or ClassSymbol &&
+                        TryInferArgumentVariance(
+                            sourceObject,
+                            targetObject,
+                            i,
+                            sourceNestedArguments[i],
+                            targetNestedArguments[i],
+                            out var nestedVariance))
+                    {
+                        switch (nestedVariance)
+                        {
+                            case InferredVariance.Independent:
+                                continue;
+                            case InferredVariance.Covariant:
+                                break;
+                            case InferredVariance.Contravariant:
+                                nestedPolarity = polarity switch
+                                {
+                                    VariancePolarity.Positive => VariancePolarity.Negative,
+                                    VariancePolarity.Negative => VariancePolarity.Positive,
+                                    _ => VariancePolarity.Bivariant,
+                                };
+                                break;
+                            case InferredVariance.Bivariant:
+                                nestedPolarity = VariancePolarity.Bivariant;
+                                break;
+                            default:
+                                hasOccurrence = true;
+                                allowed = InferredVariance.Invariant;
+                                continue;
+                        }
+                    }
+                    else if (sourceGenericSymbol is InterfaceSymbol or ClassSymbol)
+                    {
+                        if (t_activeDeclarationVarianceSymbols?.Contains(sourceGenericSymbol) == true)
+                        {
+                            t_varianceCycleHits++;
+                            nestedPolarity = VariancePolarity.Bivariant;
+                        }
+                        else
+                        {
+                            return false;
+                        }
+                    }
+
                     if (!TryCollectVarianceOccurrences(
                             sourceNestedArguments[i],
                             targetNestedArguments[i],
+                            sourceArgument,
+                            targetArgument,
+                            currentGenericSymbol,
+                            argumentIndex,
+                            nestedPolarity,
+                            depth + 1,
+                            ref allowed,
+                            ref hasOccurrence))
+                    {
+                        return false;
+                    }
+                }
+
+                return true;
+            }
+
+            if (sourceObject.GenericSymbol is null && targetObject.GenericSymbol is null)
+            {
+                if (sourceObject.TypeArguments is { Count: > 0 } sourceTypeArguments &&
+                    targetObject.TypeArguments is { Count: > 0 } targetTypeArguments)
+                {
+                    foreach (var pair in sourceTypeArguments)
+                    {
+                        if (string.Equals(pair.Key, "this", StringComparison.Ordinal))
+                        {
+                            continue;
+                        }
+
+                        if (targetTypeArguments.TryGetValue(pair.Key, out var targetTypeArgument) &&
+                            !TryCollectVarianceOccurrences(
+                                pair.Value,
+                                targetTypeArgument,
+                                sourceArgument,
+                                targetArgument,
+                                currentGenericSymbol,
+                                argumentIndex,
+                                polarity,
+                                depth + 1,
+                                ref allowed,
+                                ref hasOccurrence))
+                        {
+                            return false;
+                        }
+                    }
+                }
+
+                var sourceProperties = sourceObject.Properties;
+                var targetProperties = targetObject.Properties;
+                if (sourceProperties.Count != targetProperties.Count)
+                {
+                    return false;
+                }
+
+                for (var i = 0; i < targetProperties.Count; i++)
+                {
+                    var targetProperty = targetProperties[i];
+                    var sourceProperty = FindPropertyByName(sourceProperties, targetProperty.Name);
+                    if (sourceProperty is null ||
+                        !TryCollectVarianceOccurrences(
+                            sourceProperty.Type,
+                            targetProperty.Type,
                             sourceArgument,
                             targetArgument,
                             currentGenericSymbol,
@@ -9927,6 +10701,77 @@ public static class TypeRelations
             return true;
         }
 
+        if (source is TypeParameterType sourceParameterWithConstraint &&
+            target is TypeParameterType targetParameterWithConstraint)
+        {
+            var sourceConstraint = sourceParameterWithConstraint.ActualConstraint ??
+                sourceParameterWithConstraint.Constraint;
+            var targetConstraint = targetParameterWithConstraint.ActualConstraint ??
+                targetParameterWithConstraint.Constraint;
+            if (sourceConstraint is null || targetConstraint is null)
+            {
+                return false;
+            }
+
+            if (ReferenceEquals(sourceParameterWithConstraint.Identity, TypeResolver.ThisTypeIdentity) &&
+                ReferenceEquals(targetParameterWithConstraint.Identity, TypeResolver.ThisTypeIdentity) &&
+                Materialize(sourceConstraint) is ObjectType sourceThisObject &&
+                Materialize(targetConstraint) is ObjectType targetThisObject &&
+                sourceThisObject.TypeArguments is { Count: > 0 } sourceThisArguments &&
+                targetThisObject.TypeArguments is { Count: > 0 } targetThisArguments)
+            {
+                foreach (var pair in sourceThisArguments)
+                {
+                    if (string.Equals(pair.Key, "this", StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+
+                    if (targetThisArguments.TryGetValue(pair.Key, out var targetThisArgument) &&
+                        !TryCollectVarianceOccurrences(
+                            pair.Value,
+                            targetThisArgument,
+                            sourceArgument,
+                            targetArgument,
+                            currentGenericSymbol,
+                            argumentIndex,
+                            polarity,
+                            depth + 1,
+                            ref allowed,
+                            ref hasOccurrence))
+                    {
+                        return false;
+                    }
+                }
+
+                return true;
+            }
+
+            if (ReferenceEquals(sourceParameterWithConstraint.Identity, TypeResolver.ThisTypeIdentity) &&
+                ReferenceEquals(targetParameterWithConstraint.Identity, TypeResolver.ThisTypeIdentity))
+            {
+                return TryCollectVarianceOccurrences(
+                    sourceConstraint,
+                    targetConstraint,
+                    sourceArgument,
+                    targetArgument,
+                    currentGenericSymbol,
+                    argumentIndex,
+                    polarity,
+                    depth + 1,
+                    ref allowed,
+                    ref hasOccurrence);
+            }
+
+            return !ReferenceEquals(sourceParameterWithConstraint.Identity, TypeResolver.ThisTypeIdentity) &&
+                !ReferenceEquals(targetParameterWithConstraint.Identity, TypeResolver.ThisTypeIdentity);
+        }
+
+        if (source is TypeParameterType || target is TypeParameterType)
+        {
+            return false;
+        }
+
         if (source is ObjectType || target is ObjectType)
         {
             // One side is a non-object type and cannot carry the measured variance.
@@ -9944,6 +10789,123 @@ public static class TypeRelations
         candidate is TypeParameterType candidateParameter &&
         argument is TypeParameterType argumentParameter &&
         ReferenceEquals(candidateParameter.Identity, argumentParameter.Identity);
+
+    private static bool MayContainVarianceArgument(
+        TsType rawType,
+        TsType rawArgument,
+        int depth = 0) =>
+        MayContainVarianceArgument(
+            rawType,
+            rawArgument,
+            new HashSet<TsType>(ReferenceEqualityComparer.Instance),
+            depth);
+
+    private static bool MayContainVarianceArgument(
+        TsType rawType,
+        TsType rawArgument,
+        HashSet<TsType> active,
+        int depth)
+    {
+        var type = Materialize(rawType);
+        if (MatchesVarianceArgument(type, rawArgument))
+        {
+            return true;
+        }
+
+        if (depth > 16)
+        {
+            return true;
+        }
+
+        if (type is PrimitiveType or LiteralType or EnumType or OpaqueType or ErrorType or
+            InferTypePlaceholder)
+        {
+            return false;
+        }
+
+        if (!active.Add(type))
+        {
+            return false;
+        }
+
+        try
+        {
+            return type switch
+            {
+                NoInferType noInfer => MayContainVarianceArgument(noInfer.Inner, rawArgument, active, depth + 1),
+                TypeParameterType parameter =>
+                    ReferenceEquals(parameter.Identity, TypeResolver.ThisTypeIdentity) &&
+                    ((parameter.ActualConstraint is { } actual &&
+                      MayContainVarianceArgument(actual, rawArgument, active, depth + 1)) ||
+                     (parameter.Constraint is { } constraint &&
+                      MayContainVarianceArgument(constraint, rawArgument, active, depth + 1))),
+                ArrayType array => MayContainVarianceArgument(array.ElementType, rawArgument, active, depth + 1),
+                TupleType tuple => tuple.ElementTypes.Any(element =>
+                    MayContainVarianceArgument(element, rawArgument, active, depth + 1)),
+                UnionType union => union.Types.Any(member =>
+                    MayContainVarianceArgument(member, rawArgument, active, depth + 1)),
+                IntersectionType intersection => intersection.Types.Any(member =>
+                    MayContainVarianceArgument(member, rawArgument, active, depth + 1)),
+                FunctionType function =>
+                    MayContainVarianceArgument(function.ReturnType, rawArgument, active, depth + 1) ||
+                    function.Parameters.Any(parameter =>
+                        MayContainVarianceArgument(parameter.Type, rawArgument, active, depth + 1)) ||
+                    function.TypeParameters.Any(parameter =>
+                        parameter.ActualConstraint is { } typeParameterConstraint &&
+                        MayContainVarianceArgument(typeParameterConstraint, rawArgument, active, depth + 1)),
+                ConstructorType constructor =>
+                    MayContainVarianceArgument(constructor.InstanceType, rawArgument, active, depth + 1) ||
+                    constructor.Parameters.Any(parameter =>
+                        MayContainVarianceArgument(parameter.Type, rawArgument, active, depth + 1)),
+                TypeAliasReference aliasReference => aliasReference.Arguments.Any(argument =>
+                    MayContainVarianceArgument(argument, rawArgument, active, depth + 1)),
+                ConditionalType conditional =>
+                    MayContainVarianceArgument(conditional.CheckType, rawArgument, active, depth + 1) ||
+                    MayContainVarianceArgument(conditional.ExtendsType, rawArgument, active, depth + 1) ||
+                    conditional.HasLazyTrueType ||
+                    conditional.HasLazyFalseType ||
+                    conditional.ResolvedTrueType is { } trueType &&
+                    MayContainVarianceArgument(trueType, rawArgument, active, depth + 1) ||
+                    conditional.ResolvedFalseType is { } falseType &&
+                    MayContainVarianceArgument(falseType, rawArgument, active, depth + 1),
+                InferenceConditionalType inferenceConditional =>
+                    MayContainVarianceArgument(inferenceConditional.CheckType, rawArgument, active, depth + 1) ||
+                    MayContainVarianceArgument(inferenceConditional.ExtendsType, rawArgument, active, depth + 1) ||
+                    inferenceConditional.Environment.Values.Any(value =>
+                        MayContainVarianceArgument(value, rawArgument, active, depth + 1)),
+                DeferredTypeReference deferredReference =>
+                    MayContainVarianceArgument(deferredReference.Target, rawArgument, active, depth + 1),
+                MappedType mapped =>
+                    (mapped.ValueType is { } mappedValue &&
+                     MayContainVarianceArgument(mappedValue, rawArgument, active, depth + 1)) ||
+                    MayContainVarianceArgument(mapped.Constraint, rawArgument, active, depth + 1),
+                ObjectType { GenericSymbol: not null } obj =>
+                    GetTypeArgumentValues(obj).Any(argument =>
+                        MayContainVarianceArgument(argument, rawArgument, active, depth + 1)),
+                ObjectType obj =>
+                    (GetTypeArgumentValues(obj) is { Count: > 0 } typeArguments &&
+                     typeArguments.Any(argument =>
+                         MayContainVarianceArgument(argument, rawArgument, active, depth + 1))) ||
+                    obj.Properties.Any(property =>
+                        MayContainVarianceArgument(property.Type, rawArgument, active, depth + 1)) ||
+                    obj.IndexSignatures.Any(signature =>
+                        MayContainVarianceArgument(signature.ValueType, rawArgument, active, depth + 1)) ||
+                    obj.CallSignatures.Any(signature =>
+                        MayContainVarianceArgument(signature.ReturnType, rawArgument, active, depth + 1)) ||
+                    obj.ConstructSignatures.Any(signature =>
+                        MayContainVarianceArgument(signature.InstanceType, rawArgument, active, depth + 1)),
+                DeferredType when TryGetIndexedAccessParts(type, out var deferredObject, out var deferredType) =>
+                    MayContainVarianceArgument(deferredObject, rawArgument, active, depth + 1) ||
+                    MayContainVarianceArgument(deferredType, rawArgument, active, depth + 1),
+                DeferredType => true,
+                _ => true,
+            };
+        }
+        finally
+        {
+            active.Remove(type);
+        }
+    }
 
     private static IReadOnlyList<TsType>? GetOrderedTypeArguments(
         ObjectType instance,
@@ -9972,6 +10934,42 @@ public static class TypeRelations
         }
 
         return ordered;
+    }
+
+    internal static IReadOnlyList<TsType> GetTypeArgumentValues(
+        ObjectType instance,
+        IReadOnlyDictionary<string, TsType>? suppliedArguments = null)
+    {
+        var typeArguments = suppliedArguments ?? instance.TypeArguments;
+        if (suppliedArguments is null &&
+            instance.GenericArguments is { Count: > 0 } genericArguments)
+        {
+            return genericArguments;
+        }
+
+        if (typeArguments is { Count: > 0 } &&
+            instance.GenericSymbol is { } genericSymbol &&
+            TryGetGenericTypeParameters(genericSymbol, out var parameters) &&
+            parameters.Count == typeArguments.Count)
+        {
+            var ordered = new TsType[parameters.Count];
+            var complete = true;
+            for (var i = 0; i < parameters.Count; i++)
+            {
+                if (!typeArguments.TryGetValue(parameters[i].Name.Value, out ordered[i]!))
+                {
+                    complete = false;
+                    break;
+                }
+            }
+
+            if (complete)
+            {
+                return ordered;
+            }
+        }
+
+        return typeArguments?.Values.ToArray() ?? [];
     }
 
     private static bool TryGetGenericTypeParameters(
@@ -10353,6 +11351,15 @@ public static class TypeRelations
         bool callbackParameterMode = false)
     {
         failure = null;
+        if (IsTopSignature(target))
+        {
+            // Provenance: pinned typescript-go internal/checker/relater.go
+            // compareSignaturesRelated/isTopSignature accepts a target rest signature whose
+            // rest element is any/never and whose return is any/unknown before relating
+            // individual parameters.
+            return true;
+        }
+
         string? top = null;
         string Top() => top ??= $"Type '{source.DisplayName}' is not assignable to type '{target.DisplayName}'.";
         // Provenance: pinned typescript-go internal/checker/relater.go compareSignaturesRelated.
@@ -10904,6 +11911,25 @@ public static class TypeRelations
 
         failure = swappedFailure is null ? null : StripTopFailure(swappedFailure);
         return false;
+    }
+
+    private static bool IsTopSignature(FunctionType signature)
+    {
+        if (signature.TypeParameters.Count != 0 ||
+            signature.Parameters.Count != 1 ||
+            !signature.Parameters[0].IsRest ||
+            signature.ThisParameter is { } thisParameter && !Materialize(thisParameter.Type).IsAny)
+        {
+            return false;
+        }
+
+        var parameterType = Materialize(signature.Parameters[0].Type);
+        var restType = parameterType is ArrayType arrayType
+            ? Materialize(arrayType.ElementType)
+            : parameterType;
+        var returnType = Materialize(signature.ReturnType);
+        return (restType.IsAny || restType.IsNever) &&
+            (returnType.IsAny || returnType is PrimitiveType { DisplayName: "unknown" });
     }
 
     private static RelationFailure StripTopFailure(RelationFailure failure)
@@ -12148,9 +13174,9 @@ public static class TypeRelations
                 sourceObject.Name is not null && contextualObject.Name is not null &&
                 BaseGenericName(sourceObject.Name) == BaseGenericName(contextualObject.Name))
             {
-                var sourceValues = sourceArguments.Values.ToArray();
-                var contextualValues = contextualArguments.Values.ToArray();
-                for (var i = 0; i < sourceValues.Length; i++)
+                var sourceValues = GetTypeArgumentValues(sourceObject, sourceArguments);
+                var contextualValues = GetTypeArgumentValues(contextualObject, contextualArguments);
+                for (var i = 0; i < sourceValues.Count; i++)
                 {
                     if (AllTargetsMapped(targetIdentities, mapping))
                     {
@@ -13096,7 +14122,8 @@ public static class TypeRelations
                 var displayName = obj.Name;
                 if (displayName is not null && displayName.Contains('<') && typeArguments is { Count: > 0 })
                 {
-                    displayName = $"{BaseGenericName(displayName)}<{string.Join(", ", typeArguments.Values.Select(static argument => argument.DisplayName))}>";
+                    var orderedArguments = GetTypeArgumentValues(obj, typeArguments);
+                    displayName = $"{BaseGenericName(displayName)}<{string.Join(", ", orderedArguments.Select(static argument => argument.DisplayName))}>";
                 }
 
                 IReadOnlyList<TsProperty> ResolveProperties()
@@ -13213,6 +14240,7 @@ public static class TypeRelations
                     callSignatureResolver: ResolveCallSignatures,
                     constructSignatureResolver: ResolveConstructSignatures)
                 {
+                    GenericSymbol = obj.GenericSymbol,
                     IndexValueResolver = obj.IndexValueResolver,
                     IsUnresolvedMappedProxy = obj.IsUnresolvedMappedProxy,
                     UnresolvedMappedKeyConstraint = obj.UnresolvedMappedKeyConstraint,

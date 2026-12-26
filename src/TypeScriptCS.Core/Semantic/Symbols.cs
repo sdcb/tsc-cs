@@ -173,6 +173,8 @@ public abstract class TypeSymbol(string name, TextSpan span) : TsSymbol(name, sp
             {
                 PrimitiveType primitive => "primitive:" + primitive.DisplayName,
                 LiteralType literal => "literal:" + literal.BaseType.DisplayName + ":" + literal.Value,
+                TypeParameterType parameter when ReferenceEquals(parameter.Identity, TypeResolver.ThisTypeIdentity) =>
+                    "tp:this@" + RuntimeHelpers.GetHashCode(parameter.Constraint ?? parameter.ActualConstraint ?? TypeResolver.ThisType),
                 TypeParameterType parameter => "tp:" + parameter.Name + "@" + RuntimeHelpers.GetHashCode(parameter.Identity),
                 InferTypePlaceholder infer => "infer@" + RuntimeHelpers.GetHashCode(infer.Identity),
                 EnumType enumType => "enum:" + enumType.Name + "@" + RuntimeHelpers.GetHashCode(enumType),
@@ -860,7 +862,9 @@ public sealed class TypeAliasSymbol : TypeSymbol
         active.Add(activeKey);
         Links.InstantiationDepth++;
         RecursiveAliasInstantiation? recursiveSlot = null;
-        if (IsStructuralRecursiveAlias(_declaration.Type))
+        if (IsStructuralRecursiveAlias(_declaration.Type) ||
+            _declaration.Type is TypeReferenceSyntax &&
+            !TypeSyntaxReferencesName(_declaration.Type, Name))
         {
             var displayName = $"{Name}<{string.Join(", ", arguments.Select(static argument => argument.DisplayName))}>";
             recursiveSlot = new RecursiveAliasInstantiation(displayName);

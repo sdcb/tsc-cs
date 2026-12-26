@@ -6137,7 +6137,7 @@ public sealed partial class Checker
 
     private bool IsRequiredArrayLikeInProperty(TsType elementType, bool isReadonly, string propertyName) =>
         propertyName == "length" ||
-        TryGetArrayLikePropertyType(elementType, isReadonly, propertyName, out _) ||
+        TryGetArrayLikePropertyType(elementType, isReadonly, new ArrayType(elementType, isReadonly), propertyName, out _) ||
         TryGetObjectPrototypePropertyType(propertyName, out _);
 
     private static TsType GetTupleElementUnion(TupleType tuple)
@@ -6806,14 +6806,18 @@ public sealed partial class Checker
                     assertedType,
                     whenTrue,
                     constraintDepth + 1);
-                if (whenTrue || IsFlowNeverType(narrowedConstraint))
+                if (IsFlowNeverType(narrowedConstraint))
+                {
+                    return PrimitiveType.Never;
+                }
+
+                if (whenTrue && TypeRelations.Materialize(assertedType) is not ArrayType)
                 {
                     return narrowedConstraint;
                 }
 
-                // Negation keeps the enclosing type-variable identity. Generic inference then
-                // retains the outer T, while DisplayName still reports the narrowed constraint
-                // (for example `undefined` in `if (!isBox(x)) unbox(x)` reports Box<T>).
+                // Keep the enclosing type-variable identity on negated branches and on
+                // Array.isArray guards so generic inference retains the outer parameter.
                 return constrainedParameter.Narrow(narrowedConstraint);
             }
         }

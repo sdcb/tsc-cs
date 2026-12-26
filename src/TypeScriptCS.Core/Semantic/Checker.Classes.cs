@@ -54,10 +54,20 @@ public sealed partial class Checker
             _module.FilePath,
             specifier,
             GetImportTypeResolutionMode(importType.Attributes));
-        return resolution is not null
-            ? _linkContext.GetModule(resolution.FilePath)?.Binder ??
-                _linkContext.GetAmbientModule(specifier)?.Binder
-            : _linkContext.GetAmbientModule(specifier)?.Binder;
+        var resolvedBinder = resolution is not null
+            ? _linkContext.GetModule(resolution.FilePath)?.Binder
+            : null;
+        var ambientBinder = _linkContext.GetAmbientModule(specifier)?.Binder;
+        if (ambientBinder is not null &&
+            (resolvedBinder is null || !resolvedBinder.Module.Syntax.IsExternalModule))
+        {
+            // Ambient external modules in declaration packages often merge with a global
+            // class/namespace (`declare namespace Mocha { ... }` + `export = Mocha`).
+            // Re-expose the merged global namespace's exported members on the module face.
+            return ambientBinder;
+        }
+
+        return resolvedBinder ?? ambientBinder;
     }
     private int _activeClassBodyDepth;
 
