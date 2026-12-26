@@ -54,6 +54,23 @@ public sealed class ParserConstructorFieldRecoveryRegressionTests
         Assert.IsType<PropertyDeclarationSyntax>(declaration.Members[1]);
     }
 
+    [Fact]
+    public void RecoversClassExpressionFollowedByIfStatement()
+    {
+        Assert.Equal(
+            [
+                (1, 17, 1005, "'{' expected."),
+                (1, 20, 1005, "'(' expected."),
+                (1, 22, 1005, "')' expected."),
+            ],
+            TestCompiler.CompileDiagnosticsWithPositions(
+                    "const C = class if {};",
+                    target: "esnext",
+                    module: "esnext")
+                .Select(static diagnostic => (diagnostic.Line, diagnostic.Column, diagnostic.Code, diagnostic.Message))
+                .ToArray());
+    }
+
     private static (int Line, int Column, int Code)[] Compile(string source) =>
         TestCompiler.CompileDiagnosticsWithPositions(source, target: "esnext", module: "esnext")
             .Select(static diagnostic => (diagnostic.Line, diagnostic.Column, diagnostic.Code))

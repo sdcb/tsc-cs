@@ -3321,7 +3321,7 @@ public sealed class Parser
                 _diagnostics.ReportError(_source, _current.Span, 1005, "',' expected.");
                 if (!CanStartVariableDeclaration())
                 {
-                    if (IsVariableDeclarationListTerminator() || IsStartOfExpressionKind(_current.Kind))
+                    if (IsVariableDeclarationListTerminator() || CanStartEnclosingStatement())
                     {
                         break;
                     }
@@ -3336,7 +3336,7 @@ public sealed class Parser
                     }
                     while (!CanStartVariableDeclaration() &&
                            !IsVariableDeclarationListTerminator() &&
-                           !IsStartOfExpressionKind(_current.Kind) &&
+                           !CanStartEnclosingStatement() &&
                            !At(SyntaxKind.EndOfFileToken));
 
                     if (!CanStartVariableDeclaration())
