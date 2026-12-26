@@ -288,7 +288,10 @@ public sealed partial class Checker
                 continue;
             }
 
-            previousExplicitNeedsInitializer = true;
+            // An unknown computed member cannot auto-number the next member; that
+            // member reports TS1061 below rather than the isolatedModules TS18056
+            // diagnostic reserved for a known non-literal numeric initializer.
+            previousExplicitNeedsInitializer = false;
 
             if (isConst)
             {
@@ -615,27 +618,14 @@ public sealed partial class Checker
         out CheckerEnumValue value)
     {
         value = CheckerEnumValue.Unknown;
-        string memberName;
-        ExpressionSyntax receiver;
-        switch (expression)
-        {
-            case PropertyAccessExpressionSyntax property:
-                memberName = property.Name.Value;
-                receiver = UnwrapParentheses(property.Expression);
-                break;
-            case ElementAccessExpressionSyntax element when
-                UnwrapParentheses(element.ArgumentExpression) is LiteralExpressionSyntax
-                {
-                    Kind: SyntaxKind.StringLiteralExpression or SyntaxKind.NoSubstitutionTemplateLiteral,
-                } argument:
-                memberName = argument.CookedValue;
-                receiver = UnwrapParentheses(element.Expression);
-                break;
-            default:
-                return false;
-        }
-
-        if (receiver is not IdentifierExpressionSyntax identifier ||
+        // Provenance: pinned typescript-go internal/evaluator/evaluator.go and
+        // internal/ast/utilities.go IsEntityNameExpressionEx. Namespace/enum entity
+        // evaluation accepts a direct property-access chain, not an element access
+        // or a parenthesized receiver.
+        if (expression is not PropertyAccessExpressionSyntax
+            {
+                Expression: IdentifierExpressionSyntax identifier,
+            } property ||
             !TryLookupValueIncludingGlobals(identifier.Value, out var namespaceSymbol) ||
             TypeRelations.Materialize(namespaceSymbol.Type) is not ModuleNamespaceType
             {
@@ -645,6 +635,7 @@ public sealed partial class Checker
             return false;
         }
 
+        var memberName = property.Name.Value;
         var resolution = targetBinder.ResolveExportCore(
             memberName,
             new HashSet<ExportLookupKey>());

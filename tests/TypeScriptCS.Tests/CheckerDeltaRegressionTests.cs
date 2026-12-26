@@ -462,4 +462,25 @@ public sealed class CheckerDeltaRegressionTests
             const fallbackOnly: 2 = current;
             """));
     }
+
+    [Fact]
+    public void EnumNamespaceInferenceAcceptsOnlyDirectEntityNames()
+    {
+        Assert.Empty(TestCompiler.CompileDiagnosticsWithPositions("""
+            namespace N { export const X = 1; }
+            enum E { A = N.X, B }
+            """));
+
+        var elementAccess = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions("""
+            namespace N { export const X = 1; }
+            enum E { A = N["X"], B }
+            """));
+        Assert.Equal((2, 22, 1061), (elementAccess.Line, elementAccess.Column, elementAccess.Code));
+
+        var parenthesizedReceiver = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions("""
+            namespace N { export const X = 1; }
+            enum E { A = (N).X, B }
+            """));
+        Assert.Equal((2, 21, 1061), (parenthesizedReceiver.Line, parenthesizedReceiver.Column, parenthesizedReceiver.Code));
+    }
 }
