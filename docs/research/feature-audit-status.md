@@ -4,7 +4,7 @@ This matrix is the live coverage record for the full-repository tscs correctness
 
 ## Baseline and reporting rules
 
-- Repository HEAD at wave start: `74cf97bab0ea373632144a3b977448a357a73a4a`; continuation start `4b79324`, final candidate `3a149fb`.
+- Repository HEAD at wave start: `74cf97bab0ea373632144a3b977448a357a73a4a`; continuation start `4b79324`; final source freeze `a7508c5` (earlier interim anchors `3a149fb` and `bdae2db`).
 - Code snapshot: `41ebb2539f4c2ee89b9d0d791023ce3423bee2ad`; release baseline: `c478963758b1fec796bfd3a08564922df2dd20ea` (`v0.3.1`).
 - Pinned oracle source: `.reference/typescript-go` (commit checked against `upstream.lock.json` by the harness); executable `artifacts/tools/tsgo.exe`.
 - Wave start: 2026-12-25 21:04 Asia/Shanghai; first delivery 2026-12-26 09:00; continuation windows 10:59–14:00 and 14:00–21:00 Asia/Shanghai.
