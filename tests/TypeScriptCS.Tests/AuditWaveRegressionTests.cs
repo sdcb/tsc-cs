@@ -1832,6 +1832,31 @@ public sealed class AuditWaveRegressionTests
         Assert.Contains("/shared/dep.ts", diagnostic.Message.Replace('\\', '/'), StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void InvalidSourceMapRootsDoNotEmitRootDirContainmentDiagnostic(bool useSourceRoot)
+    {
+        var rootOption = useSourceRoot
+            ? "\"sourceRoot\": \"/src\","
+            : "\"mapRoot\": \"maps\",";
+        var config =
+            "{\"compilerOptions\":{\"sourceMap\":false," + rootOption +
+            "\"noEmit\":true,\"module\":\"esnext\",\"moduleResolution\":\"bundler\"}," +
+            "\"files\":[\"src/main.ts\"]}";
+        using var root = TemporaryProject.CreateRawIn(
+            "app",
+            config,
+            ("app/src/main.ts", "import { x } from \"../../shared/dep\";\nexport const y = x;\n"),
+            ("shared/dep.ts", "export const x: number = 1;\n"));
+
+        var result = Compiler.CompileProject(ProjectLoader.Load(Path.Combine(root.Directory, "app")), emit: false);
+
+        var expectedCode = useSourceRoot ? 5051 : 5069;
+        Assert.Contains(result.Diagnostics, diagnostic => diagnostic.Code == expectedCode);
+        Assert.DoesNotContain(result.Diagnostics, static diagnostic => diagnostic.Code == 6059);
+    }
+
     private static Dictionary<string, object?> CreateDeclarationOptions() =>
         new()
         {

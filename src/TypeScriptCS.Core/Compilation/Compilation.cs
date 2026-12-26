@@ -645,8 +645,8 @@ public sealed partial class Compiler
         }
         else if (!string.IsNullOrEmpty(project.ConfigPath) &&
                  (!string.IsNullOrEmpty(options.OutDir) ||
-                  !string.IsNullOrEmpty(options.SourceRoot) ||
-                  !string.IsNullOrEmpty(options.MapRoot) ||
+                  (!string.IsNullOrEmpty(options.SourceRoot) && (options.SourceMap || options.InlineSourceMap)) ||
+                  (!string.IsNullOrEmpty(options.MapRoot) && (options.SourceMap || options.DeclarationMap)) ||
                   options.HasCompositeOrDeclaration && !string.IsNullOrEmpty(options.DeclarationDir)))
         {
             rootDirectory = Path.GetFullPath(project.Directory);
